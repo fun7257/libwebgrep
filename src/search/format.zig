@@ -131,6 +131,7 @@ pub fn compileReplacement(template: ?[]const u8, matcher: anytype) state_mod.Com
         if (repl.len > 0) {
             out.ops[0] = .{ .literal = repl };
             out.len = 1;
+            out.lit_len = repl.len;
         }
         return out;
     }
@@ -148,6 +149,10 @@ pub fn compileReplacement(template: ?[]const u8, matcher: anytype) state_mod.Com
             }
             dst.ops[dst.len] = op;
             dst.len += 1;
+            switch (op) {
+                .literal => |lit| dst.lit_len += lit.len,
+                .whole_match, .group => dst.var_count +|= 1,
+            }
         }
     }.push;
 
@@ -653,8 +658,9 @@ fn extractMatchCaptures(
             }
         }
         const caps = re.extractCaptures(raw_slice, .{ .start = abs_from, .end = abs_to });
+        const check_n = @min(re.num_captures, caps.groups.len);
         var any_group = false;
-        for (caps.groups) |g| {
+        for (caps.groups[0..check_n]) |g| {
             if (g != null) {
                 any_group = true;
                 break;
@@ -904,8 +910,27 @@ fn buildReplacedCompiled(
         else
             null;
         const cap_src = if (used_fb) bytes else raw_slice;
+        const tail_len = bytes.len - to;
+        const max_exp = compiled.lit_len +| (@as(usize, compiled.var_count) *| (to - from));
+        const max_need = from +| max_exp +| tail_len;
+        if (max_need <= scratch.len) {
+            if (from > 0) @memcpy(scratch[0..from], bytes[0..from]);
+            const written = expandCompiledOps(ops, bytes, cap_src, from, to, caps, scratch[from..]);
+            const exp_end = from + written;
+            const need = exp_end + tail_len;
+            matches[0].replacement = scratch[from..exp_end];
+            if (match_out.*) |*m| {
+                if (m.start == matches[0].start and m.end == matches[0].end) {
+                    m.replacement = matches[0].replacement;
+                }
+            }
+            if (tail_len > 0) {
+                @memcpy(scratch[exp_end..need], bytes[to..]);
+            }
+            return scratch[0..need];
+        }
         const exp_len = expandCompiledOps(ops, bytes, cap_src, from, to, caps, null);
-        const need = from + exp_len + (bytes.len - to);
+        const need = from + exp_len + tail_len;
         const dest = replaceDest(state, scratch, need) orelse return null;
         if (from > 0) @memcpy(dest[0..from], bytes[0..from]);
         const written = expandCompiledOps(ops, bytes, cap_src, from, to, caps, dest[from..]);
@@ -916,9 +941,8 @@ fn buildReplacedCompiled(
                 m.replacement = matches[0].replacement;
             }
         }
-        if (to < bytes.len) {
-            const tail = bytes[to..];
-            @memcpy(dest[exp_end .. exp_end + tail.len], tail);
+        if (tail_len > 0) {
+            @memcpy(dest[exp_end .. exp_end + tail_len], bytes[to..]);
         }
         return dest[0..need];
     }

@@ -54,6 +54,8 @@ pub const CompiledReplacement = struct {
     ops: [32]ReplOp = undefined,
     len: u8 = 0,
     overflow: bool = false,
+    lit_len: usize = 0,
+    var_count: u8 = 0,
 };
 
 pub const State = struct {

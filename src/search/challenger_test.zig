@@ -410,12 +410,13 @@ test "vector 5.2: tree depth limit max_depth = 2 on 5-level nested directory" {
     try testing.expectEqual(@as(usize, 2), found.items.len);
     var saw_l1 = false;
     var saw_l2 = false;
+    const sep = if (comptime @import("builtin").os.tag == .windows) "\\" else "/";
     for (found.items) |p| {
-        if (std.mem.endsWith(u8, p, "/l1.txt")) saw_l1 = true;
-        if (std.mem.endsWith(u8, p, "/l2.txt")) saw_l2 = true;
-        try testing.expect(!std.mem.endsWith(u8, p, "/l3.txt"));
-        try testing.expect(!std.mem.endsWith(u8, p, "/l4.txt"));
-        try testing.expect(!std.mem.endsWith(u8, p, "/l5.txt"));
+        if (std.mem.endsWith(u8, p, sep ++ "l1.txt")) saw_l1 = true;
+        if (std.mem.endsWith(u8, p, sep ++ "l2.txt")) saw_l2 = true;
+        try testing.expect(!std.mem.endsWith(u8, p, sep ++ "l3.txt"));
+        try testing.expect(!std.mem.endsWith(u8, p, sep ++ "l4.txt"));
+        try testing.expect(!std.mem.endsWith(u8, p, sep ++ "l5.txt"));
     }
     try testing.expect(saw_l1);
     try testing.expect(saw_l2);

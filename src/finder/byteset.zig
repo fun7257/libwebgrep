@@ -38,7 +38,7 @@ const static_wasm_nibble = (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .
     std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128);
 const static_nibble_isa = static_avx2_nibble or static_wasm_nibble or switch (builtin.cpu.arch) {
     .aarch64 => std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon),
-    .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3),
+    .x86_64 => build_options.teddy != .off and std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3),
     else => false,
 };
 const runtime_nibble_isa = !static_nibble_isa and builtin.cpu.arch == .x86_64 and build_options.teddy == .runtime;

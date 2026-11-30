@@ -1500,7 +1500,8 @@ test "symbolic links are not traversed and cannot escape search root" {
     while (stack.pop()) |item| process(&host, item);
 
     try std.testing.expectEqual(@as(usize, 0), errors);
-    const expected = [_][]const u8{ "inside.txt", "sub/nested.txt" };
+    const sep = if (comptime builtin.os.tag == .windows) "\\" else "/";
+    const expected = [_][]const u8{ "inside.txt", "sub" ++ sep ++ "nested.txt" };
     try std.testing.expectEqual(expected.len, found.items.len);
     var matched = std.mem.zeroes([expected.len]bool);
     for (found.items) |path| {
@@ -1888,12 +1889,13 @@ test "sort_by path and path_reverse produce deterministic pre-order DFS matching
     const path_len = try tmp.dir.realPath(io, &path_buf);
     const root = path_buf[0..path_len];
 
+    const sep = if (comptime builtin.os.tag == .windows) "\\" else "/";
     const expected_asc = [_][]const u8{
         "a.txt",
-        "b/1.txt",
-        "b-dir/x.txt",
+        "b" ++ sep ++ "1.txt",
+        "b-dir" ++ sep ++ "x.txt",
         "b.txt",
-        "b_dir/y.txt",
+        "b_dir" ++ sep ++ "y.txt",
     };
 
     var asc: std.ArrayList([]u8) = .empty;

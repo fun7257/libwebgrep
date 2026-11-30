@@ -10,6 +10,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const ascii = @import("../finder/ascii.zig");
+const build_options = @import("build_options");
 const frequency = @import("../finder/frequency.zig");
 const matcher = @import("../matcher.zig");
 const memchr = @import("../finder/memchr.zig");
@@ -32,7 +33,7 @@ pub const alt_small_isa: AltSmallIsa = blk: {
     if (builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon)) {
         break :blk .neon;
     }
-    if (builtin.cpu.arch == .x86_64) {
+    if (builtin.cpu.arch == .x86_64 and build_options.teddy != .off) {
         if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
             break :blk .x86_avx2;
         }

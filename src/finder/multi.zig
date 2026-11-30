@@ -157,16 +157,18 @@ pub const Multi = struct {
                     }
                 }
             }
-            if (try pairs.Engine.create(allocator, patterns, ignore)) |engine| {
-                return .{
-                    .kind = .{ .pairs = engine },
-                    .ignore_case = ignore,
-                    .unicode_case = options.unicode_case,
-                    .multiline = options.multiline,
-                    .max_multiline_window = ml_win,
-                    .empty_only = false,
-                    .patterns = patterns,
-                };
+            if (patterns.len <= 32) {
+                if (try pairs.Engine.create(allocator, patterns, ignore)) |engine| {
+                    return .{
+                        .kind = .{ .pairs = engine },
+                        .ignore_case = ignore,
+                        .unicode_case = options.unicode_case,
+                        .multiline = options.multiline,
+                        .max_multiline_window = ml_win,
+                        .empty_only = false,
+                        .patterns = patterns,
+                    };
+                }
             }
             if (comptime teddy_static) {
                 if (teddyEligible(patterns)) {
@@ -410,6 +412,37 @@ pub const Multi = struct {
 
     pub fn findReadOnly(self: *const Multi, haystack: []const u8, start: usize, mode: matcher.MatchMode) ?matcher.Match {
         return self.find(haystack, start, mode);
+    }
+
+    pub fn findEnd(self: *const Multi, haystack: []const u8, start: usize, mode: matcher.MatchMode) ?usize {
+        if (self.kind == .mixed) {
+            const hit = self.scan(haystack, start, mode, allowAll) orelse return null;
+            return hit.end;
+        }
+        switch (self.kind) {
+            .bytes => |*set| {
+                const at = set.find(haystack, start) orelse return null;
+                return at + 1;
+            },
+            .pairs => |*engine| {
+                const hit = engine.find(haystack, start, mode) orelse return null;
+                return hit.end;
+            },
+            .ac => |*ac| return ac.findEnd(haystack, start, mode),
+            .teddy => |*engine| {
+                if (comptime teddy_static) return engine.findEnd(haystack, start, mode);
+                unreachable;
+            },
+            .teddy_ssse3 => |*engine| {
+                if (comptime teddy_runtime) return engine.findEnd(haystack, start, mode);
+                unreachable;
+            },
+            .teddy_avx2_rt => |*engine| {
+                if (comptime teddy_runtime) return engine.findEnd(haystack, start, mode);
+                unreachable;
+            },
+            .mixed => unreachable,
+        }
     }
 
     /// Returns the full-span match (including `pattern_id`) if `span` equals any pattern.
@@ -1894,6 +1927,49 @@ test "Multi findVerified and findVerifiedWatched across Teddy and fallback engin
             else => return error.TestExpectedEqual,
         }
         try std.testing.expectEqual(@as(?usize, null), nul_c);
+    }
+}
+
+test "Multi.findEnd parity across all engines and >32 pattern dispatch to AC" {
+    const alloc = std.testing.allocator;
+
+    // 1. bytes, pairs, teddy, mixed
+    const hay = "xxFooBarZZNEEDLE_01yyERROR [http] end";
+    const Sets = struct {
+        pats: []const []const u8,
+        opts: matcher.FindOptions = .{},
+    };
+    const cases = [_]Sets{
+        .{ .pats = &.{ "Q", "Z" } },
+        .{ .pats = &.{ "NEEDLE", "ZXZQ" } },
+        .{ .pats = &.{ "ERROR [http]", "WARN  [cache]", "DEBUG [db]", "FATAL [auth]", "PANIC [kernel]" } },
+        .{ .pats = &.{ "Foo", "bar" }, .opts = .{ .case = .smart } },
+    };
+    for (cases) |c| {
+        var m = try Multi.init(alloc, c.pats, c.opts);
+        defer m.deinit();
+        inline for (.{ .earliest, .leftmost_first }) |mode| {
+            const want = m.find(hay, 0, mode);
+            const got_end = m.findEnd(hay, 0, mode);
+            try std.testing.expectEqual(if (want) |w| w.end else null, got_end);
+        }
+    }
+
+    // 2. >32 patterns sharing rare prefix dispatch to AC (not pairs) and preserve exact find/findEnd parity
+    var storage: [100][32]u8 = undefined;
+    var pats: [100][]const u8 = undefined;
+    pats[0] = "ERROR [http]";
+    pats[1] = "WARN  [cache]";
+    pats[2] = "PANIC [kernel]";
+    for (3..100) |i| {
+        pats[i] = try std.fmt.bufPrint(&storage[i], "ZZZ_MISSING_PATTERN_{d:0>5}_TOKEN", .{i});
+    }
+    var m100 = try Multi.init(alloc, &pats, .{});
+    defer m100.deinit();
+    try std.testing.expectEqualStrings("ac", m100.engineName());
+    inline for (.{ .earliest, .leftmost_first }) |mode| {
+        const want = m100.find(hay, 0, mode).?;
+        try std.testing.expectEqual(@as(?usize, want.end), m100.findEnd(hay, 0, mode));
     }
 }
 

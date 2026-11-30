@@ -130,6 +130,40 @@ const AnchorSet = struct {
     min_len: u32 = 0,
 };
 
+const max_group_keys = 24;
+const num_group_buckets = 8;
+
+const GroupKey = struct {
+    bytes: [3]u8 = .{ 0, 0, 0 },
+    begin: u32 = 0,
+    count: u32 = 0,
+    sample_id: u32 = 0,
+    sample_off: u32 = 0,
+    common_back: u32 = 0,
+    common_fwd: u32 = 0,
+    has_short_pat: bool = true,
+    next_byte_mask: [4]u64 = .{ 0, 0, 0, 0 },
+};
+
+const GroupAnchor = struct {
+    offset: u32,
+    id: u32,
+    next_byte: u8 = 0,
+};
+
+const GroupedTeddy = struct {
+    fp: u8,
+    key_count: u8,
+    fp0_fast_ok: bool,
+    max_offset: u32,
+    min_tail_len: u32,
+    lo: [3][16]u8,
+    hi: [3][16]u8,
+    bucket_keys: [num_group_buckets]u32,
+    keys: [max_group_keys]GroupKey,
+    anchors: []GroupAnchor,
+};
+
 pub const Ac = struct {
     dense: []u32,
     dense_count: u32,
@@ -154,6 +188,7 @@ pub const Ac = struct {
     use_nibble_skip: bool = false,
     start_lo: [16]u8,
     start_hi: [16]u8,
+    grouped: ?*GroupedTeddy = null,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Ac) void {
@@ -164,6 +199,10 @@ pub const Ac = struct {
         if (self.out_head.len != 0) self.allocator.free(self.out_head);
         if (self.outs.len != 0) self.allocator.free(self.outs);
         if (self.use_anchor) self.allocator.free(self.anchored);
+        if (self.grouped) |gt| {
+            if (gt.anchors.len != 0) self.allocator.free(gt.anchors);
+            self.allocator.destroy(gt);
+        }
         self.* = undefined;
     }
 
@@ -173,6 +212,24 @@ pub const Ac = struct {
             .earliest => self.findImpl(haystack, start, .earliest, false, &unused),
             .leftmost_first => self.findImpl(haystack, start, .leftmost_first, false, &unused),
         };
+    }
+
+    pub fn findEnd(self: *const Ac, haystack: []const u8, start: usize, mode: matcher.MatchMode) ?usize {
+        if (start > haystack.len) return null;
+        if (comptime has_nibble_isa) {
+            if (self.grouped) |gt| {
+                var unused: ?usize = null;
+                return switch (mode) {
+                    .earliest => self.findGrouped(gt, haystack, start, .earliest, true, false, &unused),
+                    .leftmost_first => self.findGrouped(gt, haystack, start, .leftmost_first, true, false, &unused),
+                };
+            }
+        }
+        if (mode == .earliest and !self.use_anchor) {
+            return self.findEndEarliestAc(haystack, start);
+        }
+        const hit = self.find(haystack, start, mode) orelse return null;
+        return hit.end;
     }
 
     pub fn findWatchingNul(
@@ -197,6 +254,11 @@ pub const Ac = struct {
         nul_out: *?usize,
     ) ?matcher.Match {
         if (start > haystack.len) return null;
+        if (comptime has_nibble_isa) {
+            if (self.grouped) |gt| {
+                return self.findGrouped(gt, haystack, start, mode, false, watch_nul, nul_out);
+            }
+        }
         if (self.use_anchor) return self.findAnchored(haystack, start, mode, watch_nul, nul_out);
         var best: ?Cand = null;
         if (self.empty_id) |id| {
@@ -267,7 +329,7 @@ pub const Ac = struct {
                     if (skip_res.nul_hit) return null;
                     ls.i = skip_res.pos;
                     if (ls.i >= ls.scan_end) break :outer;
-                    if (ls.i > before) {
+                    if (ls.i >= before + nibble_stride) {
                         ls.skip_backoff = 1024;
                         ls.skip_cooldown = ls.i + 16;
                     } else {
@@ -288,7 +350,8 @@ pub const Ac = struct {
                 if (nul_limit < ls.step_limit) ls.step_limit = nul_limit;
             }
 
-            if (ls.state == 0 and best == null and self.max_len <= ilp_max_pat_len) {
+            const ilp_warmup_end = start +| 192;
+            if (ls.state == 0 and best == null and self.max_len <= ilp_max_pat_len and ls.i >= ilp_warmup_end) {
                 const ov: usize = self.max_len - 1;
                 if (ls.step_limit - ls.i >= 4 * ilp_min_lane and ls.scan_end - ls.i >= 4 * ilp_min_lane + ov) {
                     const res = self.scan4Stream(haystack, ls.i, ls.step_limit, ls.scan_end, ls.ilp_lane);
@@ -307,6 +370,13 @@ pub const Ac = struct {
                     }
                     ls.i = res.pos;
                     ls.ilp_lane = res.lane;
+                }
+            } else if (best == null and self.max_len <= ilp_max_pat_len) {
+                if (ls.i < ilp_warmup_end and ilp_warmup_end < ls.step_limit) {
+                    ls.step_limit = ilp_warmup_end;
+                } else if (ls.state != 0 and ls.i >= ilp_warmup_end) {
+                    const resync_limit = ls.i +| 32;
+                    if (resync_limit < ls.step_limit) ls.step_limit = resync_limit;
                 }
             }
 
@@ -825,6 +895,671 @@ pub const Ac = struct {
             consider(best, begin, begin + pat.len, item.id, mode);
         }
     }
+
+    noinline fn findEndEarliestAc(self: *const Ac, haystack: []const u8, start: usize) ?usize {
+        if (self.empty_id != null) return start;
+        if (self.max_len == 0 or start >= haystack.len) return null;
+
+        const dense = self.dense.ptr;
+        const class_of = &self.class_of;
+        const scan_end = haystack.len;
+        const ilp_warmup_end = start +| 192;
+
+        var state: u32 = 0;
+        var i: usize = start;
+        var skip_cooldown: usize = start;
+        var skip_backoff: usize = 1024;
+        var ilp_lane: usize = ilp_min_lane;
+        var dummy_nul_checked: usize = start;
+        var dummy_nul_out: ?usize = null;
+
+        while (i < scan_end) {
+            if (comptime has_nibble_isa) {
+                const nibble_stride = nibble_lanes * 4;
+                if (self.use_nibble_skip and state == 0 and
+                    i >= skip_cooldown and i + nibble_stride <= scan_end)
+                {
+                    const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
+                    const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
+                    const before = i;
+                    const skip_res = nibbleSkip(lo_v, hi_v, haystack, i, false, &dummy_nul_checked, &dummy_nul_out);
+                    i = skip_res.pos;
+                    if (i >= scan_end) return null;
+                    if (i >= before + nibble_stride) {
+                        skip_backoff = 1024;
+                        skip_cooldown = i + 16;
+                    } else {
+                        skip_cooldown = i + skip_backoff;
+                        if (skip_backoff < 65536) skip_backoff *= 2;
+                    }
+                }
+            }
+
+            var step_limit = scan_end;
+            if (comptime has_nibble_isa) {
+                if (self.use_nibble_skip and skip_cooldown > i and skip_cooldown < step_limit) {
+                    step_limit = skip_cooldown;
+                }
+            }
+
+            if (state == 0 and self.max_len <= ilp_max_pat_len and i >= ilp_warmup_end) {
+                const ov: usize = self.max_len - 1;
+                if (step_limit - i >= 4 * ilp_min_lane and scan_end - i >= 4 * ilp_min_lane + ov) {
+                    const res = self.scan4Stream(haystack, i, step_limit, scan_end, ilp_lane);
+                    if (res.hit) {
+                        return self.resolve4StreamMatchEnd(haystack, res.pos, res.lane, res.hit_k, res.hit_n);
+                    }
+                    i = res.pos;
+                    ilp_lane = res.lane;
+                }
+            } else if (self.max_len <= ilp_max_pat_len) {
+                if (i < ilp_warmup_end and ilp_warmup_end < step_limit) {
+                    step_limit = ilp_warmup_end;
+                } else if (state != 0 and i >= ilp_warmup_end) {
+                    const resync_limit = i +| 32;
+                    if (resync_limit < step_limit) step_limit = resync_limit;
+                }
+            }
+
+            while (i < step_limit) {
+                if (state >= sparse_bit) {
+                    const next = self.stepSparse(state & payload_mask, haystack[i]);
+                    i += 1;
+                    if ((next & match_bit) != 0) return i;
+                    state = next;
+                    continue;
+                }
+                while (i + 4 <= step_limit) {
+                    const s0 = dense[state + class_of[haystack[i]]];
+                    if (s0 >= sparse_bit) {
+                        state = s0;
+                        break;
+                    }
+                    const s1 = dense[s0 + class_of[haystack[i + 1]]];
+                    if (s1 >= sparse_bit) {
+                        state = s1;
+                        i += 1;
+                        break;
+                    }
+                    const s2 = dense[s1 + class_of[haystack[i + 2]]];
+                    if (s2 >= sparse_bit) {
+                        state = s2;
+                        i += 2;
+                        break;
+                    }
+                    const s3 = dense[s2 + class_of[haystack[i + 3]]];
+                    if (s3 >= sparse_bit) {
+                        state = s3;
+                        i += 3;
+                        break;
+                    }
+                    state = s3;
+                    i += 4;
+                }
+                if (state < sparse_bit) {
+                    while (i < step_limit) {
+                        const next = dense[state + class_of[haystack[i]]];
+                        if (next >= sparse_bit) {
+                            state = next;
+                            break;
+                        }
+                        state = next;
+                        i += 1;
+                    }
+                }
+                if (state >= sparse_bit) {
+                    i += 1;
+                    if ((state & match_bit) != 0) return i;
+                }
+            }
+        }
+        return null;
+    }
+
+    noinline fn resolve4StreamMatchEnd(
+        self: *const Ac,
+        haystack: []const u8,
+        pos: usize,
+        lane: usize,
+        hit_k: usize,
+        hit_n: [4]u32,
+    ) usize {
+        const dense = self.dense.ptr;
+        const class_of = &self.class_of;
+        const limit = lane + @as(usize, self.max_len - 1);
+
+        var h: usize = 0;
+        while (h < 4) : (h += 1) {
+            if ((hit_n[h] & match_bit) != 0) break;
+        }
+        std.debug.assert(h < 4);
+
+        for (0..h) |l| {
+            const lane_base = pos + l * lane;
+            const lane_limit = lane_base + limit;
+            var abs_i = lane_base + hit_k + 1;
+            var state = hit_n[l];
+            while (abs_i < lane_limit) {
+                const next = if (state < sparse_bit)
+                    dense[state + class_of[haystack[abs_i]]]
+                else
+                    self.stepSparse(state & payload_mask, haystack[abs_i]);
+                abs_i += 1;
+                if ((next & match_bit) != 0) return abs_i;
+                state = next;
+            }
+        }
+        return pos + h * lane + hit_k + 1;
+    }
+
+    fn findGrouped(
+        self: *const Ac,
+        gt: *const GroupedTeddy,
+        haystack: []const u8,
+        start: usize,
+        comptime mode: matcher.MatchMode,
+        comptime end_only: bool,
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+    ) if (end_only) ?usize else ?matcher.Match {
+        return switch (gt.fp) {
+            2 => self.findGroupedFp(2, gt, haystack, start, mode, end_only, watch_nul, nul_out),
+            3 => self.findGroupedFp(3, gt, haystack, start, mode, end_only, watch_nul, nul_out),
+            else => unreachable,
+        };
+    }
+
+    const GroupedStatus = enum { cont, done, found_nul };
+
+    noinline fn findGroupedFp(
+        self: *const Ac,
+        comptime fp: u8,
+        gt: *const GroupedTeddy,
+        haystack: []const u8,
+        start: usize,
+        comptime mode: matcher.MatchMode,
+        comptime end_only: bool,
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+    ) if (end_only) ?usize else ?matcher.Match {
+        var lo_tab: [fp]NibbleVec = undefined;
+        var hi_tab: [fp]NibbleVec = undefined;
+        inline for (0..fp) |k| {
+            lo_tab[k] = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), gt.lo[k]));
+            hi_tab[k] = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), gt.hi[k]));
+        }
+
+        var best: ?Cand = null;
+        var pos = start;
+        var nul_checked = start;
+
+        const status: GroupedStatus = if (comptime fp == 3) blk: {
+            if (gt.key_count > num_group_buckets) {
+                break :blk self.scanGroupedSimd(fp, true, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
+            } else {
+                break :blk self.scanGroupedSimd(fp, false, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
+            }
+        } else self.scanGroupedSimd(fp, false, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
+
+        if (status == .found_nul) return null;
+
+        if (status == .cont) {
+            while (pos + fp <= haystack.len) {
+                if (best != null and doneGrouped(gt, end_only, best, pos, mode)) break;
+                const b0 = haystack[pos];
+                var bm = gt.lo[0][b0 & 0x0f] & gt.hi[0][b0 >> 4];
+                if (bm != 0) {
+                    const b1 = haystack[pos + 1];
+                    bm &= gt.lo[1][b1 & 0x0f] & gt.hi[1][b1 >> 4];
+                    if (comptime fp == 3) {
+                        if (bm != 0) {
+                            const b2 = haystack[pos + 2];
+                            bm &= gt.lo[2][b2 & 0x0f] & gt.hi[2][b2 >> 4];
+                        }
+                    }
+                    if (bm != 0) {
+                        if (self.confirmGroupedAt(fp, end_only, gt, haystack, pos, start, mode, &best, bm)) break;
+                    }
+                }
+                pos += 1;
+            }
+        }
+
+        const chosen = best orelse {
+            if (watch_nul and nul_checked < haystack.len) {
+                if (memchr.find(nibble_lanes, haystack, nul_checked, 0)) |nul_at| nul_out.* = nul_at;
+            }
+            return null;
+        };
+        if (watch_nul and nul_checked < chosen.end) {
+            if (memchr.find(nibble_lanes, haystack[0..chosen.end], nul_checked, 0)) |nul_at| {
+                nul_out.* = nul_at;
+                return null;
+            }
+        }
+        if (comptime end_only) return chosen.end;
+        return .{ .start = chosen.start, .end = chosen.end, .pattern_id = chosen.id };
+    }
+
+    inline fn scanGroupedSimd(
+        self: *const Ac,
+        comptime fp: u8,
+        comptime inline_fp3: bool,
+        comptime mode: matcher.MatchMode,
+        comptime end_only: bool,
+        comptime watch_nul: bool,
+        gt: *const GroupedTeddy,
+        haystack: []const u8,
+        start: usize,
+        pos_ref: *usize,
+        nul_checked_ref: *usize,
+        best_ref: *?Cand,
+        lo_tab: *const [fp]NibbleVec,
+        hi_tab: *const [fp]NibbleVec,
+        nul_out: *?usize,
+    ) GroupedStatus {
+        const stride = nibble_lanes * 4;
+        const zero: NibbleVec = @splat(0);
+        const lo_mask: NibbleVec = @splat(0x0f);
+        const hi_shift: NibbleVec = @splat(@as(u8, 4));
+        var pos = pos_ref.*;
+        var nul_checked = nul_checked_ref.*;
+        var local_best = best_ref.*;
+        defer {
+            pos_ref.* = pos;
+            if (watch_nul) nul_checked_ref.* = nul_checked;
+            best_ref.* = local_best;
+        }
+
+        // Phase 1: fast inner loop while no candidate match has been accepted yet (`local_best == null`).
+        if (local_best == null) {
+            if (gt.fp0_fast_ok) {
+                const fast_extra: usize = fp - 1;
+                var fp0_hits: u32 = 0;
+                while (pos + stride + fast_extra <= haystack.len) {
+                    var r0s: [4]NibbleVec = undefined;
+                    var min_b: NibbleVec = @splat(1);
+                    inline for (0..4) |w| {
+                        const at = pos + w * nibble_lanes;
+                        const b0: NibbleVec = haystack[at..][0..nibble_lanes].*;
+                        r0s[w] = nibble_isa.lookup(lo_tab[0], b0 & lo_mask) & nibble_isa.lookup(hi_tab[0], b0 >> hi_shift);
+                        if (watch_nul) min_b = if (w == 0) b0 else @min(min_b, b0);
+                    }
+                    const combined0 = (r0s[0] | r0s[1]) | (r0s[2] | r0s[3]);
+                    const nul_mask: NibbleVec = if (watch_nul)
+                        @select(u8, min_b == zero, @as(NibbleVec, @splat(0xFF)), zero)
+                    else
+                        zero;
+                    const check_v = if (watch_nul) combined0 | nul_mask else combined0;
+                    if (@reduce(.Or, check_v) == 0) {
+                        @branchHint(.likely);
+                        pos += stride;
+                        if (watch_nul) nul_checked = pos;
+                        continue;
+                    }
+                    const block_has_nul = watch_nul and @reduce(.Or, nul_mask) != 0;
+                    if (watch_nul and !block_has_nul) nul_checked = pos + stride;
+                    if (@reduce(.Or, combined0) != 0) {
+                        fp0_hits += 1;
+                        inline for (0..4) |w| {
+                            const at = pos + w * nibble_lanes;
+                            if (local_best != null and doneGrouped(gt, end_only, local_best, at, mode)) return .done;
+                            if (@reduce(.Or, r0s[w]) != 0) {
+                                const b1: NibbleVec = haystack[at + 1 ..][0..nibble_lanes].*;
+                                var acc = r0s[w] & (nibble_isa.lookup(lo_tab[1], b1 & lo_mask) & nibble_isa.lookup(hi_tab[1], b1 >> hi_shift));
+                                if (comptime fp == 3) {
+                                    if (@reduce(.Or, acc) != 0) {
+                                        const b2: NibbleVec = haystack[at + 2 ..][0..nibble_lanes].*;
+                                        acc &= nibble_isa.lookup(lo_tab[2], b2 & lo_mask) & nibble_isa.lookup(hi_tab[2], b2 >> hi_shift);
+                                    }
+                                }
+                                if (@reduce(.Or, acc) != 0) {
+                                    if (self.scanGroupedVec(fp, 0, mode, end_only, gt, haystack, at, start, &local_best, acc)) return .done;
+                                }
+                            }
+                        }
+                    }
+                    if (watch_nul and local_best == null and block_has_nul) {
+                        if (memchr.find(nibble_lanes, haystack[0 .. pos + stride], nul_checked, 0)) |nul_at| {
+                            nul_out.* = nul_at;
+                            return .found_nul;
+                        }
+                        nul_checked = pos + stride;
+                    }
+                    pos += stride;
+                    if (local_best != null or fp0_hits >= 4) break;
+                }
+            }
+
+            if (local_best == null) {
+                const shift_back: usize = if (comptime inline_fp3) 2 else 1;
+                const extra_load: usize = if (comptime fp == 3 and !inline_fp3) 1 else 0;
+                var prev_r0: NibbleVec = zero;
+                var prev_r1: NibbleVec = zero;
+                const start_1b = pos;
+                var cur_pos = pos;
+                while (cur_pos + stride + extra_load <= haystack.len) {
+                    var accs: [4]NibbleVec = undefined;
+                    var min_b: NibbleVec = @splat(1);
+                    inline for (0..4) |w| {
+                        const at = cur_pos + w * nibble_lanes;
+                        const b: NibbleVec = haystack[at..][0..nibble_lanes].*;
+                        const lo_idx = b & lo_mask;
+                        const hi_idx = b >> hi_shift;
+                        const r0 = nibble_isa.lookup(lo_tab[0], lo_idx) & nibble_isa.lookup(hi_tab[0], hi_idx);
+                        const r1 = nibble_isa.lookup(lo_tab[1], lo_idx) & nibble_isa.lookup(hi_tab[1], hi_idx);
+                        if (comptime inline_fp3) {
+                            const r2 = nibble_isa.lookup(lo_tab[2], lo_idx) & nibble_isa.lookup(hi_tab[2], hi_idx);
+                            const r0_s2 = nibble_isa.shift(prev_r0, r0, nibble_lanes - 2);
+                            const r1_s1 = nibble_isa.shift(prev_r1, r1, nibble_lanes - 1);
+                            accs[w] = (r0_s2 & r1_s1) & r2;
+                            prev_r0 = r0;
+                            prev_r1 = r1;
+                        } else {
+                            const r0_s1 = nibble_isa.shift(prev_r0, r0, nibble_lanes - 1);
+                            accs[w] = r0_s1 & r1;
+                            prev_r0 = r0;
+                        }
+                        if (watch_nul) min_b = if (w == 0) b else @min(min_b, b);
+                    }
+                    const combined = (accs[0] | accs[1]) | (accs[2] | accs[3]);
+                    const nul_mask: NibbleVec = if (watch_nul)
+                        @select(u8, min_b == zero, @as(NibbleVec, @splat(0xFF)), zero)
+                    else
+                        zero;
+                    const check_v = if (watch_nul) combined | nul_mask else combined;
+                    if (@reduce(.Or, check_v) == 0) {
+                        @branchHint(.likely);
+                        cur_pos += stride;
+                        if (watch_nul) nul_checked = cur_pos;
+                        continue;
+                    }
+                    const block_has_nul = watch_nul and @reduce(.Or, nul_mask) != 0;
+                    if (watch_nul and !block_has_nul) nul_checked = cur_pos + stride;
+                    inline for (0..4) |w| {
+                        const at = cur_pos + w * nibble_lanes;
+                        if (local_best != null and doneGrouped(gt, end_only, local_best, at -| shift_back, mode)) {
+                            pos = if (cur_pos > start_1b) cur_pos - shift_back else start_1b;
+                            return .done;
+                        }
+                        if (@reduce(.Or, accs[w]) != 0) {
+                            const acc = if (comptime fp == 3 and !inline_fp3) blk: {
+                                const b2: NibbleVec = haystack[at + 1 ..][0..nibble_lanes].*;
+                                break :blk accs[w] & (nibble_isa.lookup(lo_tab[2], b2 & lo_mask) & nibble_isa.lookup(hi_tab[2], b2 >> hi_shift));
+                            } else accs[w];
+                            if (@reduce(.Or, acc) != 0) {
+                                if (self.scanGroupedVec(fp, shift_back, mode, end_only, gt, haystack, at, start, &local_best, acc)) {
+                                    pos = if (cur_pos > start_1b) cur_pos - shift_back else start_1b;
+                                    return .done;
+                                }
+                            }
+                        }
+                    }
+                    if (watch_nul and local_best == null and block_has_nul) {
+                        if (memchr.find(nibble_lanes, haystack[0 .. cur_pos + stride], nul_checked, 0)) |nul_at| {
+                            nul_out.* = nul_at;
+                            return .found_nul;
+                        }
+                        nul_checked = cur_pos + stride;
+                    }
+                    cur_pos += stride;
+                    if (local_best != null) break;
+                }
+                if (cur_pos > start_1b) pos = cur_pos - shift_back;
+            }
+        }
+
+        // Phase 2: drain remaining window once `local_best != null` until `doneGrouped()` fires.
+        const fast_extra2: usize = fp - 1;
+        while (pos + stride + fast_extra2 <= haystack.len) {
+            if (doneGrouped(gt, end_only, local_best, pos, mode)) return .done;
+            var accs: [4]NibbleVec = undefined;
+            inline for (0..4) |w| {
+                const at = pos + w * nibble_lanes;
+                const b0: NibbleVec = haystack[at..][0..nibble_lanes].*;
+                var acc = nibble_isa.lookup(lo_tab[0], b0 & lo_mask) & nibble_isa.lookup(hi_tab[0], b0 >> hi_shift);
+                const b1: NibbleVec = haystack[at + 1 ..][0..nibble_lanes].*;
+                acc &= nibble_isa.lookup(lo_tab[1], b1 & lo_mask) & nibble_isa.lookup(hi_tab[1], b1 >> hi_shift);
+                if (comptime inline_fp3) {
+                    const b2: NibbleVec = haystack[at + 2 ..][0..nibble_lanes].*;
+                    acc &= nibble_isa.lookup(lo_tab[2], b2 & lo_mask) & nibble_isa.lookup(hi_tab[2], b2 >> hi_shift);
+                }
+                accs[w] = acc;
+            }
+            const combined = (accs[0] | accs[1]) | (accs[2] | accs[3]);
+            if (@reduce(.Or, combined) == 0) {
+                pos += stride;
+                continue;
+            }
+            inline for (0..4) |w| {
+                const at = pos + w * nibble_lanes;
+                if (doneGrouped(gt, end_only, local_best, at, mode)) return .done;
+                if (@reduce(.Or, accs[w]) != 0) {
+                    const acc = if (comptime fp == 3 and !inline_fp3) blk: {
+                        const b2: NibbleVec = haystack[at + 2 ..][0..nibble_lanes].*;
+                        break :blk accs[w] & (nibble_isa.lookup(lo_tab[2], b2 & lo_mask) & nibble_isa.lookup(hi_tab[2], b2 >> hi_shift));
+                    } else accs[w];
+                    if (@reduce(.Or, acc) != 0) {
+                        if (self.scanGroupedVec(fp, 0, mode, end_only, gt, haystack, at, start, &local_best, acc)) return .done;
+                    }
+                }
+            }
+            pos += stride;
+        }
+        return .cont;
+    }
+
+    noinline fn scanGroupedVec(
+        self: *const Ac,
+        comptime fp: u8,
+        comptime shift_back: usize,
+        comptime mode: matcher.MatchMode,
+        comptime end_only: bool,
+        gt: *const GroupedTeddy,
+        haystack: []const u8,
+        pos: usize,
+        start: usize,
+        best: *?Cand,
+        acc: NibbleVec,
+    ) bool {
+        const acc_bytes: [nibble_lanes]u8 = acc;
+        if (comptime builtin.cpu.arch == .aarch64 and nibble_lanes == 16) {
+            var bits = nonzero16(acc);
+            while (bits != 0) {
+                @branchHint(.unlikely);
+                const tz = @ctz(bits);
+                const lane: usize = tz >> 2;
+                bits &= ~(@as(u64, 0xF) << @intCast(tz));
+                const at = (pos + lane) - shift_back;
+                if (at >= haystack.len) continue;
+                if (best.* != null and doneGrouped(gt, end_only, best.*, at, mode)) return true;
+                if (self.confirmGroupedAt(fp, end_only, gt, haystack, at, start, mode, best, acc_bytes[lane])) return true;
+            }
+            return false;
+        } else if (comptime builtin.cpu.arch.endian() == .little) {
+            const MaskInt = @Int(.unsigned, nibble_lanes);
+            const zero: NibbleVec = @splat(0);
+            var bits: MaskInt = @bitCast(acc != zero);
+            while (bits != 0) {
+                @branchHint(.unlikely);
+                const lane: usize = @ctz(bits);
+                bits &= bits - 1;
+                const at = (pos + lane) - shift_back;
+                if (at >= haystack.len) continue;
+                if (best.* != null and doneGrouped(gt, end_only, best.*, at, mode)) return true;
+                if (self.confirmGroupedAt(fp, end_only, gt, haystack, at, start, mode, best, acc_bytes[lane])) return true;
+            }
+            return false;
+        } else if (comptime nibble_lanes == 16) {
+            var bits = nonzero16(acc);
+            while (bits != 0) {
+                @branchHint(.unlikely);
+                const tz = @ctz(bits);
+                const lane: usize = tz >> 2;
+                bits &= ~(@as(u64, 0xF) << @intCast(tz));
+                const at = (pos + lane) - shift_back;
+                if (at >= haystack.len) continue;
+                if (best.* != null and doneGrouped(gt, end_only, best.*, at, mode)) return true;
+                if (self.confirmGroupedAt(fp, end_only, gt, haystack, at, start, mode, best, acc_bytes[lane])) return true;
+            }
+            return false;
+        } else {
+            const halves: [2]@Vector(16, u8) = @bitCast(acc);
+            var half: usize = 0;
+            while (half < 2) : (half += 1) {
+                var bits = nonzero16(halves[half]);
+                while (bits != 0) {
+                    @branchHint(.unlikely);
+                    const tz = @ctz(bits);
+                    const lane: usize = half * 16 + (tz >> 2);
+                    bits &= ~(@as(u64, 0xF) << @intCast(tz));
+                    const at = (pos + lane) - shift_back;
+                    if (at >= haystack.len) continue;
+                    if (best.* != null and doneGrouped(gt, end_only, best.*, at, mode)) return true;
+                    if (self.confirmGroupedAt(fp, end_only, gt, haystack, at, start, mode, best, acc_bytes[lane])) return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    inline fn confirmGroupedAt(
+        self: *const Ac,
+        comptime fp: u8,
+        comptime end_only: bool,
+        gt: *const GroupedTeddy,
+        haystack: []const u8,
+        at: usize,
+        start: usize,
+        comptime mode: matcher.MatchMode,
+        best: *?Cand,
+        bucket_mask: u8,
+    ) bool {
+        if (at + fp > haystack.len) return false;
+        var key_bits: u32 = 0;
+        var bm = bucket_mask;
+        while (bm != 0) {
+            const bucket = @ctz(bm);
+            bm &= bm - 1;
+            key_bits |= gt.bucket_keys[bucket];
+        }
+
+        var found = false;
+        while (key_bits != 0) {
+            const g: usize = @ctz(key_bits);
+            key_bits &= key_bits - 1;
+            const k = &gt.keys[g];
+
+            // O(1) exact fp-byte key verification rejects Teddy ghost-byte false positives immediately.
+            if (self.ignore_case) {
+                if (ascii.fold(haystack[at]) != k.bytes[0]) continue;
+                if (ascii.fold(haystack[at + 1]) != k.bytes[1]) continue;
+                if (comptime fp == 3) {
+                    if (ascii.fold(haystack[at + 2]) != k.bytes[2]) continue;
+                }
+            } else {
+                if (haystack[at] != k.bytes[0] or haystack[at + 1] != k.bytes[1]) continue;
+                if (comptime fp == 3) {
+                    if (haystack[at + 2] != k.bytes[2]) continue;
+                }
+            }
+
+            if (k.count == 1) {
+                const a = gt.anchors[k.begin];
+                if (at >= a.offset) {
+                    const pat_start = at - @as(usize, a.offset);
+                    if (pat_start >= start) {
+                        const pat = self.patterns[a.id];
+                        if (matchesAtFast(pat, haystack, pat_start, self.ignore_case)) {
+                            consider(best, pat_start, pat_start + pat.len, a.id, mode);
+                            found = true;
+                            if (comptime mode == .leftmost_first) {
+                                if (gt.max_offset == 0) return true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            // Multi-pattern group: verify the shared common slice around the key in O(1).
+            if (at < k.common_back) break;
+            const c_start = at - @as(usize, k.common_back);
+            if (c_start < start) break;
+            const c_end = at + fp + @as(usize, k.common_fwd);
+            if (c_end > haystack.len) break;
+            const sample = self.patterns[k.sample_id];
+            const sample_slice = sample[k.sample_off - k.common_back .. k.sample_off + fp + k.common_fwd];
+            if (!matchesAtFast(sample_slice, haystack, c_start, self.ignore_case)) break;
+
+            const list = gt.anchors[k.begin..][0..k.count];
+            if (!k.has_short_pat) {
+                if (c_end >= haystack.len) break;
+                const nb = if (self.ignore_case) ascii.fold(haystack[c_end]) else haystack[c_end];
+                if ((k.next_byte_mask[nb >> 6] & (@as(u64, 1) << @intCast(nb & 63))) == 0) break;
+                if (k.count > 8) {
+                    var lo_idx: usize = 0;
+                    var hi_idx: usize = list.len;
+                    while (lo_idx < hi_idx) {
+                        const mid = lo_idx + (hi_idx - lo_idx) / 2;
+                        if (list[mid].next_byte < nb) lo_idx = mid + 1 else hi_idx = mid;
+                    }
+                    var idx = lo_idx;
+                    while (idx < list.len and list[idx].next_byte == nb) : (idx += 1) {
+                        const a = list[idx];
+                        if (at < a.offset) continue;
+                        const pat_start = at - @as(usize, a.offset);
+                        if (pat_start < start) continue;
+                        const pat = self.patterns[a.id];
+                        if (!matchesAtFast(pat, haystack, pat_start, self.ignore_case)) continue;
+                        consider(best, pat_start, pat_start + pat.len, a.id, mode);
+                        found = true;
+                    }
+                } else {
+                    for (list) |a| {
+                        if (a.next_byte != nb) continue;
+                        if (at < a.offset) continue;
+                        const pat_start = at - @as(usize, a.offset);
+                        if (pat_start < start) continue;
+                        const pat = self.patterns[a.id];
+                        if (!matchesAtFast(pat, haystack, pat_start, self.ignore_case)) continue;
+                        consider(best, pat_start, pat_start + pat.len, a.id, mode);
+                        found = true;
+                    }
+                }
+            } else {
+                for (list) |a| {
+                    if (at < a.offset) continue;
+                    const pat_start = at - @as(usize, a.offset);
+                    if (pat_start < start) continue;
+                    const pat = self.patterns[a.id];
+                    if (!matchesAtFast(pat, haystack, pat_start, self.ignore_case)) continue;
+                    consider(best, pat_start, pat_start + pat.len, a.id, mode);
+                    found = true;
+                }
+            }
+            break;
+        }
+        if (found and doneGrouped(gt, end_only, best.*, at + 1, mode)) return true;
+        return false;
+    }
+
+    inline fn doneGrouped(
+        gt: *const GroupedTeddy,
+        comptime end_only: bool,
+        best: ?Cand,
+        at: usize,
+        comptime mode: matcher.MatchMode,
+    ) bool {
+        const chosen = best orelse return false;
+        return switch (mode) {
+            .leftmost_first => at -| @as(usize, gt.max_offset) > chosen.start,
+            .earliest => if (comptime end_only)
+                at + @as(usize, gt.min_tail_len) >= chosen.end
+            else
+                at + @as(usize, gt.min_tail_len) > chosen.end,
+        };
+    }
 };
 
 const BuildNode = struct {
@@ -891,8 +1626,52 @@ pub fn build(
             .use_nibble_skip = false,
             .start_lo = @splat(0),
             .start_hi = @splat(0),
+            .grouped = null,
             .allocator = allocator,
         };
+    }
+
+    // Fast path 2: when a large pattern set collapses into <= 24 unique rarest 3-byte
+    // (or <= 12 unique 2-byte) fingerprints, use a grouped SIMD Teddy prefilter with O(1)
+    // key/common-window verification and skip building the full AC tables altogether.
+    if (comptime has_nibble_isa) {
+        const grouped_isa_ok = if (comptime static_nibble_isa)
+            true
+        else if (comptime runtime_nibble_isa)
+            cpuid.detectX86().ssse3
+        else
+            false;
+        if (grouped_isa_ok and empty_id == null and non_empty_count > 0) {
+            if (try tryBuildGroupedTeddy(allocator, patterns, non_empty_count, ignore_case)) |gt| {
+                return .{
+                    .dense = &.{},
+                    .dense_count = 0,
+                    .class_of = @splat(0),
+                    .nclasses = 1,
+                    .inv_nclasses = @as(u64, 1) << 32,
+                    .sparse_states = &.{},
+                    .sparse_edge_bytes = &.{},
+                    .sparse_edge_next = &.{},
+                    .out_head = &.{},
+                    .outs = &.{},
+                    .max_len = max_len,
+                    .empty_id = empty_id,
+                    .ignore_case = ignore_case,
+                    .patterns = patterns,
+                    .anchored = &.{},
+                    .spans = @splat(.{}),
+                    .members = .{},
+                    .max_off = gt.max_offset,
+                    .min_len = gt.min_tail_len,
+                    .use_anchor = false,
+                    .use_nibble_skip = false,
+                    .start_lo = @splat(0),
+                    .start_hi = @splat(0),
+                    .grouped = gt,
+                    .allocator = allocator,
+                };
+            }
+        }
     }
 
     // 1. Build compact linked-edge trie (20 bytes/node, zero per-node heap allocations).
@@ -1305,6 +2084,342 @@ fn toMatch(best: ?Cand) ?matcher.Match {
 
 fn equalAt(pat: []const u8, hay: []const u8, ignore: bool) bool {
     return if (ignore) std.ascii.eqlIgnoreCase(pat, hay) else std.mem.eql(u8, pat, hay);
+}
+
+inline fn matchesAtFast(pat: []const u8, haystack: []const u8, at: usize, ignore: bool) bool {
+    const m = pat.len;
+    if (at > haystack.len or m > haystack.len - at) return false;
+    const slice = haystack[at..][0..m];
+    if (!ignore) {
+        if (m <= 16) {
+            if (m >= 8) {
+                const a0: u64 = @bitCast(pat[0..8].*);
+                const b0: u64 = @bitCast(slice[0..8].*);
+                const a1: u64 = @bitCast(pat[m - 8 ..][0..8].*);
+                const b1: u64 = @bitCast(slice[m - 8 ..][0..8].*);
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            if (m >= 4) {
+                const a0: u32 = @bitCast(pat[0..4].*);
+                const b0: u32 = @bitCast(slice[0..4].*);
+                const a1: u32 = @bitCast(pat[m - 4 ..][0..4].*);
+                const b1: u32 = @bitCast(slice[m - 4 ..][0..4].*);
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            if (m >= 2) {
+                const a0: u16 = @bitCast(pat[0..2].*);
+                const b0: u16 = @bitCast(slice[0..2].*);
+                const a1: u16 = @bitCast(pat[m - 2 ..][0..2].*);
+                const b1: u16 = @bitCast(slice[m - 2 ..][0..2].*);
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            return m == 0 or pat[0] == slice[0];
+        }
+        return std.mem.eql(u8, pat, slice);
+    }
+    return std.ascii.eqlIgnoreCase(pat, slice);
+}
+
+fn nonzero16(block: @Vector(16, u8)) u64 {
+    const hits = block != @as(@Vector(16, u8), @splat(0));
+    const flags: @Vector(16, u8) = @select(u8, hits, @as(@Vector(16, u8), @splat(@as(u8, 0xFF))), @as(@Vector(16, u8), @splat(@as(u8, 0))));
+    return memchr.nibbleMask(flags);
+}
+
+fn pickGroupWindow(pat: []const u8, fp: u8, ignore_case: bool) struct { off: u32, key: [3]u8 } {
+    const max_scan = @min(pat.len - fp + 1, 64);
+    var best_off: usize = 0;
+    var best_score: u32 = std.math.maxInt(u32);
+    for (0..max_scan) |off| {
+        const w = pat[off .. off + fp];
+        var score: u32 = 0;
+        for (0..fp) |k| {
+            const raw = w[k];
+            const b = if (ignore_case) ascii.fold(raw) else raw;
+            const forms = ascii.caseVariants(b);
+            const r: u32 = if (ignore_case)
+                @max(frequency.default_rank[forms[0]], frequency.default_rank[forms[1]])
+            else
+                frequency.default_rank[b];
+            score += r;
+            if (b == '=' or b == ':') score += 120;
+        }
+        // Penalize all-digit runs (common in timestamps/counters), while keeping mixed hex/alnum rare.
+        if (fp >= 2 and std.ascii.isDigit(w[0]) and std.ascii.isDigit(w[1])) {
+            if (fp == 3 and std.ascii.isDigit(w[2])) {
+                score += 380;
+            } else {
+                score += 140;
+            }
+        } else if (fp == 3 and std.ascii.isDigit(w[1]) and std.ascii.isDigit(w[2])) {
+            score += 140;
+        }
+        // Only penalize adjacent repeated common bytes; keep rare repeats like "ZZZ" intact so
+        // shared-prefix missing patterns collapse into a single rare key.
+        if (fp >= 2 and ascii.eq(w[0], w[1], ignore_case)) {
+            const b0 = if (ignore_case) ascii.fold(w[0]) else w[0];
+            if (frequency.default_rank[b0] > 100) score += 100;
+        }
+        if (fp == 3 and ascii.eq(w[1], w[2], ignore_case)) {
+            const b1 = if (ignore_case) ascii.fold(w[1]) else w[1];
+            if (frequency.default_rank[b1] > 100) score += 100;
+        }
+        score = score * 64 + @as(u32, @intCast(off));
+        if (score < best_score) {
+            best_score = score;
+            best_off = off;
+        }
+    }
+    var key: [3]u8 = .{ 0, 0, 0 };
+    for (0..fp) |k| {
+        const raw = pat[best_off + k];
+        key[k] = if (ignore_case) ascii.fold(raw) else raw;
+    }
+    return .{ .off = @intCast(best_off), .key = key };
+}
+
+fn tryBuildGroupedTeddy(
+    allocator: std.mem.Allocator,
+    patterns: []const []const u8,
+    non_empty_count: usize,
+    ignore_case: bool,
+) !?*GroupedTeddy {
+    var min_len: usize = std.math.maxInt(usize);
+    for (patterns) |pat| {
+        if (pat.len < 2) return null;
+        min_len = @min(min_len, pat.len);
+    }
+    const fp: u8 = @intCast(@min(min_len, 3));
+    const key_cap: usize = if (fp == 3) max_group_keys else 12;
+
+    const DraftItem = struct { offset: u32, id: u32, key_idx: u8 };
+    const draft = try allocator.alloc(DraftItem, non_empty_count);
+    defer allocator.free(draft);
+
+    var unique_keys: [max_group_keys][3]u8 = undefined;
+    var key_counts: [max_group_keys]u32 = @splat(0);
+    var num_keys: usize = 0;
+    var max_offset: u32 = 0;
+    var min_tail_len: u32 = std.math.maxInt(u32);
+    var filled: usize = 0;
+
+    for (patterns, 0..) |pat, id_usize| {
+        const pick = pickGroupWindow(pat, fp, ignore_case);
+        var found_idx: ?usize = null;
+        for (0..num_keys) |g| {
+            const uk = unique_keys[g];
+            if (uk[0] == pick.key[0] and uk[1] == pick.key[1] and (fp == 2 or uk[2] == pick.key[2])) {
+                found_idx = g;
+                break;
+            }
+        }
+        const g_idx = found_idx orelse blk: {
+            if (num_keys >= key_cap) return null;
+            const created = num_keys;
+            unique_keys[created] = pick.key;
+            num_keys += 1;
+            break :blk created;
+        };
+        key_counts[g_idx] += 1;
+        draft[filled] = .{ .offset = pick.off, .id = @intCast(id_usize), .key_idx = @intCast(g_idx) };
+        filled += 1;
+        max_offset = @max(max_offset, pick.off);
+        min_tail_len = @min(min_tail_len, @as(u32, @intCast(pat.len)) - pick.off);
+    }
+    if (num_keys == 0) return null;
+
+    const anchors = try allocator.alloc(GroupAnchor, filled);
+    errdefer allocator.free(anchors);
+    const gt = try allocator.create(GroupedTeddy);
+    errdefer allocator.destroy(gt);
+
+    gt.* = .{
+        .fp = fp,
+        .key_count = @intCast(num_keys),
+        .fp0_fast_ok = false,
+        .max_offset = max_offset,
+        .min_tail_len = min_tail_len,
+        .lo = @splat(@splat(0)),
+        .hi = @splat(@splat(0)),
+        .bucket_keys = @splat(0),
+        .keys = @splat(.{}),
+        .anchors = anchors,
+    };
+
+    var cursor: u32 = 0;
+    for (0..num_keys) |g| {
+        gt.keys[g] = .{
+            .bytes = unique_keys[g],
+            .begin = cursor,
+            .count = key_counts[g],
+        };
+        cursor += key_counts[g];
+    }
+    var placed: [max_group_keys]u32 = @splat(0);
+    for (draft[0..filled]) |item| {
+        const g = item.key_idx;
+        const dst = gt.keys[g].begin + placed[g];
+        anchors[dst] = .{ .offset = item.offset, .id = item.id };
+        placed[g] += 1;
+    }
+
+    // Compute per-group common slice around the fingerprint key and optional next-byte filter/sorting.
+    const AnchorSort = struct {
+        fn lessThan(_: void, a: GroupAnchor, b: GroupAnchor) bool {
+            if (a.next_byte != b.next_byte) return a.next_byte < b.next_byte;
+            return a.id < b.id;
+        }
+    };
+    for (0..num_keys) |g| {
+        const k = &gt.keys[g];
+        const list = anchors[k.begin..][0..k.count];
+        const first = list[0];
+        const p0 = patterns[first.id];
+        k.sample_id = first.id;
+        k.sample_off = first.offset;
+        if (k.count == 1) continue;
+
+        var c_back: usize = first.offset;
+        var c_fwd: usize = p0.len - first.offset - fp;
+        for (list[1..]) |a| {
+            const p = patterns[a.id];
+            const max_b = @min(c_back, @as(usize, a.offset));
+            var b_len: usize = 0;
+            while (b_len < max_b) : (b_len += 1) {
+                if (!ascii.eq(p0[first.offset - 1 - b_len], p[a.offset - 1 - b_len], ignore_case)) break;
+            }
+            c_back = b_len;
+
+            const max_f = @min(c_fwd, p.len - a.offset - fp);
+            var f_len: usize = 0;
+            while (f_len < max_f) : (f_len += 1) {
+                if (!ascii.eq(p0[first.offset + fp + f_len], p[a.offset + fp + f_len], ignore_case)) break;
+            }
+            c_fwd = f_len;
+        }
+        k.common_back = @intCast(c_back);
+        k.common_fwd = @intCast(c_fwd);
+
+        var any_short = false;
+        for (list) |a| {
+            const p = patterns[a.id];
+            if (p.len <= @as(usize, a.offset) + fp + c_fwd) {
+                any_short = true;
+                break;
+            }
+        }
+        k.has_short_pat = any_short;
+        if (!any_short) {
+            var nb_counts: [256]u32 = @splat(0);
+            var max_nb_count: u32 = 0;
+            for (list) |*a| {
+                const p = patterns[a.id];
+                const raw = p[@as(usize, a.offset) + fp + c_fwd];
+                const nb = if (ignore_case) ascii.fold(raw) else raw;
+                a.next_byte = nb;
+                k.next_byte_mask[nb >> 6] |= (@as(u64, 1) << @intCast(nb & 63));
+                nb_counts[nb] += 1;
+                if (nb_counts[nb] > max_nb_count) max_nb_count = nb_counts[nb];
+            }
+            // Guard against large groups with only a short shared substring (< 8 bytes) and many
+            // patterns per next-byte bucket, where the hybrid AC automaton guarantees O(1)/byte.
+            const common_len = c_back + fp + c_fwd;
+            if (k.count > 16 and max_nb_count > 16 and common_len < 8) {
+                allocator.free(anchors);
+                allocator.destroy(gt);
+                return null;
+            }
+            if (k.count > 8) {
+                std.sort.pdq(GroupAnchor, list, {}, AnchorSort.lessThan);
+            }
+        } else {
+            const common_len = c_back + fp + c_fwd;
+            if (k.count > 16 and common_len < 8) {
+                allocator.free(anchors);
+                allocator.destroy(gt);
+                return null;
+            }
+        }
+    }
+
+    // Balanced ghost-byte-aware bucket assignment for the `num_keys` unique fingerprints.
+    var bucket_cnt: [num_group_buckets]u8 = @splat(0);
+    var bucket_bytes: [num_group_buckets][3][8]u8 = undefined;
+    var bucket_byte_len: [num_group_buckets][3]u8 = @splat(@splat(0));
+
+    for (0..num_keys) |g| {
+        const uk = unique_keys[g];
+        var min_cnt: u8 = std.math.maxInt(u8);
+        for (bucket_cnt) |c| min_cnt = @min(min_cnt, c);
+
+        var best_bucket: u3 = 0;
+        var best_score: u32 = std.math.maxInt(u32);
+        for (0..num_group_buckets) |b_usize| {
+            if (bucket_cnt[b_usize] != min_cnt) continue;
+            var score: u32 = 0;
+            for (0..fp) |k_idx| {
+                const ch = uk[k_idx];
+                const prev_len = bucket_byte_len[b_usize][k_idx];
+                if (prev_len > 0) {
+                    const forms = if (ignore_case) ascii.caseVariants(ch) else [2]u8{ ch, ch };
+                    const prevs = bucket_bytes[b_usize][k_idx][0..prev_len];
+                    for (prevs) |prev| {
+                        for (forms, 0..) |fch, fi| {
+                            if (fi == 1 and forms[1] == forms[0]) continue;
+                            if (prev == fch) {
+                                score += 180;
+                            } else {
+                                const g1: u8 = (prev & 0xF0) | (fch & 0x0F);
+                                const g2: u8 = (fch & 0xF0) | (prev & 0x0F);
+                                score += (@as(u32, frequency.default_rank[g1]) + @as(u32, frequency.default_rank[g2])) / 2;
+                            }
+                        }
+                    }
+                }
+            }
+            if (score < best_score) {
+                best_score = score;
+                best_bucket = @intCast(b_usize);
+            }
+        }
+
+        const bucket = best_bucket;
+        const bit: u8 = @as(u8, 1) << bucket;
+        gt.bucket_keys[bucket] |= @as(u32, 1) << @intCast(g);
+        bucket_cnt[bucket] += 1;
+
+        for (0..fp) |k_idx| {
+            const b = uk[k_idx];
+            const forms = if (ignore_case) ascii.caseVariants(b) else [2]u8{ b, b };
+            gt.lo[k_idx][forms[0] & 0x0f] |= bit;
+            gt.hi[k_idx][forms[0] >> 4] |= bit;
+            const idx0 = bucket_byte_len[bucket][k_idx];
+            if (idx0 < 8) {
+                bucket_bytes[bucket][k_idx][idx0] = forms[0];
+                bucket_byte_len[bucket][k_idx] = idx0 + 1;
+            }
+            if (forms[1] != forms[0]) {
+                gt.lo[k_idx][forms[1] & 0x0f] |= bit;
+                gt.hi[k_idx][forms[1] >> 4] |= bit;
+                const idx1 = bucket_byte_len[bucket][k_idx];
+                if (idx1 < 8) {
+                    bucket_bytes[bucket][k_idx][idx1] = forms[1];
+                    bucket_byte_len[bucket][k_idx] = idx1 + 1;
+                }
+            }
+        }
+    }
+
+    var fp0_ascii_pass: u32 = 0;
+    var fp0_rank_sum: u32 = 0;
+    for (0..256) |b| {
+        if ((gt.lo[0][b & 0x0f] & gt.hi[0][b >> 4]) != 0) {
+            fp0_rank_sum += frequency.default_rank[b];
+            if (b >= 0x20 and b <= 0x7E) fp0_ascii_pass += 1;
+        }
+    }
+    gt.fp0_fast_ok = (fp0_ascii_pass == 0 or fp0_rank_sum <= 100);
+    return gt;
 }
 
 fn buildAnchor(allocator: std.mem.Allocator, patterns: []const []const u8, ignore: bool) !AnchorSet {
@@ -1900,5 +3015,152 @@ test "4-stream ILP findWatchingNul: before lane 0, between lanes, inside match, 
         const straddle_hit = ac.findWatchingNul(hay, 0, mode, &nul_at).?;
         try std.testing.expectEqual(straddle_pos, straddle_hit.start);
         try std.testing.expectEqual(@as(?usize, null), nul_at);
+    }
+}
+
+test "GroupedTeddy: 500-pattern dense/rare sets, binary-search group verify, short-pat groups, findEnd, NUL, and OOM" {
+    if (comptime !has_nibble_isa) return;
+    const alloc = std.testing.allocator;
+
+    // 1. 500-pattern set matching p500_dense shape: 5 active + 495 shared-prefix missing patterns
+    const n_pats = 500;
+    var storage = try alloc.alloc([32]u8, n_pats);
+    defer alloc.free(storage);
+    var pats = try alloc.alloc([]const u8, n_pats);
+    defer alloc.free(pats);
+
+    pats[0] = "ERROR [http]";
+    pats[1] = "WARN  [cache]";
+    pats[2] = "DEBUG [db]";
+    pats[3] = "FATAL [auth]";
+    pats[4] = "DEADLOCK [tx]";
+    for (5..n_pats) |i| {
+        pats[i] = try std.fmt.bufPrint(&storage[i], "ZZZ_MISSING_PATTERN_{d:0>5}_TOKEN", .{i});
+    }
+
+    inline for (.{ false, true }) |ignore_case| {
+        var ac = try build(alloc, pats, ignore_case);
+        defer ac.deinit();
+        try std.testing.expect(ac.grouped != null);
+
+        var buf: [256]u8 = @splat(' ');
+        // Decoys: partial key / partial common prefix / bad next_byte + real match in group #499
+        const hay_items = [_]struct { off: usize, text: []const u8, expect_id: u32 }{
+            .{ .off = 0, .text = if (ignore_case) "error [http]" else "ERROR [http]", .expect_id = 0 },
+            .{ .off = 1, .text = if (ignore_case) "debug [db]" else "DEBUG [db]", .expect_id = 2 },
+            .{ .off = 15, .text = if (ignore_case) "warn  [cache]" else "WARN  [cache]", .expect_id = 1 },
+            .{ .off = 62, .text = if (ignore_case) "fatal [auth]" else "FATAL [auth]", .expect_id = 3 },
+            .{ .off = 63, .text = if (ignore_case) "deadlock [tx]" else "DEADLOCK [tx]", .expect_id = 4 },
+            .{ .off = 126, .text = if (ignore_case) "zzz_missing_pattern_00499_token" else "ZZZ_MISSING_PATTERN_00499_TOKEN", .expect_id = 499 },
+            .{ .off = 220, .text = if (ignore_case) "zzz_missing_pattern_00005_token" else "ZZZ_MISSING_PATTERN_00005_TOKEN", .expect_id = 5 },
+        };
+        for (hay_items) |tc| {
+            @memset(&buf, ' ');
+            // Plant decoys before the target when space permits: "ZZZ ", "ZZZ_MISSING_PATTERN_00999", "DEBUG [cache]"
+            if (tc.off >= 80) {
+                @memcpy(buf[4..8], "ZZZ ");
+                @memcpy(buf[12..37], "ZZZ_MISSING_PATTERN_00999");
+                @memcpy(buf[42..55], "DEBUG [cache]");
+            }
+            @memcpy(buf[tc.off..][0..tc.text.len], tc.text);
+            inline for (.{ .earliest, .leftmost_first }) |mode| {
+                const got = ac.find(&buf, 0, mode).?;
+                const want = scalarAcCase(&buf, 0, pats, ignore_case, mode).?;
+                try std.testing.expectEqual(want.start, got.start);
+                try std.testing.expectEqual(want.end, got.end);
+                try std.testing.expectEqual(@as(?u32, tc.expect_id), got.pattern_id);
+                try std.testing.expectEqual(@as(?usize, want.end), ac.findEnd(&buf, 0, mode));
+            }
+        }
+
+        // NUL handling: before match, inside match, immediately after match, and in tail
+        @memset(&buf, ' ');
+        @memcpy(buf[80..92], if (ignore_case) "error [http]" else "ERROR [http]");
+        var nul_at: ?usize = null;
+        buf[40] = 0;
+        try std.testing.expect(ac.findWatchingNul(&buf, 0, .earliest, &nul_at) == null);
+        try std.testing.expectEqual(@as(?usize, 40), nul_at);
+
+        buf[40] = ' ';
+        buf[92] = 0; // immediately after match.end -> match succeeds
+        nul_at = null;
+        const ok_hit = ac.findWatchingNul(&buf, 0, .earliest, &nul_at).?;
+        try std.testing.expectEqual(@as(usize, 80), ok_hit.start);
+        try std.testing.expectEqual(@as(?usize, null), nul_at);
+
+        // Tail NUL with no match
+        @memset(&buf, ' ');
+        buf[250] = 0;
+        nul_at = null;
+        try std.testing.expect(ac.findWatchingNul(&buf, 0, .earliest, &nul_at) == null);
+        try std.testing.expectEqual(@as(?usize, 250), nul_at);
+    }
+
+    // 2. Group with has_short_pat == true (shorter pattern is prefix of longer group members, >64 patterns to bypass buildAnchor)
+    {
+        var short_storage: [70][28]u8 = undefined;
+        var short_pats: [71][]const u8 = undefined;
+        short_pats[0] = "ZZZ_COMMON_PFX";
+        for (0..70) |i| {
+            short_pats[i + 1] = try std.fmt.bufPrint(&short_storage[i], "ZZZ_COMMON_PFX_EXT_{d:0>2}", .{i});
+        }
+        var ac_short = try build(alloc, &short_pats, false);
+        defer ac_short.deinit();
+        try std.testing.expect(ac_short.grouped != null);
+
+        var hay: [160]u8 = @splat(' ');
+        @memcpy(hay[70 .. 70 + "ZZZ_COMMON_PFX_EXT_69".len], "ZZZ_COMMON_PFX_EXT_69");
+        inline for (.{ .earliest, .leftmost_first }) |mode| {
+            const got = ac_short.find(&hay, 0, mode).?;
+            const want = scalarAcCase(&hay, 0, &short_pats, false, mode).?;
+            try std.testing.expectEqual(want.start, got.start);
+            try std.testing.expectEqual(want.end, got.end);
+            try std.testing.expectEqual(want.pattern_id, got.pattern_id);
+            try std.testing.expectEqual(@as(?usize, want.end), ac_short.findEnd(&hay, 0, mode));
+        }
+    }
+
+    // 3. OOM safety across every allocation point in GroupedTeddy build
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_idx });
+        if (build(fa.allocator(), pats[0..100], false)) |*built| {
+            var mut = built.*;
+            mut.deinit();
+            break;
+        } else |_| {}
+    }
+}
+
+test "Ac.findEnd parity across pure hybrid dense+sparse AC (warmup and 4-stream ILP)" {
+    const alloc = std.testing.allocator;
+    const n_pats = 120;
+    var storage = try alloc.alloc([24]u8, n_pats);
+    defer alloc.free(storage);
+    var pats = try alloc.alloc([]const u8, n_pats);
+    defer alloc.free(pats);
+
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (0..n_pats) |i| {
+        const c0 = alphabet[i % alphabet.len];
+        const c1 = alphabet[(i * 7 + 3) % alphabet.len];
+        const c2 = alphabet[(i * 13 + 5) % alphabet.len];
+        pats[i] = try std.fmt.bufPrint(&storage[i], "{c}{c}{c}val{d:0>3}", .{ c0, c1, c2, i });
+    }
+    var ac = try build(alloc, pats, false);
+    defer ac.deinit();
+    try std.testing.expect(ac.grouped == null);
+
+    const hay = try alloc.alloc(u8, 8192);
+    defer alloc.free(hay);
+
+    // Match inside warmup (<192B) and match deep inside 4-stream ILP (>2048B)
+    for ([_]usize{ 42, 185, 3500 }) |off| {
+        @memset(hay, 'a');
+        @memcpy(hay[off..][0..pats[99].len], pats[99]);
+        inline for (.{ .earliest, .leftmost_first }) |mode| {
+            const want = ac.find(hay, 0, mode).?;
+            try std.testing.expectEqual(@as(?usize, want.end), ac.findEnd(hay, 0, mode));
+        }
     }
 }

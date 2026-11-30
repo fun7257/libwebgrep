@@ -8081,7 +8081,7 @@ test "scanFinderFast: matched_fast_line with/without line_numbers, CRLF, case-in
     }
 }
 
-test "search-codec: CRLF end-anchor fast path and streaming gzip" {
+test "search-codec: CRLF end-anchor fast path, whole-line -x -F SIMD fast path, -U -c chained matches, and streaming gzip" {
     const alloc = testing.allocator;
     const Regex = regex_mod.Regex;
     const CountOnlySink = struct {};
@@ -8194,6 +8194,50 @@ test "search-codec: CRLF end-anchor fast path and streaming gzip" {
         });
         try testing.expectEqual(Outcome.binary_quit, r_wnul.outcome);
         try testing.expectEqual(@as(u64, 2), r_wnul.matched_lines);
+    }
+
+    // 3. S18_words_multiline_cross: chained 3-line multiline match count parity on CountSink & streaming chunks
+    {
+        var re_ml = try Regex.init(alloc, "zealtionou[^\\n]+\\n[a-z]+", .{
+            .multiline = true,
+            .unicode_classes = false,
+            .unicode_word_boundary = false,
+        });
+        defer re_ml.deinit();
+
+        const ml_doc =
+            "preamble line without target\n" ++
+            "unusual token zealtionou appeared before the final validation step\n" ++
+            "lowercase continuation line right after zealtionou match\n" ++
+            "another zealtionou occurrence followed by something and the end\n" ++
+            "the quick brown fox jumps over the lazy dog\n" ++
+            "tail line\n";
+
+        var bag = Bag{};
+        defer bag.deinit();
+        const r_bag = try searchSourceSlice(Bag, &bag, "ml-bag", ml_doc, &re_ml, .{ .multiline = true });
+        try testing.expectEqual(@as(u64, 1), r_bag.matched_lines);
+        try testing.expectEqual(@as(u64, 3), r_bag.matches);
+
+        var cs_slice = CountOnlySink{};
+        const r_slice = try searchSlice(CountOnlySink, &cs_slice, ml_doc, "ml-cnt-slice", &re_ml, .{
+            .multiline = true,
+            .match_mode = .leftmost_first,
+        });
+        try testing.expectEqual(@as(u64, 1), r_slice.matched_lines);
+        try testing.expectEqual(@as(u64, 3), r_slice.matches);
+
+        for ([_]usize{ 64, 128, 256 }) |bsz| {
+            var reader = std.Io.Reader.fixed(ml_doc);
+            var cs_stream = CountOnlySink{};
+            const r_stream = try searchReader(CountOnlySink, alloc, &cs_stream, &reader, "ml-cnt-stream", &re_ml, .{
+                .multiline = true,
+                .match_mode = .leftmost_first,
+                .buffer_size = bsz,
+            });
+            try testing.expectEqual(@as(u64, 1), r_stream.matched_lines);
+            try testing.expectEqual(@as(u64, 3), r_stream.matches);
+        }
     }
 
     // 4. F01_gzip_z: streaming gzip searchReader parity across >512 KiB compressed stream

@@ -69,6 +69,9 @@ pub const Run = struct {
     enforce_service_budgets: bool = true,
     use_mmap: bool = false,
     count_lines_only: bool = false,
+    /// When true with `emit == .count` and `count_lines_only`, print `result.matches` instead of `result.matched_lines`
+    /// to match `rg -U -c` semantics when multiline patterns can match newlines.
+    count_multiline_matches: bool = false,
     /// Emit only matched spans (equivalent to `-o`/`--only-matching`) in direct text output mode.
     only_matching: bool = false,
     /// Prefix output lines with the file path in direct output mode (false for `-I`/`--no-filename`).
@@ -110,6 +113,9 @@ const Shared = struct {
     emit: Emit,
     use_mmap: bool = false,
     count_lines_only: bool = false,
+    /// When true with `emit == .count` and `count_lines_only`, print `result.matches` instead of `result.matched_lines`
+    /// to match `rg -U -c` semantics when multiline patterns can match newlines.
+    count_multiline_matches: bool = false,
     only_matching: bool = false,
     show_filename: bool = true,
     byte_offset: bool = false,
@@ -354,6 +360,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, req: Run) !Stats {
         .emit = req.emit,
         .use_mmap = req.use_mmap,
         .count_lines_only = req.count_lines_only,
+        .count_multiline_matches = req.count_multiline_matches,
         .only_matching = req.only_matching,
         .show_filename = req.show_filename,
         .byte_offset = req.byte_offset,
@@ -1315,7 +1322,7 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                     worker.out_buf.appendSliceAssumeCapacity(path);
                     worker.out_buf.appendAssumeCapacity(if (shared.null_filename) 0 else ':');
                 }
-                appendU64(&worker.out_buf, result.matched_lines);
+                appendU64(&worker.out_buf, if (shared.count_multiline_matches) result.matches else result.matched_lines);
                 worker.out_buf.appendAssumeCapacity('\n');
             }
         } else if (shared.emit == .files_with_matches) {

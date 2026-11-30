@@ -1271,7 +1271,7 @@ pub fn sinkMatched(
         state.after_left = afterCount(config);
         state.has_sunk = true;
         state.matched_lines += 1;
-        state.matches += 1;
+        state.matches += if (known) |k| k.match_count else 1;
         state.results_out += 1;
         advanceLineCount(buf, line, state_mod.effectiveMultiline(matcher, config), state, config);
         if (!maybeProgress(S, sink, state, config)) return false;
@@ -1312,7 +1312,7 @@ pub fn sinkMatched(
             state.after_left = afterCount(config);
             state.has_sunk = true;
             state.matched_lines += 1;
-            state.matches += 1;
+            state.matches += if (known) |k| k.match_count else 1;
             state.results_out += 1;
             var keep = true;
             switch (action) {

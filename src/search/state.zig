@@ -45,6 +45,7 @@ pub const BufMatch = struct {
     end: usize,
     pattern_id: ?u32 = null,
     single_match: bool = false,
+    match_count: u64 = 1,
 };
 
 pub const ReplMode = enum { none, literal_only, whole_match_only, needs_captures };

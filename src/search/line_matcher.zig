@@ -2040,7 +2040,13 @@ pub fn matchBufferWithLimit(
             }
             state.limit_count += 1;
             state.pos = line.end;
-            const known = BufMatch{ .start = line.mstart, .end = line.mend, .pattern_id = line.mpid, .single_match = line.single_match };
+            const known = BufMatch{
+                .start = line.mstart,
+                .end = line.mend,
+                .pattern_id = line.mpid,
+                .single_match = line.single_match,
+                .match_count = line.match_count,
+            };
             if (!try sinkMatched(S, sink, matcher, buf, line.range(), known, state, config)) return false;
             if (state.pending_skip_to != null) {
                 if (!applyInBufferSkip(buf, effective_limit, state, config)) return false;
@@ -2093,6 +2099,7 @@ pub const FoundLine = struct {
     mend: usize,
     mpid: ?u32 = null,
     single_match: bool = false,
+    match_count: u64 = 1,
 
     pub fn range(self: FoundLine) Range {
         return .{ .start = self.start, .end = self.end };
@@ -2228,6 +2235,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
         if (!need_ls and (!is_ml or limit >= buf.len) and hit.start < max_start) {
             var end = matchLineEnd(buf, pos, hit, config);
             var single_match = false;
+            var match_count: u64 = 1;
             if (is_ml and !config.whole_line) {
                 single_match = true;
                 const unconstrained = config.max_count == null and !config.exists and config.max_results == null and !config.files_without_match and !config.stop_on_nonmatch and (limit >= buf.len or state.from_reader);
@@ -2245,6 +2253,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
                     };
                     if (m2.start >= end) break;
                     single_match = false;
+                    match_count += 1;
                     const end2 = matchLineEnd(buf, pos, m2, config);
                     if (end2 > end) end = end2;
                     cur = m2;
@@ -2257,6 +2266,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
                 .mend = hit.end,
                 .mpid = hit.pattern_id,
                 .single_match = single_match,
+                .match_count = match_count,
             };
         }
         const start = lineStart(buf, hit.start, config);
@@ -2310,6 +2320,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
             continue;
         }
         var single_match = false;
+        var match_count: u64 = 1;
         if (is_ml and !config.whole_line) {
             single_match = true;
             const unconstrained = config.max_count == null and !config.exists and config.max_results == null and !config.files_without_match and !config.stop_on_nonmatch and (limit >= buf.len or state.from_reader);
@@ -2327,6 +2338,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
                 };
                 if (m2.start >= end) break;
                 single_match = false;
+                match_count += 1;
                 const end2 = matchLineEnd(buf, start, m2, config);
                 if (end2 > end) end = end2;
                 cur = m2;
@@ -2367,6 +2379,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
             .mend = if (config.whole_line) content_end else hit.end,
             .mpid = if (config.whole_line) wl_pid else hit.pattern_id,
             .single_match = single_match,
+            .match_count = if (config.whole_line) 1 else match_count,
         };
     }
     return null;
@@ -2751,7 +2764,13 @@ pub fn afterContext(
                         const dec: u32 = @intCast(@min(@as(u64, saved), @max(@as(u64, 1), spanned_raw)));
                         cursor = ml_line.end;
                         state.pos = ml_line.end;
-                        const known = BufMatch{ .start = ml_line.mstart, .end = ml_line.mend, .pattern_id = ml_line.mpid, .single_match = ml_line.single_match };
+                        const known = BufMatch{
+                            .start = ml_line.mstart,
+                            .end = ml_line.mend,
+                            .pattern_id = ml_line.mpid,
+                            .single_match = ml_line.single_match,
+                            .match_count = ml_line.match_count,
+                        };
                         if (!try sinkMatched(S, sink, matcher, buf, ml_line.range(), known, state, config)) return false;
                         if (state.pending_skip_to != null) return false;
                         state.after_left = saved - dec;

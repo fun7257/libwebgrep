@@ -683,7 +683,13 @@ pub fn searchPrepared(
                     }
                     state.limit_count += 1;
                     state.pos = line.end;
-                    const known = state_mod.BufMatch{ .start = line.mstart, .end = line.mend, .pattern_id = line.mpid, .single_match = line.single_match };
+                    const known = state_mod.BufMatch{
+                        .start = line.mstart,
+                        .end = line.mend,
+                        .pattern_id = line.mpid,
+                        .single_match = line.single_match,
+                        .match_count = line.match_count,
+                    };
                     if (!try format_mod.sinkMatched(S, sink, matcher, view, line.range(), known, &state, config)) {
                         state.stopped = true;
                         break;

@@ -892,6 +892,25 @@ fn buildSearchConfig(args: *const CliArgs, gpa: std.mem.Allocator, scratch: ?*li
     };
 }
 
+fn matcherCanMatchNewline(cm: *const CompiledMatcher) bool {
+    return switch (cm.*) {
+        .finder => |*f| std.mem.findScalar(u8, f.pattern, '\n') != null,
+        .multi => |*m| blk: {
+            for (m.patterns) |p| {
+                if (std.mem.findScalar(u8, p, '\n') != null) break :blk true;
+            }
+            break :blk false;
+        },
+        .regex => |*r| (r.maxNewlines() orelse 1) > 0,
+        .regex_set => |*rs| (rs.maxNewlines() orelse 1) > 0,
+        .none => false,
+    };
+}
+
+fn useMultilineMatchCount(args: *const CliArgs, cm: *const CompiledMatcher) bool {
+    return args.count_only and !args.files_with_matches and args.multiline and !args.invert and !args.whole_line and matcherCanMatchNewline(cm);
+}
+
 fn writeCountOrFilename(
     stdout_writer: *std.Io.Writer,
     args: *const CliArgs,
@@ -932,8 +951,9 @@ fn searchStreamWithArgs(
     if (args.files_with_matches or args.count_only) {
         var csink = CountSink{};
         const res = try searchReaderCompiled(CountSink, gpa, &csink, reader, display_path, cm, cfg);
-        try writeCountOrFilename(stdout_writer, args, display_path, show_filename, res.matched_lines, saw_output);
-        return res.matched_lines;
+        const count_val = if (useMultilineMatchCount(args, cm)) res.matches else res.matched_lines;
+        try writeCountOrFilename(stdout_writer, args, display_path, show_filename, count_val, saw_output);
+        return count_val;
     } else if (args.only_matching and args.replacement != null) {
         var psink = PrintSink(.only_matching_replace){
             .out = stdout_writer,
@@ -1023,8 +1043,9 @@ fn searchOneFile(
     if (args.files_with_matches or args.count_only) {
         var csink = CountSink{};
         const res = try searchSingleFileWithSink(CountSink, gpa, io, file, path, &csink, cm, cfg, args.io_mode, args.threads);
-        try writeCountOrFilename(stdout_writer, args, path, show_filename, res.matched_lines, saw_output);
-        return res.matched_lines;
+        const count_val = if (useMultilineMatchCount(args, cm)) res.matches else res.matched_lines;
+        try writeCountOrFilename(stdout_writer, args, path, show_filename, count_val, saw_output);
+        return count_val;
     } else if (args.only_matching and args.replacement != null) {
         var psink = PrintSink(.only_matching_replace){
             .out = stdout_writer,
@@ -2024,6 +2045,7 @@ pub fn main(init: std.process.Init) !u8 {
             .enforce_service_budgets = false,
             .use_mmap = (cli.io_mode == .mmap),
             .count_lines_only = cli.count_only,
+            .count_multiline_matches = useMultilineMatchCount(&cli, &cm),
             .only_matching = cli.only_matching,
             .show_filename = dir_show_fn,
             .byte_offset = cli.byte_offset,

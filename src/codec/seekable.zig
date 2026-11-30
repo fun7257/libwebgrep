@@ -14,6 +14,7 @@
 const std = @import("std");
 pub const probe = @import("../probe.zig");
 pub const decompress = @import("decompress.zig");
+const crc32_hw = @import("crc32_hw.zig");
 
 pub const zstd_frame_magic: u32 = 0xFD2FB528;
 pub const zstd_skippable_magic_min: u32 = 0x184D2A50;
@@ -861,7 +862,7 @@ const DeflateMachine = struct {
     ring_pos: usize = 0,
     member_produced: usize = 0,
     member_uncomp_total: u64 = 0,
-    crc: std.hash.Crc32 = std.hash.Crc32.init(),
+    crc: crc32_hw.Crc32 = crc32_hw.Crc32.init(),
     verify_member: bool = true,
     lit_table: HuffTable = .{},
     dist_table: HuffTable = .{},
@@ -872,7 +873,7 @@ const DeflateMachine = struct {
         self.ring_pos = 0;
         self.member_produced = 0;
         self.member_uncomp_total = 0;
-        self.crc = std.hash.Crc32.init();
+        self.crc = crc32_hw.Crc32.init();
         self.verify_member = true;
     }
 
@@ -884,7 +885,7 @@ const DeflateMachine = struct {
             self.ring_pos = 0;
             self.member_produced = 32768;
             self.member_uncomp_total = 0;
-            self.crc = std.hash.Crc32.init();
+            self.crc = crc32_hw.Crc32.init();
             self.verify_member = false;
         }
     }
@@ -905,7 +906,7 @@ const DeflateMachine = struct {
         const flg = hdr[3];
         if ((flg & 0xE0) != 0) return error.CorruptStream;
 
-        var hcrc = std.hash.Crc32.init();
+        var hcrc = crc32_hw.Crc32.init();
         hcrc.update(&hdr);
 
         if ((flg & 0x04) != 0) { // FEXTRA
@@ -1212,7 +1213,7 @@ pub const GzipIndex = struct {
             }
         }
 
-        const crc = std.hash.Crc32.hash(out.items);
+        const crc = crc32_hw.Crc32.hash(out.items);
         var tail: [4]u8 = undefined;
         std.mem.writeInt(u32, &tail, crc, .little);
         try out.appendSlice(allocator, &tail);
@@ -1227,7 +1228,7 @@ pub const GzipIndex = struct {
 
         const payload = bytes[0 .. bytes.len - 4];
         const expected_crc = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
-        if (std.hash.Crc32.hash(payload) != expected_crc) return error.CorruptIndex;
+        if (crc32_hw.Crc32.hash(payload) != expected_crc) return error.CorruptIndex;
 
         const total_comp = std.mem.readInt(u64, payload[8..16], .little);
         const total_uncomp = std.mem.readInt(u64, payload[16..24], .little);
@@ -1561,7 +1562,7 @@ fn appendGzipMemberFixed(
     try bw.alignZero();
 
     var footer: [8]u8 = undefined;
-    std.mem.writeInt(u32, footer[0..4], std.hash.Crc32.hash(payload), .little);
+    std.mem.writeInt(u32, footer[0..4], crc32_hw.Crc32.hash(payload), .little);
     std.mem.writeInt(u32, footer[4..8], @truncate(payload.len), .little);
     try out.appendSlice(allocator, &footer);
 }
@@ -1838,7 +1839,7 @@ fn appendGzipMemberDynamicTest(allocator: std.mem.Allocator, out: *std.ArrayList
     try bw.alignZero();
 
     var footer: [8]u8 = undefined;
-    std.mem.writeInt(u32, footer[0..4], std.hash.Crc32.hash(payload), .little);
+    std.mem.writeInt(u32, footer[0..4], crc32_hw.Crc32.hash(payload), .little);
     std.mem.writeInt(u32, footer[4..8], @truncate(payload.len), .little);
     try out.appendSlice(allocator, &footer);
 }
@@ -1948,7 +1949,7 @@ test "GzipIndex: Stored + Fixed Huffman + Dynamic Huffman multi-member Gzip, che
         std.mem.writeInt(u64, crafted[8..16], 1000, .little);
         std.mem.writeInt(u64, crafted[16..24], 1000, .little);
         std.mem.writeInt(u64, crafted[24..32], 3_000_000, .little);
-        const c_crc = std.hash.Crc32.hash(crafted[0..32]);
+        const c_crc = crc32_hw.Crc32.hash(crafted[0..32]);
         std.mem.writeInt(u32, crafted[32..36], c_crc, .little);
         try std.testing.expectError(error.CorruptIndex, GzipIndex.deserialize(alloc, &crafted));
     }

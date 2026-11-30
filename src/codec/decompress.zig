@@ -17,6 +17,7 @@ pub const RawByteOffset = offset_map_mod.RawByteOffset;
 pub const lz4 = @import("lz4.zig");
 pub const bzip2 = @import("bzip2.zig");
 pub const brotli = @import("brotli.zig");
+pub const crc32_hw = @import("crc32_hw.zig");
 
 pub const Compression = enum {
     /// Do not decompress by default; process as a raw byte stream.
@@ -401,6 +402,7 @@ pub const FastGzipStream = struct {
     stored_rem: u16 = 0,
 
     member_decompressed: u64 = 0,
+    member_crc: u32 = 0,
     local_decompressed: u64 = 0,
     total_decompressed: u64 = 0,
     max_decompressed_bytes: ?u64 = null,
@@ -786,13 +788,19 @@ pub const FastGzipStream = struct {
         }
         if (hdr[0] != 0x1F or hdr[1] != 0x8B or hdr[2] != 0x08) return error.CorruptStream;
         const flg = hdr[3];
+        if ((flg & 0xE0) != 0) return error.CorruptStream;
+        const want_hcrc = (flg & 0x02) != 0;
+        var hcrc: u32 = if (want_hcrc) crc32_hw.crc32(0, &hdr) else 0;
 
         if ((flg & 0x04) != 0) { // FEXTRA
             var xl_buf: [2]u8 = undefined;
             if (!try self.readAlignedExact(&xl_buf, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+            if (want_hcrc) hcrc = crc32_hw.crc32(hcrc, &xl_buf);
             var xlen: usize = std.mem.readInt(u16, &xl_buf, .little);
             while (xlen > 0) {
                 if (self.bitcnt >= 8) {
+                    const b: u8 = @truncate(self.bitbuf);
+                    if (want_hcrc) hcrc = crc32_hw.crc32(hcrc, &.{b});
                     self.bitbuf >>= 8;
                     self.bitcnt -= 8;
                     xlen -= 1;
@@ -802,6 +810,7 @@ pub const FastGzipStream = struct {
                     if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
                 }
                 const skip = @min(xlen, self.in_end - self.in_pos);
+                if (want_hcrc) hcrc = crc32_hw.crc32(hcrc, self.in_buf[self.in_pos .. self.in_pos + skip]);
                 self.in_pos += skip;
                 xlen -= skip;
             }
@@ -809,20 +818,26 @@ pub const FastGzipStream = struct {
         if ((flg & 0x08) != 0) { // FNAME
             while (true) {
                 const b = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse return error.CorruptStream;
+                if (want_hcrc) hcrc = crc32_hw.crc32(hcrc, &.{b});
                 if (b == 0) break;
             }
         }
         if ((flg & 0x10) != 0) { // FCOMMENT
             while (true) {
                 const b = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse return error.CorruptStream;
+                if (want_hcrc) hcrc = crc32_hw.crc32(hcrc, &.{b});
                 if (b == 0) break;
             }
         }
-        if ((flg & 0x02) != 0) { // FHCRC
-            var hcrc: [2]u8 = undefined;
-            if (!try self.readAlignedExact(&hcrc, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+        if (want_hcrc) { // FHCRC (CRC16 = low 16 bits of IEEE CRC32 over header bytes)
+            var hcrc_buf: [2]u8 = undefined;
+            if (!try self.readAlignedExact(&hcrc_buf, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+            const expected_crc16 = std.mem.readInt(u16, &hcrc_buf, .little);
+            const actual_crc16: u16 = @truncate(hcrc);
+            if (actual_crc16 != expected_crc16) return error.CorruptStream;
         }
         self.member_decompressed = 0;
+        self.member_crc = 0;
         self.final_block = false;
         self.stage = .block_header;
     }
@@ -845,7 +860,7 @@ pub const FastGzipStream = struct {
         var idx: usize = 0;
         while (idx < total_lens) {
             if (self.bitcnt < 7) try self.fillBitsSafe(7, readFn, read_ctx, raw_read_out);
-            const e = cl_tbl[self.bitbuf & 0x7F];
+            const e = cl_tbl[@as(usize, @intCast(self.bitbuf & 0x7F))];
             const cb: u5 = @intCast(e & 0xF);
             if (cb == 0 or cb > self.bitcnt) return error.CorruptStream;
             const sym: u16 = e >> 4;
@@ -929,14 +944,14 @@ pub const FastGzipStream = struct {
                 bitcnt += @intCast(adv << 3);
             }
 
-            var e = lit_tbl.primary[bitbuf & ((1 << lit_root_bits) - 1)];
+            var e = lit_tbl.primary[@as(usize, @intCast(bitbuf & ((1 << lit_root_bits) - 1)))];
             if (entryKind(e) == .subtable) {
                 @branchHint(.unlikely);
                 bitbuf >>= lit_root_bits;
                 bitcnt -= lit_root_bits;
                 const sb = entryExtra(e);
                 const sub_off = entryValue(e);
-                e = lit_tbl.sub[sub_off + (bitbuf & ((@as(u64, 1) << sb) - 1))];
+                e = lit_tbl.sub[sub_off + @as(usize, @intCast(bitbuf & ((@as(u64, 1) << sb) - 1)))];
             }
             const cb = entryBits(e);
             if (cb == 0) {
@@ -967,14 +982,14 @@ pub const FastGzipStream = struct {
                     bitbuf >>= extra_l;
                     bitcnt -= extra_l;
 
-                    var de = dist_tbl.primary[bitbuf & ((1 << dist_root_bits) - 1)];
+                    var de = dist_tbl.primary[@as(usize, @intCast(bitbuf & ((1 << dist_root_bits) - 1)))];
                     if (entryKind(de) == .subtable) {
                         @branchHint(.unlikely);
                         bitbuf >>= dist_root_bits;
                         bitcnt -= dist_root_bits;
                         const dsb = entryExtra(de);
                         const dsub_off = entryValue(de);
-                        de = dist_tbl.sub[dsub_off + (bitbuf & ((@as(u64, 1) << dsb) - 1))];
+                        de = dist_tbl.sub[dsub_off + @as(usize, @intCast(bitbuf & ((@as(u64, 1) << dsb) - 1)))];
                     }
                     const dcb = entryBits(de);
                     if (dcb == 0) {
@@ -1031,14 +1046,14 @@ pub const FastGzipStream = struct {
     ) ReadStreamError!bool {
         while (self.out_pos + 258 <= out_limit) {
             if (self.bitcnt < 15) try self.fillBitsSafe(15, readFn, read_ctx, raw_read_out);
-            var e = lit_tbl.primary[self.bitbuf & ((1 << lit_root_bits) - 1)];
+            var e = lit_tbl.primary[@as(usize, @intCast(self.bitbuf & ((1 << lit_root_bits) - 1)))];
             if (entryKind(e) == .subtable) {
                 if (self.bitcnt < lit_root_bits) return error.CorruptStream;
                 self.bitbuf >>= lit_root_bits;
                 self.bitcnt -= lit_root_bits;
                 const sb = entryExtra(e);
                 const sub_off = entryValue(e);
-                e = lit_tbl.sub[sub_off + (self.bitbuf & ((@as(u64, 1) << sb) - 1))];
+                e = lit_tbl.sub[sub_off + @as(usize, @intCast(self.bitbuf & ((@as(u64, 1) << sb) - 1)))];
             }
             const cb = entryBits(e);
             if (cb == 0 or cb > self.bitcnt) return error.CorruptStream;
@@ -1058,14 +1073,14 @@ pub const FastGzipStream = struct {
                     const length: usize = entryValue(e) + @as(usize, lex);
 
                     if (self.bitcnt < 15) try self.fillBitsSafe(15, readFn, read_ctx, raw_read_out);
-                    var de = dist_tbl.primary[self.bitbuf & ((1 << dist_root_bits) - 1)];
+                    var de = dist_tbl.primary[@as(usize, @intCast(self.bitbuf & ((1 << dist_root_bits) - 1)))];
                     if (entryKind(de) == .subtable) {
                         if (self.bitcnt < dist_root_bits) return error.CorruptStream;
                         self.bitbuf >>= dist_root_bits;
                         self.bitcnt -= dist_root_bits;
                         const dsb = entryExtra(de);
                         const dsub_off = entryValue(de);
-                        de = dist_tbl.sub[dsub_off + (self.bitbuf & ((@as(u64, 1) << dsb) - 1))];
+                        de = dist_tbl.sub[dsub_off + @as(usize, @intCast(self.bitbuf & ((@as(u64, 1) << dsb) - 1)))];
                     }
                     const dcb = entryBits(de);
                     if (dcb == 0 or dcb > self.bitcnt) return error.CorruptStream;
@@ -1117,6 +1132,7 @@ pub const FastGzipStream = struct {
             }
 
             const out_before_chunk = self.out_pos;
+            var chunk_accounted = out_before_chunk;
             const raw_before = self.rawConsumed();
             const dec_before = self.local_decompressed;
 
@@ -1209,6 +1225,20 @@ pub const FastGzipStream = struct {
                         self.alignToByte();
                         var ftr: [8]u8 = undefined;
                         if (!try self.readAlignedExact(&ftr, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+                        if (self.out_pos > chunk_accounted) {
+                            const slice = self.out_buf[chunk_accounted..self.out_pos];
+                            self.member_crc = crc32_hw.crc32(self.member_crc, slice);
+                            try self.checkBombLimits(slice.len);
+                            total_decompressed_out.* = self.total_decompressed;
+                            chunk_accounted = self.out_pos;
+                        }
+                        const expected_crc = std.mem.readInt(u32, ftr[0..4], .little);
+                        const expected_isize = std.mem.readInt(u32, ftr[4..8], .little);
+                        if (self.member_crc != expected_crc or
+                            @as(u32, @truncate(self.member_decompressed)) != expected_isize)
+                        {
+                            return error.CorruptStream;
+                        }
                         const pending_produced = self.out_pos - out_before_chunk;
                         self.stage = .between_members;
                         // Flush current member's output before resetting member_decompressed for next member.
@@ -1248,8 +1278,13 @@ pub const FastGzipStream = struct {
                 if (offset_map) |om| {
                     try om.record(allocator, dec_before, raw_before);
                 }
-                try self.checkBombLimits(produced);
-                total_decompressed_out.* = self.total_decompressed;
+                if (self.out_pos > chunk_accounted) {
+                    const slice = self.out_buf[chunk_accounted..self.out_pos];
+                    self.member_crc = crc32_hw.crc32(self.member_crc, slice);
+                    try self.checkBombLimits(slice.len);
+                    total_decompressed_out.* = self.total_decompressed;
+                    chunk_accounted = self.out_pos;
+                }
             }
         }
 
@@ -1666,8 +1701,98 @@ test "FastGzipStream: streaming deflate window slide, dynamic/fixed blocks, and 
     );
 }
 
+test "FastGzipStream: RFC 1952 CRC32, ISIZE, and FHCRC integrity validation" {
+    const alloc = std.testing.allocator;
+    const payload = "FastGzipStream integrity verification payload!\nsecond line for crc32_hw\n";
+    const base_gz = try compressGzipStoredAlloc(alloc, payload);
+    defer alloc.free(base_gz);
+
+    const SliceCtx = struct {
+        data: []const u8,
+        pos: usize = 0,
+        fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const avail = self.data.len - self.pos;
+            const n = @min(avail, out.len);
+            if (n > 0) @memcpy(out[0..n], self.data[self.pos .. self.pos + n]);
+            self.pos += n;
+            return n;
+        }
+    };
+
+    const runStream = struct {
+        fn run(a: std.mem.Allocator, gz: []const u8) ![]u8 {
+            var gs = try FastGzipStream.init(a, .{});
+            defer gs.deinit(a);
+            var ctx = SliceCtx{ .data = gz };
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(a);
+            var raw_read: u64 = 0;
+            var total_dec: u64 = 0;
+            var tmp: [64]u8 = undefined;
+            while (true) {
+                const n = try gs.read(a, SliceCtx.read, &ctx, &tmp, &raw_read, &total_dec, null);
+                if (n == 0) break;
+                try out.appendSlice(a, tmp[0..n]);
+            }
+            return out.toOwnedSlice(a);
+        }
+    }.run;
+
+    // 1. Corrupt CRC32 (flip a bit in the 4-byte CRC32 footer) -> error.CorruptStream
+    {
+        const bad_crc = try alloc.dupe(u8, base_gz);
+        defer alloc.free(bad_crc);
+        bad_crc[bad_crc.len - 8] ^= 0x01;
+        try std.testing.expectError(error.CorruptStream, runStream(alloc, bad_crc));
+    }
+
+    // 2. Corrupt ISIZE (flip a bit in the 4-byte ISIZE footer) -> error.CorruptStream
+    {
+        const bad_isize = try alloc.dupe(u8, base_gz);
+        defer alloc.free(bad_isize);
+        bad_isize[bad_isize.len - 4] ^= 0x01;
+        try std.testing.expectError(error.CorruptStream, runStream(alloc, bad_isize));
+    }
+
+    // 3. Truncated footer (missing ISIZE bytes) -> error.CorruptStream
+    {
+        try std.testing.expectError(error.CorruptStream, runStream(alloc, base_gz[0 .. base_gz.len - 2]));
+    }
+
+    // 4. Valid FHCRC + FEXTRA + FNAME + FCOMMENT passes; flipping FHCRC fails with error.CorruptStream
+    {
+        var with_hdr = std.ArrayList(u8).empty;
+        defer with_hdr.deinit(alloc);
+        // Header with FLG = FHCRC(0x02) | FEXTRA(0x04) | FNAME(0x08) | FCOMMENT(0x10) = 0x1E
+        try with_hdr.appendSlice(alloc, &[_]u8{ 0x1F, 0x8B, 0x08, 0x1E, 0, 0, 0, 0, 0, 0xFF });
+        // FEXTRA: xlen = 4, data = "TEST"
+        try with_hdr.appendSlice(alloc, &[_]u8{ 0x04, 0x00, 'T', 'E', 'S', 'T' });
+        // FNAME: "demo.txt\0"
+        try with_hdr.appendSlice(alloc, "demo.txt\x00");
+        // FCOMMENT: "comment\0"
+        try with_hdr.appendSlice(alloc, "comment\x00");
+        const hcrc16: u16 = @truncate(crc32_hw.crc32(0, with_hdr.items));
+        var hcrc_bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &hcrc_bytes, hcrc16, .little);
+        const hcrc_off = with_hdr.items.len;
+        try with_hdr.appendSlice(alloc, &hcrc_bytes);
+        // Append raw deflate payload + footer from base_gz (skipping 10-byte simple header)
+        try with_hdr.appendSlice(alloc, base_gz[10..]);
+
+        const ok_out = try runStream(alloc, with_hdr.items);
+        defer alloc.free(ok_out);
+        try std.testing.expectEqualStrings(payload, ok_out);
+
+        // Corrupt FHCRC -> error.CorruptStream
+        with_hdr.items[hcrc_off] ^= 0x80;
+        try std.testing.expectError(error.CorruptStream, runStream(alloc, with_hdr.items));
+    }
+}
+
 test {
     _ = lz4;
     _ = bzip2;
     _ = brotli;
+    _ = crc32_hw;
 }

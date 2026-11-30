@@ -6,6 +6,7 @@
 const std = @import("std");
 pub const source_mod = @import("../source.zig");
 pub const decompress_mod = @import("decompress.zig");
+const crc32_hw = @import("crc32_hw.zig");
 
 pub const ArchiveFormat = enum {
     auto,
@@ -861,7 +862,7 @@ fn unpackZip(
             else => return error.UnsupportedFormat,
         };
 
-        const actual_crc32 = std.hash.Crc32.hash(payload);
+        const actual_crc32 = crc32_hw.Crc32.hash(payload);
         if (actual_crc32 != expected_crc32) return error.CorruptArchive;
 
         try maybeInsertOrExpandNested(arena_alloc, root, clean, payload, mtime_val, options, state);
@@ -960,7 +961,7 @@ pub fn buildTestZipAlloc(allocator: std.mem.Allocator, entries: []const TestArch
     for (entries) |entry| {
         const local_offset: u32 = @intCast(out.items.len);
         const raw_data = if (entry.kind == .file) entry.data else if (entry.kind == .symlink) entry.link_target else "";
-        const crc = std.hash.Crc32.hash(raw_data);
+        const crc = crc32_hw.Crc32.hash(raw_data);
 
         var comp_owned: ?[]u8 = null;
         defer if (comp_owned) |c| allocator.free(c);
@@ -1232,7 +1233,7 @@ test "ArchiveTree v0.8: tar.lz4, ZIP64, ZIP Zstd method 93, and nested archives"
         const zst_payload = try decompress_mod.compressZstdRawAlloc(alloc, plain);
         defer alloc.free(zst_payload);
         const name = "z64.txt";
-        const crc = std.hash.Crc32.hash(plain);
+        const crc = crc32_hw.Crc32.hash(plain);
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(alloc);

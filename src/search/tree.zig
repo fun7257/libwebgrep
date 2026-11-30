@@ -2037,7 +2037,7 @@ fn appendLeb128(out: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u64)
 }
 
 fn compressXzStoredAlloc(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
+    const Crc32 = @import("../codec/crc32_hw.zig").Crc32;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 

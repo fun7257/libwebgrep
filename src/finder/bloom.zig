@@ -18,6 +18,7 @@ const finder_mod = @import("finder.zig");
 const multi_mod = @import("multi.zig");
 const regex_vm = @import("../regex/vm.zig");
 const regex_set = @import("../regex/set.zig");
+const crc32_hw = @import("../codec/crc32_hw.zig");
 
 pub const Finder = finder_mod.Finder;
 pub const Multi = multi_mod.Multi;
@@ -261,7 +262,7 @@ pub const NgramBloom = struct {
         out[15] = 0;
         @memcpy(out[header_len .. header_len + self.bits.len], self.bits);
 
-        const crc = std.hash.Crc32.hash(out[0 .. header_len + self.bits.len]);
+        const crc = crc32_hw.Crc32.hash(out[0 .. header_len + self.bits.len]);
         std.mem.writeInt(u32, out[header_len + self.bits.len ..][0..4], crc, .little);
         return out;
     }
@@ -273,7 +274,7 @@ pub const NgramBloom = struct {
 
         const payload = bytes[0 .. bytes.len - 4];
         const expected_crc = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
-        if (std.hash.Crc32.hash(payload) != expected_crc) return error.CorruptBloom;
+        if (crc32_hw.Crc32.hash(payload) != expected_crc) return error.CorruptBloom;
 
         if ((payload[14] & 0xFE) != 0 or payload[15] != 0) return error.CorruptBloom;
         const cfg = BloomConfig{

@@ -7,6 +7,7 @@
 //!   2. Ill-formed sequences in decoded modes map deterministically to U+FFFD (`\xEF\xBF\xBD`).
 //! [HotPath] `convertIntoMode`, `convertedLenMode`, `Decoder.decodeInto`, and `encodeCp`.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const unicode = std.unicode;
 const decompress = @import("decompress.zig");
@@ -322,13 +323,12 @@ pub fn resolveHint(encoding: Encoding, charset: ?[]const u8) Encoding {
 }
 
 inline fn firstNonAscii(bytes: []const u8) ?usize {
-    const V = @Vector(memchr.native_width, u8);
-    const msb: V = @splat(0x80);
-    const zero: V = @splat(0);
+    const W = memchr.native_width;
+    const V = @Vector(W, u8);
     var i: usize = 0;
-    while (i + memchr.native_width <= bytes.len) : (i += memchr.native_width) {
-        const v: V = bytes[i..][0..memchr.native_width].*;
-        if (@reduce(.Or, (v & msb) != zero)) return i;
+    while (i + W <= bytes.len) : (i += W) {
+        const v: V = bytes[i..][0..W].*;
+        if (hasNonAsciiVec(W, v)) return i;
     }
     while (i < bytes.len) : (i += 1) {
         if (bytes[i] >= 0x80) return i;
@@ -891,8 +891,9 @@ pub const Decoder = struct {
         var filled = self.drainOut(dest);
         while (filled < dest.len and self.in_i < self.in_len) {
             const rest = self.raw_buf[self.in_i..self.in_len];
-            if (comptime mode == .utf16le) {
-                const ascii_units = copyUtf16LeAsciiPrefix(dest[filled..], rest);
+            if (comptime mode == .utf16le or mode == .utf16be) {
+                const endian: std.builtin.Endian = if (mode == .utf16le) .little else .big;
+                const ascii_units = copyUtf16AsciiPrefix(endian, dest[filled..], rest);
                 if (ascii_units != 0) {
                     const run_in = ascii_units * 2;
                     if (comptime has_map) {
@@ -910,7 +911,7 @@ pub const Decoder = struct {
                 const run_out_start = self.out_produced;
                 const run_raw_start = self.raw_consumed;
                 while (si + 2 <= rest.len and di + 3 <= dest.len) {
-                    const u = std.mem.readInt(u16, rest[si..][0..2], .little);
+                    const u = std.mem.readInt(u16, rest[si..][0..2], endian);
                     if (u < 0x80) break;
                     if (u >= 0x0800) {
                         if (u >= 0xD800 and u <= 0xDFFF) break;
@@ -938,8 +939,8 @@ pub const Decoder = struct {
                     self.out_produced += run_out;
                     continue;
                 }
-            } else if (comptime mode == .gbk and !has_map) {
-                const fast = decodeGbkFastNoMap(rest, dest[filled..]);
+            } else if (comptime (mode == .gbk or mode == .gb18030) and !has_map) {
+                const fast = decodeGbkOrGb18030FastNoMap(mode == .gb18030, rest, dest[filled..]);
                 if (fast.in_n != 0) {
                     self.in_i += fast.in_n;
                     self.raw_consumed += fast.in_n;
@@ -959,15 +960,16 @@ pub const Decoder = struct {
                     self.out_produced += ascii_run;
                     continue;
                 }
-                if (comptime mode == .gbk) {
+                if (comptime mode == .gbk or mode == .gb18030) {
                     var si: usize = 0;
                     var di: usize = filled;
                     const run_out_start = self.out_produced;
                     const run_raw_start = self.raw_consumed;
                     while (si + 2 <= rest.len and di + 3 <= dest.len) {
-                        const lead = rest[si] -% 0x81;
+                        const b1 = rest[si];
+                        const lead = b1 -% 0x81;
                         if (lead >= 0x7E) break;
-                        const enc = gbk_table.utf8_direct[(@as(usize, lead) << 8) | rest[si + 1]];
+                        const enc = lookupGbkOrGb18030(mode == .gb18030, lead, b1, rest[si + 1]);
                         if ((enc >> 24) != 3) break;
                         dest[di] = @truncate(enc);
                         dest[di + 1] = @truncate(enc >> 8);
@@ -984,6 +986,30 @@ pub const Decoder = struct {
                         self.raw_consumed += si;
                         filled = di;
                         self.out_produced += run_out;
+                        continue;
+                    }
+                } else if (comptime mode == .latin1 or mode == .windows1252 or mode == .windows1251) {
+                    const run = decodeSingleByteRun(mode, has_map, rest, dest[filled..]);
+                    if (run.in_n != 0) {
+                        if (comptime has_map) {
+                            try m.recordRun(allocator, self.out_produced, self.raw_consumed, self.out_produced + run.out_n, self.raw_consumed + run.in_n);
+                        }
+                        self.in_i += run.in_n;
+                        self.raw_consumed += run.in_n;
+                        filled += run.out_n;
+                        self.out_produced += run.out_n;
+                        continue;
+                    }
+                } else if (comptime mode == .shift_jis or mode == .euc_jp or mode == .big5 or mode == .euc_kr) {
+                    const run = decodeLegacyCjkRun(mode, has_map, rest, dest[filled..]);
+                    if (run.in_n != 0) {
+                        if (comptime has_map) {
+                            try m.recordRun(allocator, self.out_produced, self.raw_consumed, self.out_produced + run.out_n, self.raw_consumed + run.in_n);
+                        }
+                        self.in_i += run.in_n;
+                        self.raw_consumed += run.in_n;
+                        filled += run.out_n;
+                        self.out_produced += run.out_n;
                         continue;
                     }
                 }
@@ -1080,68 +1106,170 @@ fn isAsciiCompatible(comptime mode: coded_mode) bool {
     };
 }
 
-/// Returns the length of the leading pure-ASCII prefix (`b < 0x80`) of `src`.
-inline fn countAsciiPrefix(src: []const u8) usize {
+comptime {
+    // Zig normalizes `@bitCast(@Vector(W, bool))` -> `uW` to LSB-first (`lane k == 1 << k`)
+    // on both little-endian and big-endian targets (verified on s390x-linux-musl LLVM IR).
     const W = memchr.native_width;
-    const V = @Vector(W, u8);
+    const M = @Int(.unsigned, W);
+    var v0: @Vector(W, bool) = @splat(false);
+    v0[0] = true;
+    if (@as(M, @bitCast(v0)) != 1) @compileError("expected @bitCast(@Vector(W, bool)) lane 0 == bit 0");
+    var vlast: @Vector(W, bool) = @splat(false);
+    vlast[W - 1] = true;
+    if (@as(M, @bitCast(vlast)) != (@as(M, 1) << (W - 1))) @compileError("expected @bitCast(@Vector(W, bool)) lane W-1 == bit W-1");
+}
+
+inline fn hasNonAsciiVec(comptime W: comptime_int, v: @Vector(W, u8)) bool {
+    if (comptime builtin.cpu.arch == .aarch64 or builtin.cpu.arch.endian() == .big) {
+        return @reduce(.Max, v) >= 0x80;
+    }
     const S = @Vector(W, i8);
     const Mask = @Int(.unsigned, W);
-    const zero_s: S = @splat(0);
+    return @as(Mask, @bitCast(@as(S, @bitCast(v)) < @as(S, @splat(0)))) != 0;
+}
+
+inline fn firstNonAsciiInVec(comptime W: comptime_int, v: @Vector(W, u8)) ?usize {
+    if (comptime builtin.cpu.arch == .aarch64 and W == 16) {
+        if (@reduce(.Max, v) < 0x80) return null;
+        const S = @Vector(16, i8);
+        const cond = @as(S, @bitCast(v)) < @as(S, @splat(0));
+        const flags: @Vector(16, u8) = @select(u8, cond, @as(@Vector(16, u8), @splat(0xFF)), @as(@Vector(16, u8), @splat(0)));
+        return @as(usize, @ctz(memchr.nibbleMask(flags))) >> 2;
+    }
+    if (comptime builtin.cpu.arch.endian() == .big) {
+        if (@reduce(.Max, v) < 0x80) return null;
+    }
+    const S = @Vector(W, i8);
+    const Mask = @Int(.unsigned, W);
+    const bits: Mask = @bitCast(@as(S, @bitCast(v)) < @as(S, @splat(0)));
+    if (bits == 0) return null;
+    return @as(usize, @ctz(bits));
+}
+
+inline fn firstNonAsciiInVecHit(comptime W: comptime_int, v: @Vector(W, u8)) usize {
+    if (comptime builtin.cpu.arch == .aarch64 and W == 16) {
+        const S = @Vector(16, i8);
+        const cond = @as(S, @bitCast(v)) < @as(S, @splat(0));
+        const flags: @Vector(16, u8) = @select(u8, cond, @as(@Vector(16, u8), @splat(0xFF)), @as(@Vector(16, u8), @splat(0)));
+        return @as(usize, @ctz(memchr.nibbleMask(flags))) >> 2;
+    }
+    const S = @Vector(W, i8);
+    const Mask = @Int(.unsigned, W);
+    const bits: Mask = @bitCast(@as(S, @bitCast(v)) < @as(S, @splat(0)));
+    return @as(usize, @ctz(bits));
+}
+
+inline fn hasNonAsciiU16Vec(comptime L: comptime_int, u: @Vector(L, u16)) bool {
+    if (comptime builtin.cpu.arch == .aarch64 or builtin.cpu.arch.endian() == .big) {
+        return @reduce(.Max, u) >= 0x80;
+    }
+    const Mask = @Int(.unsigned, L);
+    return @as(Mask, @bitCast(u >= @as(@Vector(L, u16), @splat(0x80)))) != 0;
+}
+
+inline fn firstNonAsciiU16InVec(comptime L: comptime_int, u: @Vector(L, u16)) ?usize {
+    if (comptime builtin.cpu.arch == .aarch64 and L == 8) {
+        if (@reduce(.Max, u) < 0x80) return null;
+        const cond = u >= @as(@Vector(8, u16), @splat(0x80));
+        const flags16: @Vector(8, u16) = @select(u16, cond, @as(@Vector(8, u16), @splat(0xFFFF)), @as(@Vector(8, u16), @splat(0)));
+        const flags8: @Vector(16, u8) = @bitCast(flags16);
+        return @as(usize, @ctz(memchr.nibbleMask(flags8))) >> 3;
+    }
+    if (comptime builtin.cpu.arch.endian() == .big) {
+        if (@reduce(.Max, u) < 0x80) return null;
+    }
+    const Mask = @Int(.unsigned, L);
+    const bits: Mask = @bitCast(u >= @as(@Vector(L, u16), @splat(0x80)));
+    if (bits == 0) return null;
+    return @as(usize, @ctz(bits));
+}
+
+inline fn firstNonAsciiU16InVecHit(comptime L: comptime_int, u: @Vector(L, u16)) usize {
+    if (comptime builtin.cpu.arch == .aarch64 and L == 8) {
+        const cond = u >= @as(@Vector(8, u16), @splat(0x80));
+        const flags16: @Vector(8, u16) = @select(u16, cond, @as(@Vector(8, u16), @splat(0xFFFF)), @as(@Vector(8, u16), @splat(0)));
+        const flags8: @Vector(16, u8) = @bitCast(flags16);
+        return @as(usize, @ctz(memchr.nibbleMask(flags8))) >> 3;
+    }
+    const Mask = @Int(.unsigned, L);
+    const bits: Mask = @bitCast(u >= @as(@Vector(L, u16), @splat(0x80)));
+    return @as(usize, @ctz(bits));
+}
+
+/// Returns the length of the leading pure-ASCII prefix (`b < 0x80`) of `src`.
+inline fn countAsciiPrefix(src: []const u8) usize {
+    if (src.len == 0 or src[0] >= 0x80) return 0;
     var i: usize = 0;
+    // Fast scalar SWAR probe for short (<16B) ASCII runs between CJK chunks without SIMD setup.
+    if (src.len >= 8) {
+        const w0 = std.mem.readInt(u64, src[0..8], .little);
+        const hi0 = w0 & 0x8080_8080_8080_8080;
+        if (hi0 != 0) return @as(usize, @ctz(hi0)) >> 3;
+        i = 8;
+        if (src.len >= 16) {
+            const w1 = std.mem.readInt(u64, src[8..16], .little);
+            const hi1 = w1 & 0x8080_8080_8080_8080;
+            if (hi1 != 0) return 8 + (@as(usize, @ctz(hi1)) >> 3);
+            i = 16;
+        }
+    }
+    const W = memchr.native_width;
+    const V = @Vector(W, u8);
     while (i + W * 2 <= src.len) : (i += W * 2) {
         const v0: V = src[i..][0..W].*;
         const v1: V = src[i + W ..][0..W].*;
-        const combined: V = v0 | v1;
-        if (@as(Mask, @bitCast(@as(S, @bitCast(combined)) < zero_s)) != 0) {
-            const hi0 = @as(S, @bitCast(v0)) < zero_s;
-            const m0: Mask = @bitCast(hi0);
-            if (m0 != 0) return i + @as(usize, @ctz(m0));
-            const hi1 = @as(S, @bitCast(v1)) < zero_s;
-            return i + W + @as(usize, @ctz(@as(Mask, @bitCast(hi1))));
+        if (hasNonAsciiVec(W, v0 | v1)) {
+            if (firstNonAsciiInVec(W, v0)) |adv| return i + adv;
+            return i + W + firstNonAsciiInVecHit(W, v1);
         }
     }
     while (i + W <= src.len) : (i += W) {
         const v: V = src[i..][0..W].*;
-        const hi = @as(S, @bitCast(v)) < zero_s;
-        const m: Mask = @bitCast(hi);
-        if (m != 0) return i + @as(usize, @ctz(m));
+        if (firstNonAsciiInVec(W, v)) |adv| return i + adv;
     }
     while (i < src.len and src[i] < 0x80) : (i += 1) {}
     return i;
 }
 
 /// Copies the leading pure-ASCII prefix (`b < 0x80`) of `src` into `dst`.
-/// May write up to `W` bytes within `dst[0..@min(dst.len, src.len)]` on a SIMD hit, returning the exact ASCII prefix length.
+/// May write up to `W` bytes within `dst[0..@min(dst.len, src.len)]` on a SIMD/SWAR hit, returning the exact ASCII prefix length.
 inline fn copyAsciiPrefix(dst: []u8, src: []const u8) usize {
     const limit = @min(dst.len, src.len);
+    if (limit == 0 or src[0] >= 0x80) return 0;
+    var i: usize = 0;
+    // Fast scalar SWAR probe for short (<16B) ASCII runs between CJK chunks without SIMD setup.
+    if (limit >= 8) {
+        const w0 = std.mem.readInt(u64, src[0..8], .little);
+        const hi0 = w0 & 0x8080_8080_8080_8080;
+        dst[0..8].* = src[0..8].*;
+        if (hi0 != 0) return @as(usize, @ctz(hi0)) >> 3;
+        i = 8;
+        if (limit >= 16) {
+            const w1 = std.mem.readInt(u64, src[8..16], .little);
+            const hi1 = w1 & 0x8080_8080_8080_8080;
+            dst[8..16].* = src[8..16].*;
+            if (hi1 != 0) return 8 + (@as(usize, @ctz(hi1)) >> 3);
+            i = 16;
+        }
+    }
     const W = memchr.native_width;
     const V = @Vector(W, u8);
-    const S = @Vector(W, i8);
-    const Mask = @Int(.unsigned, W);
-    const zero_s: S = @splat(0);
-    var i: usize = 0;
     while (i + W * 2 <= limit) : (i += W * 2) {
         const v0: V = src[i..][0..W].*;
         const v1: V = src[i + W ..][0..W].*;
-        const combined: V = v0 | v1;
-        if (@as(Mask, @bitCast(@as(S, @bitCast(combined)) < zero_s)) != 0) {
-            const hi0 = @as(S, @bitCast(v0)) < zero_s;
-            const m0: Mask = @bitCast(hi0);
+        if (hasNonAsciiVec(W, v0 | v1)) {
             dst[i..][0..W].* = v0;
-            if (m0 != 0) return i + @as(usize, @ctz(m0));
-            const hi1 = @as(S, @bitCast(v1)) < zero_s;
+            if (firstNonAsciiInVec(W, v0)) |adv| return i + adv;
             dst[i + W ..][0..W].* = v1;
-            return i + W + @as(usize, @ctz(@as(Mask, @bitCast(hi1))));
+            return i + W + firstNonAsciiInVecHit(W, v1);
         }
         dst[i..][0..W].* = v0;
         dst[i + W ..][0..W].* = v1;
     }
     while (i + W <= limit) : (i += W) {
         const v: V = src[i..][0..W].*;
-        const hi = @as(S, @bitCast(v)) < zero_s;
-        const m: Mask = @bitCast(hi);
         dst[i..][0..W].* = v;
-        if (m != 0) return i + @as(usize, @ctz(m));
+        if (firstNonAsciiInVec(W, v)) |adv| return i + adv;
     }
     while (i < limit and src[i] < 0x80) : (i += 1) {
         dst[i] = src[i];
@@ -1149,17 +1277,30 @@ inline fn copyAsciiPrefix(dst: []u8, src: []const u8) usize {
     return i;
 }
 
-/// Fused register-resident GBK -> UTF-8 fast path without OffsetMap tracking (Variant H).
-/// Uses speculative 32B/64B SIMD ASCII copy + `@ctz` falling straight into a 2x unrolled
-/// `gbk_table.utf8_direct` CJK loop with inline 1-byte ASCII swallow.
+/// Packed little-endian UTF-8 for Euro sign `U+20AC` (`0x80` in GBK/GB18030): `\xE2\x82\xAC` (len 3).
+const gbk_euro_packed: u32 = (@as(u32, 3) << 24) | (@as(u32, 0xAC) << 16) | (@as(u32, 0x82) << 8) | 0xE2;
+
+inline fn lookupGbkOrGb18030(comptime is_gb18030: bool, lead: u8, b1: u8, b2: u8) u32 {
+    if (comptime is_gb18030) {
+        if ((legacy_tables.gb18030_extra_lead_mask & (@as(u128, 1) << @intCast(lead))) != 0) {
+            @branchHint(.unlikely);
+            const extra = legacy_tables.lookupGb18030TwoByteExtraUtf8(b1, b2);
+            if (extra != 0) return extra;
+        }
+    }
+    return gbk_table.utf8_direct[(@as(usize, lead) << 8) | b2];
+}
+
+const FastDecodeCount = struct { in_n: usize, out_n: usize };
+
+/// Fused register-resident GBK / GB18030 -> UTF-8 fast path without OffsetMap tracking.
+/// Uses 8B SWAR probe for short ASCII runs + 32B/64B SIMD ASCII copy falling straight into a
+/// 2x unrolled `gbk_table.utf8_direct` CJK loop with inline Euro (`0x80`) and 1-byte ASCII swallow.
 /// May speculatively write within `dst[0..dst.len]` past `out_n`; stops cleanly before
-/// Euro (`0x80`), invalid lead/trail bytes, or tight tail slack (`dst.len - di < 4`).
-noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize, out_n: usize } {
+/// 4-byte GB18030 sequences (`b2 in 0x30..0x39`), invalid lead/trail bytes, or tight tail slack (`dst.len - di < 4`).
+noinline fn decodeGbkOrGb18030FastNoMap(comptime is_gb18030: bool, src: []const u8, dst: []u8) FastDecodeCount {
     const W = memchr.native_width;
     const V = @Vector(W, u8);
-    const S = @Vector(W, i8);
-    const Mask = @Int(.unsigned, W);
-    const zero_s: S = @splat(0);
 
     var si: usize = 0;
     var di: usize = 0;
@@ -1168,57 +1309,68 @@ noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize,
 
     outer: while (si < src_len and di < dst_len) {
         ascii_hit: {
-            if (si + W <= src_len and di + W <= dst_len) {
-                const v: V = src[si..][0..W].*;
-                const m: Mask = @bitCast(@as(S, @bitCast(v)) < zero_s);
-                dst[di..][0..W].* = v;
-                if (m != 0) {
-                    const adv: usize = @ctz(m);
+            if (src[si] >= 0x80) break :ascii_hit;
+
+            // Fast scalar SWAR probe for short (<16B) ASCII runs between CJK chunks.
+            if (si + 8 <= src_len and di + 8 <= dst_len) {
+                const w0 = std.mem.readInt(u64, src[si..][0..8], .little);
+                const hi0 = w0 & 0x8080_8080_8080_8080;
+                dst[di..][0..8].* = src[si..][0..8].*;
+                if (hi0 != 0) {
+                    const adv: usize = @as(usize, @ctz(hi0)) >> 3;
                     si += adv;
                     di += adv;
                     break :ascii_hit;
                 }
-                si += W;
-                di += W;
+                si += 8;
+                di += 8;
 
-                while (si + W * 2 <= src_len and di + W * 2 <= dst_len) {
-                    const v0: V = src[si..][0..W].*;
-                    const v1: V = src[si + W ..][0..W].*;
-                    const combined: V = v0 | v1;
-                    if (@as(Mask, @bitCast(@as(S, @bitCast(combined)) < zero_s)) != 0) {
-                        const m0: Mask = @bitCast(@as(S, @bitCast(v0)) < zero_s);
-                        dst[di..][0..W].* = v0;
-                        if (m0 != 0) {
-                            const adv: usize = @ctz(m0);
+                if (si + 8 <= src_len and di + 8 <= dst_len) {
+                    const w1 = std.mem.readInt(u64, src[si..][0..8], .little);
+                    const hi1 = w1 & 0x8080_8080_8080_8080;
+                    dst[di..][0..8].* = src[si..][0..8].*;
+                    if (hi1 != 0) {
+                        const adv: usize = @as(usize, @ctz(hi1)) >> 3;
+                        si += adv;
+                        di += adv;
+                        break :ascii_hit;
+                    }
+                    si += 8;
+                    di += 8;
+
+                    while (si + W * 2 <= src_len and di + W * 2 <= dst_len) {
+                        const v0: V = src[si..][0..W].*;
+                        const v1: V = src[si + W ..][0..W].*;
+                        if (hasNonAsciiVec(W, v0 | v1)) {
+                            dst[di..][0..W].* = v0;
+                            if (firstNonAsciiInVec(W, v0)) |adv| {
+                                si += adv;
+                                di += adv;
+                                break :ascii_hit;
+                            }
+                            dst[di + W ..][0..W].* = v1;
+                            const adv = W + firstNonAsciiInVecHit(W, v1);
                             si += adv;
                             di += adv;
                             break :ascii_hit;
                         }
-                        const m1: Mask = @bitCast(@as(S, @bitCast(v1)) < zero_s);
+                        dst[di..][0..W].* = v0;
                         dst[di + W ..][0..W].* = v1;
-                        const adv: usize = W + @as(usize, @ctz(m1));
-                        si += adv;
-                        di += adv;
-                        break :ascii_hit;
+                        si += W * 2;
+                        di += W * 2;
                     }
-                    dst[di..][0..W].* = v0;
-                    dst[di + W ..][0..W].* = v1;
-                    si += W * 2;
-                    di += W * 2;
-                }
 
-                while (si + W <= src_len and di + W <= dst_len) {
-                    const v2: V = src[si..][0..W].*;
-                    const m2: Mask = @bitCast(@as(S, @bitCast(v2)) < zero_s);
-                    dst[di..][0..W].* = v2;
-                    if (m2 != 0) {
-                        const adv: usize = @ctz(m2);
-                        si += adv;
-                        di += adv;
-                        break :ascii_hit;
+                    while (si + W <= src_len and di + W <= dst_len) {
+                        const v2: V = src[si..][0..W].*;
+                        dst[di..][0..W].* = v2;
+                        if (firstNonAsciiInVec(W, v2)) |adv| {
+                            si += adv;
+                            di += adv;
+                            break :ascii_hit;
+                        }
+                        si += W;
+                        di += W;
                     }
-                    si += W;
-                    di += W;
                 }
             }
 
@@ -1230,17 +1382,17 @@ noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize,
             if (si >= src_len or di >= dst_len) break :outer;
         }
 
-        // 2x unrolled CJK loop with inline 1-byte ASCII swallow
+        // 2x unrolled CJK loop with inline Euro (0x80) and 1-byte ASCII swallow
         while (si + 6 <= src_len and di + 8 <= dst_len) {
             const b1 = src[si];
             const lead0 = b1 -% 0x81;
             if (lead0 < 0x7E) {
-                const enc0 = gbk_table.utf8_direct[(@as(usize, lead0) << 8) | src[si + 1]];
+                const enc0 = lookupGbkOrGb18030(is_gb18030, lead0, b1, src[si + 1]);
                 if (enc0 == 0) return .{ .in_n = si, .out_n = di };
                 const b3 = src[si + 2];
                 const lead1 = b3 -% 0x81;
                 if (lead1 < 0x7E) {
-                    const enc1 = gbk_table.utf8_direct[(@as(usize, lead1) << 8) | src[si + 3]];
+                    const enc1 = lookupGbkOrGb18030(is_gb18030, lead1, b3, src[si + 3]);
                     if (enc1 == 0) {
                         std.mem.writeInt(u32, dst[di..][0..4], enc0, .little);
                         return .{ .in_n = si + 2, .out_n = di + @as(usize, enc0 >> 24) };
@@ -1264,6 +1416,12 @@ noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize,
                     }
                     continue :outer;
                 }
+                if (b3 == 0x80) {
+                    std.mem.writeInt(u32, dst[di..][0..4], gbk_euro_packed, .little);
+                    di += 3;
+                    si += 1;
+                    continue;
+                }
                 return .{ .in_n = si, .out_n = di };
             } else if (b1 < 0x80) {
                 if (src[si + 1] >= 0x80) {
@@ -1273,12 +1431,17 @@ noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize,
                     continue;
                 }
                 continue :outer;
+            } else if (b1 == 0x80) {
+                std.mem.writeInt(u32, dst[di..][0..4], gbk_euro_packed, .little);
+                di += 3;
+                si += 1;
+                continue;
             } else {
                 return .{ .in_n = si, .out_n = di };
             }
         }
 
-        // 1x CJK + ASCII tail with safe 4B store slack
+        // 1x CJK + Euro + ASCII tail with safe 4B store slack
         while (si + 2 <= src_len and di + 4 <= dst_len) {
             const b1 = src[si];
             const lead = b1 -% 0x81;
@@ -1289,9 +1452,15 @@ noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize,
                     si += 1;
                     continue;
                 }
+                if (b1 == 0x80) {
+                    std.mem.writeInt(u32, dst[di..][0..4], gbk_euro_packed, .little);
+                    di += 3;
+                    si += 1;
+                    continue;
+                }
                 return .{ .in_n = si, .out_n = di };
             }
-            const enc = gbk_table.utf8_direct[(@as(usize, lead) << 8) | src[si + 1]];
+            const enc = lookupGbkOrGb18030(is_gb18030, lead, b1, src[si + 1]);
             if (enc == 0) return .{ .in_n = si, .out_n = di };
             std.mem.writeInt(u32, dst[di..][0..4], enc, .little);
             di += @as(usize, enc >> 24);
@@ -1308,108 +1477,305 @@ noinline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) struct { in_n: usize,
     return .{ .in_n = si, .out_n = di };
 }
 
-/// Returns the number of leading ASCII UTF-16LE code units in `src` (consuming `2 * ret` bytes).
-inline fn countUtf16LeAsciiPrefix(src: []const u8) usize {
+inline fn decodeGbkFastNoMap(src: []const u8, dst: []u8) FastDecodeCount {
+    return decodeGbkOrGb18030FastNoMap(false, src, dst);
+}
+
+/// Returns the number of leading ASCII UTF-16 code units (`endian`) in `src` (consuming `2 * ret` bytes).
+inline fn countUtf16AsciiPrefix(comptime endian: std.builtin.Endian, src: []const u8) usize {
     const max_units = src.len >> 1;
+    if (max_units == 0) return 0;
+    const first_u = std.mem.readInt(u16, src[0..2], endian);
+    if (first_u >= 0x80) return 0;
+
     var di: usize = 0;
     if (comptime std.simd.suggestVectorLength(u16)) |suggested| {
         const chunk_len = comptime @min(suggested, 16);
         const byte_step = chunk_len * 2;
         const Vec16 = @Vector(chunk_len, u16);
-        const Mask = @Int(.unsigned, chunk_len);
-        const hi_mask: Vec16 = @splat(std.mem.nativeToLittle(u16, 0xFF80));
-        const zero16: Vec16 = @splat(0);
         while (di + chunk_len * 2 <= max_units) : (di += chunk_len * 2) {
             const si = di * 2;
             const raw0: @Vector(byte_step, u8) = src[si..][0..byte_step].*;
             const raw1: @Vector(byte_step, u8) = src[si + byte_step ..][0..byte_step].*;
-            const chunk0: Vec16 = @bitCast(raw0);
-            const chunk1: Vec16 = @bitCast(raw1);
-            if (@as(Mask, @bitCast(((chunk0 | chunk1) & hi_mask) != zero16)) != 0) {
-                const hi0 = (chunk0 & hi_mask) != zero16;
-                const m0: Mask = @bitCast(hi0);
-                if (m0 != 0) return di + @as(usize, @ctz(m0));
-                const hi1 = (chunk1 & hi_mask) != zero16;
-                return di + chunk_len + @as(usize, @ctz(@as(Mask, @bitCast(hi1))));
+            const cu0: Vec16 = if (endian == .little) std.mem.littleToNative(Vec16, @bitCast(raw0)) else std.mem.bigToNative(Vec16, @bitCast(raw0));
+            const cu1: Vec16 = if (endian == .little) std.mem.littleToNative(Vec16, @bitCast(raw1)) else std.mem.bigToNative(Vec16, @bitCast(raw1));
+            if (hasNonAsciiU16Vec(chunk_len, cu0 | cu1)) {
+                if (firstNonAsciiU16InVec(chunk_len, cu0)) |adv| return di + adv;
+                return di + chunk_len + firstNonAsciiU16InVecHit(chunk_len, cu1);
             }
         }
         while (di + chunk_len <= max_units) : (di += chunk_len) {
             const si = di * 2;
             const raw: @Vector(byte_step, u8) = src[si..][0..byte_step].*;
-            const chunk: Vec16 = @bitCast(raw);
-            const hi = (chunk & hi_mask) != zero16;
-            const m: Mask = @bitCast(hi);
-            if (m != 0) return di + @as(usize, @ctz(m));
+            const u: Vec16 = if (endian == .little) std.mem.littleToNative(Vec16, @bitCast(raw)) else std.mem.bigToNative(Vec16, @bitCast(raw));
+            if (firstNonAsciiU16InVec(chunk_len, u)) |adv| return di + adv;
         }
     }
     while (di < max_units) : (di += 1) {
         const si = di * 2;
-        if (src[si + 1] != 0 or src[si] >= 0x80) break;
+        if (std.mem.readInt(u16, src[si..][0..2], endian) >= 0x80) break;
     }
     return di;
 }
 
-/// Copies leading ASCII UTF-16LE code units from `src` into `dst` (consuming `2 * ret` raw bytes, producing `ret` UTF-8 bytes).
-inline fn copyUtf16LeAsciiPrefix(dst: []u8, src: []const u8) usize {
+/// Copies leading ASCII UTF-16 code units (`endian`) from `src` into `dst` (consuming `2 * ret` raw bytes, producing `ret` UTF-8 bytes).
+inline fn copyUtf16AsciiPrefix(comptime endian: std.builtin.Endian, dst: []u8, src: []const u8) usize {
     const max_units = @min(dst.len, src.len >> 1);
+    if (max_units == 0) return 0;
+    const first_u = std.mem.readInt(u16, src[0..2], endian);
+    if (first_u >= 0x80) return 0;
+
     var di: usize = 0;
     if (comptime std.simd.suggestVectorLength(u16)) |suggested| {
         const chunk_len = comptime @min(suggested, 16);
         const byte_step = chunk_len * 2;
         const Vec16 = @Vector(chunk_len, u16);
         const Vec8 = @Vector(chunk_len, u8);
-        const Mask = @Int(.unsigned, chunk_len);
-        const hi_mask: Vec16 = @splat(std.mem.nativeToLittle(u16, 0xFF80));
-        const zero16: Vec16 = @splat(0);
         while (di + chunk_len * 2 <= max_units) : (di += chunk_len * 2) {
             const si = di * 2;
             const raw0: @Vector(byte_step, u8) = src[si..][0..byte_step].*;
             const raw1: @Vector(byte_step, u8) = src[si + byte_step ..][0..byte_step].*;
-            const chunk0: Vec16 = @bitCast(raw0);
-            const chunk1: Vec16 = @bitCast(raw1);
-            if (@as(Mask, @bitCast(((chunk0 | chunk1) & hi_mask) != zero16)) != 0) {
-                const hi0 = (chunk0 & hi_mask) != zero16;
-                const m0: Mask = @bitCast(hi0);
-                dst[di..][0..chunk_len].* = @as(Vec8, @truncate(std.mem.nativeToLittle(Vec16, chunk0)));
-                if (m0 != 0) return di + @as(usize, @ctz(m0));
-                const hi1 = (chunk1 & hi_mask) != zero16;
-                dst[di + chunk_len ..][0..chunk_len].* = @as(Vec8, @truncate(std.mem.nativeToLittle(Vec16, chunk1)));
-                return di + chunk_len + @as(usize, @ctz(@as(Mask, @bitCast(hi1))));
+            const cu0: Vec16 = if (endian == .little) std.mem.littleToNative(Vec16, @bitCast(raw0)) else std.mem.bigToNative(Vec16, @bitCast(raw0));
+            const cu1: Vec16 = if (endian == .little) std.mem.littleToNative(Vec16, @bitCast(raw1)) else std.mem.bigToNative(Vec16, @bitCast(raw1));
+            if (hasNonAsciiU16Vec(chunk_len, cu0 | cu1)) {
+                dst[di..][0..chunk_len].* = @as(Vec8, @truncate(cu0));
+                if (firstNonAsciiU16InVec(chunk_len, cu0)) |adv| return di + adv;
+                dst[di + chunk_len ..][0..chunk_len].* = @as(Vec8, @truncate(cu1));
+                return di + chunk_len + firstNonAsciiU16InVecHit(chunk_len, cu1);
             }
-            dst[di..][0..chunk_len].* = @as(Vec8, @truncate(std.mem.nativeToLittle(Vec16, chunk0)));
-            dst[di + chunk_len ..][0..chunk_len].* = @as(Vec8, @truncate(std.mem.nativeToLittle(Vec16, chunk1)));
+            dst[di..][0..chunk_len].* = @as(Vec8, @truncate(cu0));
+            dst[di + chunk_len ..][0..chunk_len].* = @as(Vec8, @truncate(cu1));
         }
         while (di + chunk_len <= max_units) : (di += chunk_len) {
             const si = di * 2;
             const raw: @Vector(byte_step, u8) = src[si..][0..byte_step].*;
-            const chunk: Vec16 = @bitCast(raw);
-            const hi = (chunk & hi_mask) != zero16;
-            const m: Mask = @bitCast(hi);
-            dst[di..][0..chunk_len].* = @as(Vec8, @truncate(std.mem.nativeToLittle(Vec16, chunk)));
-            if (m != 0) return di + @as(usize, @ctz(m));
+            const u: Vec16 = if (endian == .little) std.mem.littleToNative(Vec16, @bitCast(raw)) else std.mem.bigToNative(Vec16, @bitCast(raw));
+            dst[di..][0..chunk_len].* = @as(Vec8, @truncate(u));
+            if (firstNonAsciiU16InVec(chunk_len, u)) |adv| return di + adv;
         }
     }
     while (di < max_units) : (di += 1) {
         const si = di * 2;
-        if (src[si + 1] != 0 or src[si] >= 0x80) break;
-        dst[di] = src[si];
+        const u = std.mem.readInt(u16, src[si..][0..2], endian);
+        if (u >= 0x80) break;
+        dst[di] = @truncate(u);
     }
     return di;
 }
 
+/// Fast SIMD widening + inline high-byte run decoder for `latin1`, `windows1252`, and `windows1251`.
+/// When `has_map` is true, only emits uniform 1-raw -> 2-UTF-8 runs so `OffsetMap.recordRun` stays exact.
+inline fn decodeSingleByteRun(
+    comptime mode: coded_mode,
+    comptime has_map: bool,
+    src: []const u8,
+    dst: []u8,
+) struct { in_n: usize, out_n: usize } {
+    var si: usize = 0;
+    var di: usize = 0;
+    const V16 = @Vector(16, u8);
+    if (comptime mode == .latin1) {
+        while (si + 16 <= src.len and di + 32 <= dst.len) {
+            const v: V16 = src[si..][0..16].*;
+            if (@reduce(.Min, v) < 0x80) break;
+            const hi: V16 = @as(V16, @splat(0xC0)) | (v >> @as(@Vector(16, u3), @splat(6)));
+            const lo: V16 = @as(V16, @splat(0x80)) | (v & @as(V16, @splat(0x3F)));
+            dst[di..][0..32].* = std.simd.interlace(.{ hi, lo });
+            si += 16;
+            di += 32;
+        }
+        while (si < src.len and di + 2 <= dst.len) {
+            const b = src[si];
+            if (b < 0x80) break;
+            dst[di] = 0xC0 | (b >> 6);
+            dst[di + 1] = 0x80 | (b & 0x3F);
+            si += 1;
+            di += 2;
+        }
+    } else if (comptime mode == .windows1252) {
+        while (si + 16 <= src.len and di + 32 <= dst.len) {
+            const v: V16 = src[si..][0..16].*;
+            if (@reduce(.Min, v) < 0xA0) break;
+            const hi: V16 = @as(V16, @splat(0xC0)) | (v >> @as(@Vector(16, u3), @splat(6)));
+            const lo: V16 = @as(V16, @splat(0x80)) | (v & @as(V16, @splat(0x3F)));
+            dst[di..][0..32].* = std.simd.interlace(.{ hi, lo });
+            si += 16;
+            di += 32;
+        }
+        while (si < src.len and di + 2 <= dst.len) {
+            const b = src[si];
+            if (b < 0x80) break;
+            if (b >= 0xA0) {
+                dst[di] = 0xC0 | (b >> 6);
+                dst[di + 1] = 0x80 | (b & 0x3F);
+                si += 1;
+                di += 2;
+            } else {
+                if (comptime has_map) break;
+                const enc = legacy_tables.windows1252_80_9f_utf8[b - 0x80];
+                const n_out: usize = enc >> 24;
+                if (di + n_out > dst.len) break;
+                dst[di] = @truncate(enc);
+                if (n_out >= 2) dst[di + 1] = @truncate(enc >> 8);
+                if (n_out == 3) dst[di + 2] = @truncate(enc >> 16);
+                si += 1;
+                di += n_out;
+            }
+        }
+    } else if (comptime mode == .windows1251) {
+        while (si + 16 <= src.len and di + 32 <= dst.len) {
+            const v: V16 = src[si..][0..16].*;
+            if (@reduce(.Min, v) < 0xC0) break;
+            const is_f0 = v >= @as(V16, @splat(0xF0));
+            const hi: V16 = @select(u8, is_f0, @as(V16, @splat(0xD1)), @as(V16, @splat(0xD0)));
+            const lo: V16 = v -% @select(u8, is_f0, @as(V16, @splat(0x70)), @as(V16, @splat(0x30)));
+            dst[di..][0..32].* = std.simd.interlace(.{ hi, lo });
+            si += 16;
+            di += 32;
+        }
+        while (si < src.len and di + 2 <= dst.len) {
+            const b = src[si];
+            if (b < 0x80) break;
+            if (b >= 0xC0) {
+                if (b >= 0xF0) {
+                    dst[di] = 0xD1;
+                    dst[di + 1] = b - 0x70;
+                } else {
+                    dst[di] = 0xD0;
+                    dst[di + 1] = b - 0x30;
+                }
+                si += 1;
+                di += 2;
+            } else {
+                if (comptime has_map) break;
+                const enc = legacy_tables.windows1251_high_utf8[b - 0x80];
+                const n_out: usize = enc >> 24;
+                if (di + n_out > dst.len) break;
+                dst[di] = @truncate(enc);
+                if (n_out >= 2) dst[di + 1] = @truncate(enc >> 8);
+                if (n_out == 3) dst[di + 2] = @truncate(enc >> 16);
+                si += 1;
+                di += n_out;
+            }
+        }
+    }
+    return .{ .in_n = si, .out_n = di };
+}
+
+/// Tight inner CJK run loop for `shift_jis`, `euc_jp`, `big5`, and `euc_kr`.
+/// When `has_map` is true, emits only uniform 2-raw -> 3-UTF-8 CJK runs so `OffsetMap.recordRun` stays exact.
+inline fn decodeLegacyCjkRun(
+    comptime mode: coded_mode,
+    comptime has_map: bool,
+    src: []const u8,
+    dst: []u8,
+) struct { in_n: usize, out_n: usize } {
+    var si: usize = 0;
+    var di: usize = 0;
+    while (si < src.len and di + 3 <= dst.len) {
+        const b0 = src[si];
+        if (b0 < 0x80) break;
+        if (comptime mode == .shift_jis and !has_map) {
+            if (b0 >= 0xA1 and b0 <= 0xDF) {
+                const cp: u16 = 0xFF61 + @as(u16, b0 - 0xA1);
+                dst[di] = @intCast(0xE0 | (cp >> 12));
+                dst[di + 1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+                dst[di + 2] = @intCast(0x80 | (cp & 0x3F));
+                si += 1;
+                di += 3;
+                continue;
+            }
+        }
+        if (si + 2 > src.len) break;
+        const b1 = src[si + 1];
+        if (comptime mode == .euc_jp) {
+            if (b0 == 0x8E) {
+                if (b1 < 0xA1 or b1 > 0xDF) break;
+                const cp: u16 = 0xFF61 + @as(u16, b1 - 0xA1);
+                dst[di] = @intCast(0xE0 | (cp >> 12));
+                dst[di + 1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+                dst[di + 2] = @intCast(0x80 | (cp & 0x3F));
+                si += 2;
+                di += 3;
+                continue;
+            }
+        }
+        const cp_opt = switch (mode) {
+            .shift_jis => legacy_tables.lookupShiftJis(b0, b1),
+            .euc_jp => legacy_tables.lookupEucJp(b0, b1),
+            .big5 => legacy_tables.lookupBig5(b0, b1),
+            .euc_kr => legacy_tables.lookupEucKr(b0, b1),
+            else => unreachable,
+        };
+        const cp = cp_opt orelse break;
+        if (cp >= 0x0800) {
+            dst[di] = @intCast(0xE0 | (cp >> 12));
+            dst[di + 1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+            dst[di + 2] = @intCast(0x80 | (cp & 0x3F));
+            si += 2;
+            di += 3;
+        } else if (cp >= 0x80) {
+            if (comptime has_map) break;
+            dst[di] = @intCast(0xC0 | (cp >> 6));
+            dst[di + 1] = @intCast(0x80 | (cp & 0x3F));
+            si += 2;
+            di += 2;
+        } else {
+            if (comptime has_map) break;
+            dst[di] = @intCast(cp);
+            si += 2;
+            di += 1;
+        }
+    }
+    return .{ .in_n = si, .out_n = di };
+}
+
 fn convertedLenMode(comptime mode: coded_mode, input: []const u8) usize {
+    if (comptime mode == .latin1) {
+        const W = memchr.native_width;
+        const V = @Vector(W, u8);
+        const S = @Vector(W, i8);
+        const zero_s: S = @splat(0);
+        var i: usize = 0;
+        var extra: usize = 0;
+        const stride = W * 4;
+        while (i + stride <= input.len) {
+            var acc: V = @splat(0);
+            var batches: usize = 0;
+            while (i + stride <= input.len and batches < 63) : (batches += 1) {
+                inline for (0..4) |k| {
+                    const block: V = input[i + k * W ..][0..W].*;
+                    acc +%= @intFromBool(@as(S, @bitCast(block)) < zero_s);
+                }
+                i += stride;
+            }
+            extra += @reduce(.Add, @as(@Vector(W, u16), acc));
+        }
+        var tail_acc: V = @splat(0);
+        while (i + W <= input.len) : (i += W) {
+            const block: V = input[i..][0..W].*;
+            tail_acc +%= @intFromBool(@as(S, @bitCast(block)) < zero_s);
+        }
+        extra += @reduce(.Add, @as(@Vector(W, u16), tail_acc));
+        while (i < input.len) : (i += 1) {
+            if (input[i] >= 0x80) extra += 1;
+        }
+        return input.len + extra;
+    }
+
     var i: usize = 0;
     var n: usize = 0;
     while (i < input.len) {
-        if (comptime mode == .utf16le) {
-            const ascii_units = countUtf16LeAsciiPrefix(input[i..]);
+        if (comptime mode == .utf16le or mode == .utf16be) {
+            const endian: std.builtin.Endian = if (mode == .utf16le) .little else .big;
+            const ascii_units = countUtf16AsciiPrefix(endian, input[i..]);
             if (ascii_units != 0) {
                 n += ascii_units;
                 i += ascii_units * 2;
                 continue;
             }
             while (i + 2 <= input.len) {
-                const u = std.mem.readInt(u16, input[i..][0..2], .little);
+                const u = std.mem.readInt(u16, input[i..][0..2], endian);
                 if (u < 0x80) break;
                 if (u >= 0x0800) {
                     if (u >= 0xD800 and u <= 0xDFFF) break;
@@ -1421,7 +1787,7 @@ fn convertedLenMode(comptime mode: coded_mode, input: []const u8) usize {
                 }
             }
             if (i >= input.len) break;
-            if (i + 2 <= input.len and input[i + 1] == 0 and input[i] < 0x80) continue;
+            if (i + 2 <= input.len and std.mem.readInt(u16, input[i..][0..2], endian) < 0x80) continue;
         } else if (comptime isAsciiCompatible(mode)) {
             const ascii_run = countAsciiPrefix(input[i..]);
             if (ascii_run != 0) {
@@ -1429,13 +1795,91 @@ fn convertedLenMode(comptime mode: coded_mode, input: []const u8) usize {
                 i += ascii_run;
                 continue;
             }
-            if (comptime mode == .gbk) {
-                while (i + 2 <= input.len) {
-                    const lead = input[i] -% 0x81;
-                    if (lead >= 0x7E) break;
-                    const enc = gbk_table.utf8_direct[(@as(usize, lead) << 8) | input[i + 1]];
+            if (comptime mode == .gbk or mode == .gb18030) {
+                while (i < input.len) {
+                    const b1 = input[i];
+                    if (b1 < 0x80) break;
+                    if (b1 == 0x80) {
+                        n += 3;
+                        i += 1;
+                        continue;
+                    }
+                    const lead = b1 -% 0x81;
+                    if (lead >= 0x7E or i + 2 > input.len) break;
+                    const b2 = input[i + 1];
+                    if (b2 < 0x40 or b2 == 0x7F or b2 == 0xFF) break;
+                    // Fast 126-byte L1 check: all 115+ pure-Hanzi rows produce 3 UTF-8 bytes without touching utf8_direct.
+                    if (gbk_table.row_all_3bytes[lead]) {
+                        n += 3;
+                        i += 2;
+                        continue;
+                    }
+                    const enc = lookupGbkOrGb18030(mode == .gb18030, lead, b1, b2);
                     if (enc == 0) break;
                     n += @as(usize, enc >> 24);
+                    i += 2;
+                }
+                if (i >= input.len or input[i] < 0x80) continue;
+            } else if (comptime mode == .windows1252) {
+                const V16 = @Vector(16, u8);
+                while (i + 16 <= input.len) {
+                    const v: V16 = input[i..][0..16].*;
+                    if (@reduce(.Min, v) < 0xA0) break;
+                    n += 32;
+                    i += 16;
+                }
+                while (i < input.len) {
+                    const b = input[i];
+                    if (b < 0x80) break;
+                    n += if (b >= 0xA0) 2 else @as(usize, legacy_tables.windows1252_80_9f_utf8[b - 0x80] >> 24);
+                    i += 1;
+                }
+                if (i >= input.len or input[i] < 0x80) continue;
+            } else if (comptime mode == .windows1251) {
+                const V16 = @Vector(16, u8);
+                while (i + 16 <= input.len) {
+                    const v: V16 = input[i..][0..16].*;
+                    if (@reduce(.Min, v) < 0xC0) break;
+                    n += 32;
+                    i += 16;
+                }
+                while (i < input.len) {
+                    const b = input[i];
+                    if (b < 0x80) break;
+                    n += if (b >= 0xC0) 2 else @as(usize, legacy_tables.windows1251_high_utf8[b - 0x80] >> 24);
+                    i += 1;
+                }
+                if (i >= input.len or input[i] < 0x80) continue;
+            } else if (comptime mode == .shift_jis or mode == .euc_jp or mode == .big5 or mode == .euc_kr) {
+                while (i < input.len) {
+                    const b0 = input[i];
+                    if (b0 < 0x80) break;
+                    if (comptime mode == .shift_jis) {
+                        if (b0 >= 0xA1 and b0 <= 0xDF) {
+                            n += 3;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if (i + 2 > input.len) break;
+                    const b1 = input[i + 1];
+                    if (comptime mode == .euc_jp) {
+                        if (b0 == 0x8E) {
+                            if (b1 < 0xA1 or b1 > 0xDF) break;
+                            n += 3;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    const cp_opt = switch (mode) {
+                        .shift_jis => legacy_tables.lookupShiftJis(b0, b1),
+                        .euc_jp => legacy_tables.lookupEucJp(b0, b1),
+                        .big5 => legacy_tables.lookupBig5(b0, b1),
+                        .euc_kr => legacy_tables.lookupEucKr(b0, b1),
+                        else => unreachable,
+                    };
+                    const cp = cp_opt orelse break;
+                    n += if (cp >= 0x0800) @as(usize, 3) else if (cp >= 0x80) 2 else 1;
                     i += 2;
                 }
                 if (i >= input.len or input[i] < 0x80) continue;
@@ -1485,8 +1929,9 @@ fn convertIntoModeImpl(
     var i: usize = 0;
     var w: usize = 0;
     while (i < input.len) {
-        if (comptime mode == .utf16le) {
-            const ascii_units = copyUtf16LeAsciiPrefix(out[w..], input[i..]);
+        if (comptime mode == .utf16le or mode == .utf16be) {
+            const endian: std.builtin.Endian = if (mode == .utf16le) .little else .big;
+            const ascii_units = copyUtf16AsciiPrefix(endian, out[w..], input[i..]);
             if (ascii_units != 0) {
                 const run_in = ascii_units * 2;
                 if (comptime has_map) {
@@ -1499,7 +1944,7 @@ fn convertIntoModeImpl(
             const si0 = i;
             const di0 = w;
             while (i + 2 <= input.len and w + 3 <= out.len) {
-                const u = std.mem.readInt(u16, input[i..][0..2], .little);
+                const u = std.mem.readInt(u16, input[i..][0..2], endian);
                 if (u < 0x80) break;
                 if (u >= 0x0800) {
                     if (u >= 0xD800 and u <= 0xDFFF) break;
@@ -1522,8 +1967,8 @@ fn convertIntoModeImpl(
                 }
                 continue;
             }
-        } else if (comptime mode == .gbk and !has_map) {
-            const fast = decodeGbkFastNoMap(input[i..], out[w..]);
+        } else if (comptime (mode == .gbk or mode == .gb18030) and !has_map) {
+            const fast = decodeGbkOrGb18030FastNoMap(mode == .gb18030, input[i..], out[w..]);
             if (fast.in_n != 0) {
                 i += fast.in_n;
                 w += fast.out_n;
@@ -1539,13 +1984,14 @@ fn convertIntoModeImpl(
                 i += ascii_run;
                 continue;
             }
-            if (comptime mode == .gbk) {
+            if (comptime mode == .gbk or mode == .gb18030) {
                 const si0 = i;
                 const di0 = w;
                 while (i + 2 <= input.len and w + 3 <= out.len) {
-                    const lead = input[i] -% 0x81;
+                    const b1 = input[i];
+                    const lead = b1 -% 0x81;
                     if (lead >= 0x7E) break;
-                    const enc = gbk_table.utf8_direct[(@as(usize, lead) << 8) | input[i + 1]];
+                    const enc = lookupGbkOrGb18030(mode == .gb18030, lead, b1, input[i + 1]);
                     if ((enc >> 24) != 3) break;
                     out[w] = @truncate(enc);
                     out[w + 1] = @truncate(enc >> 8);
@@ -1557,6 +2003,26 @@ fn convertIntoModeImpl(
                     if (comptime has_map) {
                         try m.recordRun(allocator, di0, raw_base + si0, w, raw_base + i);
                     }
+                    continue;
+                }
+            } else if (comptime mode == .latin1 or mode == .windows1252 or mode == .windows1251) {
+                const run = decodeSingleByteRun(mode, has_map, input[i..], out[w..]);
+                if (run.in_n != 0) {
+                    if (comptime has_map) {
+                        try m.recordRun(allocator, w, raw_base + i, w + run.out_n, raw_base + i + run.in_n);
+                    }
+                    i += run.in_n;
+                    w += run.out_n;
+                    continue;
+                }
+            } else if (comptime mode == .shift_jis or mode == .euc_jp or mode == .big5 or mode == .euc_kr) {
+                const run = decodeLegacyCjkRun(mode, has_map, input[i..], out[w..]);
+                if (run.in_n != 0) {
+                    if (comptime has_map) {
+                        try m.recordRun(allocator, w, raw_base + i, w + run.out_n, raw_base + i + run.in_n);
+                    }
+                    i += run.in_n;
+                    w += run.out_n;
                     continue;
                 }
             }
@@ -2331,4 +2797,125 @@ test "decodeGbkFastNoMap, Decoder, and convertInto bit-for-bit parity and tight 
             try testing.expectEqualStrings(ref, streamed.items);
         }
     }
+}
+
+test "accelerated transcoders: GB18030, UTF-16BE, Latin-1, Win-1251/1252, Shift_JIS, EUC-JP, Big5, EUC-KR parity" {
+    const alloc = testing.allocator;
+
+    const refDecodeModeAlloc = struct {
+        fn run(a: std.mem.Allocator, mode: coded_mode, src: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            var i: usize = 0;
+            var tmp: [4]u8 = undefined;
+            while (i < src.len) {
+                const step = decodeMode(mode, src[i..], true) orelse break;
+                const n = encodeCp(step.cp, &tmp);
+                try out.appendSlice(a, tmp[0..n]);
+                i += step.n;
+            }
+            return out.toOwnedSlice(a);
+        }
+    }.run;
+
+    const checkParity = struct {
+        fn run(a: std.mem.Allocator, enc: Encoding, kind: Sniff, mode: coded_mode, payload: []const u8) !void {
+            const ref = try refDecodeModeAlloc(a, mode, payload);
+            defer a.free(ref);
+
+            // 1. Exact decodedSize + convertAlloc (no map)
+            try testing.expectEqual(ref.len, decodedSize(kind, payload));
+            const fast_out = try convertAlloc(a, kind, payload);
+            defer a.free(fast_out);
+            try testing.expectEqualStrings(ref, fast_out);
+
+            // 2. convertAllocWithMap
+            var map = decompress.OffsetMap{};
+            defer map.deinit(a);
+            const mapped_out = try convertAllocWithMap(a, kind, payload, 0, &map);
+            defer a.free(mapped_out);
+            try testing.expectEqualStrings(ref, mapped_out);
+            try testing.expectEqual(@as(u64, payload.len), map.map(ref.len));
+
+            // 3. Streaming Decoder with small odd chunks (13B) and tight output buffer (19B)
+            var streamed: std.ArrayList(u8) = .empty;
+            defer streamed.deinit(a);
+            var src = Chunk{ .rest = payload, .cap = 13 };
+            var dec = Decoder.init(enc);
+            defer dec.deinit(a);
+            var tmp: [19]u8 = undefined;
+            var rb: u64 = 0;
+            while (true) {
+                const p = try dec.pull(a, Chunk.read, &src, 13, &tmp, &rb);
+                try streamed.appendSlice(a, tmp[0..p.n]);
+                if (p.eof) break;
+            }
+            try testing.expectEqual(@as(u64, payload.len), rb);
+            try testing.expectEqualStrings(ref, streamed.items);
+        }
+    }.run;
+
+    // 1. GB18030: long ASCII, short 9B ASCII, CJK, 0x80 Euro, 2-byte extra (0xA2E3, 0xA8BF, 0xA989, 0xFE50, 0xFE9F), 4-byte BMP & emoji, invalid bytes
+    const gb18030_payload =
+        "0123456789abcdef0123456789abcdef0123456789 " ++
+        "\xC4\xE3\xBA\xC3\xE9\x46\x86\xB4\x80abcdefgh\n" ++
+        "\xA2\xE3\xA8\xBF\xA9\x89\xA9\x95\xFE\x50\xFE\x9F" ++
+        " short " ++
+        "\x81\x30\x81\x30\x94\x39\xFC\x36" ++
+        "\xFF\x81\x7F\xC4\xE3\x80";
+    try checkParity(alloc, .gb18030, .gb18030, .gb18030, gb18030_payload);
+
+    // 2. UTF-16BE: >64B ASCII + 2-byte BMP (é) + 3-byte BMP (你好世界) + surrogate (😀) + lone surrogate + odd tail
+    const utf8_sample =
+        "2026-11-30T00:00:01Z level=INFO svc=utf16be host=node-0123456789abcdef0123456789 " ++
+        "café 你好世界 😀 tail_0123456789abcdefghijklmnopqrstuvwxyz\n";
+    const u16_le = try unicode.utf8ToUtf16LeAlloc(alloc, utf8_sample);
+    defer alloc.free(u16_le);
+    var u16_be = try alloc.alloc(u8, u16_le.len * 2 + 3);
+    defer alloc.free(u16_be);
+    for (u16_le, 0..) |u, idx| {
+        std.mem.writeInt(u16, u16_be[idx * 2 ..][0..2], u, .big);
+    }
+    u16_be[u16_le.len * 2] = 0xD8;
+    u16_be[u16_le.len * 2 + 1] = 0x00;
+    u16_be[u16_le.len * 2 + 2] = 0x41; // odd trailing byte
+    try checkParity(alloc, .utf16be, .utf16be, .utf16be, u16_be);
+
+    // 3. Latin-1: >32B high-byte run (exercises 16B SIMD interlace), long ASCII, mixed short runs
+    const latin1_payload =
+        "0123456789abcdef0123456789abcdef" ++
+        "\x80\x81\xA0\xA1\xBF\xC0\xC1\xC9\xD1\xD6\xDC\xDF\xE0\xE9\xF1\xFC\xFF\xE4\xF6\xFC" ++
+        " mix \xE9\xF1 end";
+    try checkParity(alloc, .latin1, .latin1, .latin1, latin1_payload);
+
+    // 4. Windows-1252: >=0xA0 SIMD run + 0x80..0x9F punctuation/Euro + ASCII
+    const cp1252_payload =
+        "0123456789abcdef0123456789abcdef" ++
+        "\xA0\xA1\xA2\xA3\xA4\xA5\xA6\xA7\xA8\xA9\xAA\xAB\xAC\xAD\xAE\xAF\xE9\xF1\xFC\xFF" ++
+        "\x80\x81\x85\x91\x92\x93\x94\x96\x97\x99\x9F ok \xE9";
+    try checkParity(alloc, .windows1252, .windows1252, .windows1252, cp1252_payload);
+
+    // 5. Windows-1251: >=0xC0 Cyrillic SIMD run (>32B) + 0x80..0xBF symbols + ASCII
+    const cp1251_payload =
+        "0123456789abcdef0123456789abcdef" ++
+        "\xC0\xC1\xC2\xC3\xCF\xD0\xDF\xE0\xE1\xE2\xE5\xE8\xEC\xEE\xEF\xF0\xF1\xF2\xF3\xFE\xFF" ++
+        "\x80\x88\xA8\xB8\xB9 ok \xCF\xF0\xE8\xE2\xE5\xF2";
+    try checkParity(alloc, .windows1251, .windows1251, .windows1251, cp1251_payload);
+
+    // 6. Shift_JIS, EUC-JP, Big5, EUC-KR inner CJK run loops
+    const sjis_payload = "0123456789abcdef0123456789 " ++
+        "\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD\xB1\xB2\xB3\x82\xA0\x82\xA2\xFF\x82";
+    try checkParity(alloc, .shift_jis, .shift_jis, .shift_jis, sjis_payload);
+
+    const eucjp_payload = "0123456789abcdef0123456789 " ++
+        "\xA4\xB3\xA4\xF3\xA4\xCB\xA4\xC1\xA4\xCF\xC0\xA4\xB3\xA6\x8E\xB1\x8E\xB2\xFF\xA4";
+    try checkParity(alloc, .euc_jp, .euc_jp, .euc_jp, eucjp_payload);
+
+    const big5_payload = "0123456789abcdef0123456789 " ++
+        "\xC1\x63\xC5\xE9\xA4\xA4\xA4\xE5\xB4\xFA\xB8\xD5\xFF\xA4";
+    try checkParity(alloc, .big5, .big5, .big5, big5_payload);
+
+    const euckr_payload = "0123456789abcdef0123456789 " ++
+        "\xBE\xC8\xB3\xE7\xC7\xCF\xBC\xBC\xBF\xE4\xFF\xBE";
+    try checkParity(alloc, .euc_kr, .euc_kr, .euc_kr, euckr_payload);
 }

@@ -142,6 +142,22 @@ fn skipBytes(r: *std.Io.Reader, count: u64) Error!void {
     }
 }
 
+inline fn copyMatchOverlap(out_buf: []u8, op: usize, offset: usize, match_len: usize) void {
+    if (offset >= match_len) {
+        @memcpy(out_buf[op .. op + match_len], out_buf[op - offset .. op - offset + match_len]);
+    } else if (offset == 1) {
+        @memset(out_buf[op .. op + match_len], out_buf[op - 1]);
+    } else {
+        @memcpy(out_buf[op .. op + offset], out_buf[op - offset .. op]);
+        var copied: usize = offset;
+        while (copied < match_len) {
+            const step = @min(copied, match_len - copied);
+            @memcpy(out_buf[op + copied .. op + copied + step], out_buf[op .. op + step]);
+            copied += step;
+        }
+    }
+}
+
 /// Decompresses a single LZ4 block into `out_buf` using optional prior `dict` (last <= 64 KiB)
 /// for dependent blocks. Returns the number of uncompressed bytes written.
 pub fn decompressBlock(src: []const u8, out_buf: []u8, dict: []const u8) Error!usize {
@@ -196,17 +212,8 @@ pub fn decompressBlock(src: []const u8, out_buf: []u8, dict: []const u8) Error!u
         if (match_len > out_buf.len - op) return error.CorruptStream;
 
         if (offset <= op) {
-            var src_pos = op - offset;
-            if (offset >= match_len) {
-                @memcpy(out_buf[op .. op + match_len], out_buf[src_pos .. src_pos + match_len]);
-                op += match_len;
-            } else {
-                for (0..match_len) |_| {
-                    out_buf[op] = out_buf[src_pos];
-                    op += 1;
-                    src_pos += 1;
-                }
-            }
+            copyMatchOverlap(out_buf, op, offset, match_len);
+            op += match_len;
         } else {
             // Pull prefix from dependent-block 64 KiB history dictionary
             const from_dict = offset - op;
@@ -217,12 +224,8 @@ pub fn decompressBlock(src: []const u8, out_buf: []u8, dict: []const u8) Error!u
             op += take_dict;
             const rem_match = match_len - take_dict;
             if (rem_match > 0) {
-                var src_pos = op - offset;
-                for (0..rem_match) |_| {
-                    out_buf[op] = out_buf[src_pos];
-                    op += 1;
-                    src_pos += 1;
-                }
+                copyMatchOverlap(out_buf, op, offset, rem_match);
+                op += rem_match;
             }
         }
     }
@@ -501,4 +504,23 @@ test "lz4: XXH32, stored frame, compressed block with overlap, and checksum vali
     var block_out: [32]u8 = undefined;
     const blen = try decompressBlock(&comp_block, &block_out, &.{});
     try std.testing.expectEqualStrings("ABABABABABAB", block_out[0..blen]);
+
+    // RLE offset == 1 (@memset path): literal "Z" (len 1), offset 1, match len 4 + 15 + 10 = 29 -> 30 'Z's
+    const rle1_block = [_]u8{ (1 << 4) | 15, 'Z', 1, 0, 10 };
+    var rle1_out: [64]u8 = undefined;
+    const rle1_len = try decompressBlock(&rle1_block, &rle1_out, &.{});
+    try std.testing.expectEqual(@as(usize, 30), rle1_len);
+    for (rle1_out[0..rle1_len]) |b| try std.testing.expectEqual(@as(u8, 'Z'), b);
+
+    // Odd overlapping doubling copy (offset 3, match_len 23): literal "XYZ" + 23 bytes = "XYZXYZXYZXYZXYZXYZXYZXYZXY"
+    const ov3_block = [_]u8{ (3 << 4) | 15, 'X', 'Y', 'Z', 3, 0, 4 };
+    var ov3_out: [64]u8 = undefined;
+    const ov3_len = try decompressBlock(&ov3_block, &ov3_out, &.{});
+    try std.testing.expectEqualStrings("XYZXYZXYZXYZXYZXYZXYZXYZXY", ov3_out[0..ov3_len]);
+
+    // Dependent-block dictionary overlap: dict ends with "12", block has 0 literals, offset 2, match_len 9 -> "121212121"
+    const dep_block = [_]u8{ 0x05, 2, 0 };
+    var dep_out: [32]u8 = undefined;
+    const dep_len = try decompressBlock(&dep_block, &dep_out, "000012");
+    try std.testing.expectEqualStrings("121212121", dep_out[0..dep_len]);
 }

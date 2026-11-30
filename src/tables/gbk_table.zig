@@ -1296,3 +1296,22 @@ pub const utf8_direct: [126 * 256]u32 = blk: {
     }
     break :blk out;
 };
+
+/// True iff every valid trail byte (`0x40..0xFE`, `b2 != 0x7F`) in lead row `b1 - 0x81`
+/// maps to a 3-byte UTF-8 sequence (`U+0800..U+FFFF`). Allows `convertedLenMode` to count
+/// GBK / GB18030 CJK runs in 126 bytes of L1 without touching the 126 KiB `utf8_direct` table.
+pub const row_all_3bytes: [126]bool = blk: {
+    @setEvalBranchQuota(500_000);
+    var flags: [126]bool = @splat(true);
+    for (0..126) |row| {
+        const out_base = row << 8;
+        for (0x40..0xFF) |b2| {
+            if (b2 == 0x7F) continue;
+            if ((utf8_direct[out_base | b2] >> 24) != 3) {
+                flags[row] = false;
+                break;
+            }
+        }
+    }
+    break :blk flags;
+};

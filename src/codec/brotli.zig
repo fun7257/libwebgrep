@@ -18,42 +18,75 @@ pub const Error = error{
 
 const BitReader = struct {
     upstream: *std.Io.Reader,
+    in_buf: [4096]u8 = undefined,
+    in_pos: usize = 0,
+    in_end: usize = 0,
     buf: u64 = 0,
     bits: u7 = 0,
     eof_hit: bool = false,
 
-    fn ensure(self: *BitReader, want: u7) Error!void {
-        while (self.bits < want) {
-            var b: [1]u8 = undefined;
-            const n = self.upstream.readSliceShort(&b) catch return error.CorruptStream;
-            if (n == 0) {
-                self.eof_hit = true;
-                return error.CorruptStream;
-            }
-            self.buf |= @as(u64, b[0]) << @intCast(self.bits);
+    fn refillBuf(self: *BitReader) Error!void {
+        if (self.eof_hit) return;
+        const rem = self.in_end - self.in_pos;
+        if (rem > 0 and self.in_pos > 0) {
+            @memmove(self.in_buf[0..rem], self.in_buf[self.in_pos..self.in_end]);
+        }
+        self.in_pos = 0;
+        self.in_end = rem;
+        const n = self.upstream.readSliceShort(self.in_buf[self.in_end..]) catch return error.CorruptStream;
+        if (n == 0) {
+            self.eof_hit = true;
+            return;
+        }
+        self.in_end += n;
+    }
+
+    inline fn pullBitsFast(self: *BitReader) void {
+        if (self.in_end - self.in_pos >= 8 and self.bits <= 56) {
+            const word = std.mem.readInt(u64, self.in_buf[self.in_pos..][0..8], .little);
+            self.buf |= word << @intCast(self.bits);
+            const adv: usize = @as(usize, 63 - self.bits) >> 3;
+            self.in_pos += adv;
+            self.bits += @intCast(adv << 3);
+            return;
+        }
+        while (self.bits <= 56 and self.in_pos < self.in_end) {
+            self.buf |= @as(u64, self.in_buf[self.in_pos]) << @intCast(self.bits);
+            self.in_pos += 1;
             self.bits += 8;
+        }
+    }
+
+    fn ensure(self: *BitReader, want: u7) Error!void {
+        if (self.bits >= want) return;
+        self.pullBitsFast();
+        while (self.bits < want) {
+            if (self.in_pos >= self.in_end) {
+                try self.refillBuf();
+                if (self.in_pos >= self.in_end) return error.CorruptStream;
+            }
+            self.pullBitsFast();
         }
     }
 
     fn fillSoft(self: *BitReader, want: u7) void {
+        if (self.bits >= want) return;
+        self.pullBitsFast();
         while (self.bits < want and !self.eof_hit) {
-            var b: [1]u8 = undefined;
-            const n = self.upstream.readSliceShort(&b) catch {
-                self.eof_hit = true;
-                return;
-            };
-            if (n == 0) {
-                self.eof_hit = true;
-                return;
+            if (self.in_pos >= self.in_end) {
+                self.refillBuf() catch {
+                    self.eof_hit = true;
+                    return;
+                };
+                if (self.in_pos >= self.in_end) return;
             }
-            self.buf |= @as(u64, b[0]) << @intCast(self.bits);
-            self.bits += 8;
+            self.pullBitsFast();
         }
     }
 
-    fn readBits(self: *BitReader, n: u6) Error!u32 {
+    inline fn readBits(self: *BitReader, n: u6) Error!u32 {
         if (n == 0) return 0;
-        try self.ensure(n);
+        if (self.bits < n) try self.ensure(n);
         const mask: u64 = (@as(u64, 1) << n) - 1;
         const val: u32 = @intCast(self.buf & mask);
         self.buf >>= n;
@@ -61,7 +94,7 @@ const BitReader = struct {
         return val;
     }
 
-    fn readBit(self: *BitReader) Error!u1 {
+    inline fn readBit(self: *BitReader) Error!u1 {
         return @intCast(try self.readBits(1));
     }
 
@@ -77,21 +110,48 @@ const BitReader = struct {
         if (self.bits >= 8) {
             return @intCast(try self.readBits(8));
         }
-        var b: [1]u8 = undefined;
-        const n = self.upstream.readSliceShort(&b) catch return error.CorruptStream;
-        if (n == 0) return error.CorruptStream;
-        return b[0];
+        if (self.in_pos >= self.in_end) {
+            try self.refillBuf();
+            if (self.in_pos >= self.in_end) return error.CorruptStream;
+        }
+        const b = self.in_buf[self.in_pos];
+        self.in_pos += 1;
+        return b;
+    }
+
+    fn readAlignedExact(self: *BitReader, dest: []u8) Error!void {
+        var off: usize = 0;
+        while (off < dest.len and self.bits >= 8) {
+            dest[off] = @truncate(self.buf);
+            self.buf >>= 8;
+            self.bits -= 8;
+            off += 1;
+        }
+        while (off < dest.len) {
+            if (self.in_pos >= self.in_end) {
+                try self.refillBuf();
+                if (self.in_pos >= self.in_end) return error.CorruptStream;
+            }
+            const take = @min(dest.len - off, self.in_end - self.in_pos);
+            @memcpy(dest[off .. off + take], self.in_buf[self.in_pos .. self.in_pos + take]);
+            self.in_pos += take;
+            off += take;
+        }
     }
 };
 
 // ============================================================================
-// Canonical Prefix Code Tree (LSB-first bit-reversed lookup)
+// Canonical Prefix Code Tree (LSB-first flat 8-bit LUT + canonical fallback)
 // ============================================================================
 
 const max_huff_bits: usize = 15;
+const fast_lut_bits: u6 = 8;
+const fast_lut_size: usize = 1 << fast_lut_bits;
+const fast_lut_mask: u64 = fast_lut_size - 1;
 
 const PrefixTree = struct {
-    // Direct lookup for fast decoding + sorted symbol table per bit length (1..15)
+    // 8-bit flat lookup table: (sym << 4) | code_len for code_len in 1..8, 0 for >8 overflow
+    fast_lut: [fast_lut_size]u16 = @splat(0),
     counts: [max_huff_bits + 1]u16 = @splat(0),
     symbols: []u16 = &.{},
     single_sym: u16 = 0,
@@ -100,6 +160,30 @@ const PrefixTree = struct {
     fn deinit(self: *PrefixTree, allocator: std.mem.Allocator) void {
         if (self.symbols.len > 0) allocator.free(self.symbols);
         self.* = .{};
+    }
+
+    fn buildFastTable(self: *PrefixTree) void {
+        @memset(&self.fast_lut, 0);
+        if (self.is_single) return;
+        var code: u16 = 0;
+        var idx: usize = 0;
+        for (1..fast_lut_bits + 1) |len| {
+            const count = self.counts[len];
+            const shift_rev: u4 = @intCast(16 - len);
+            const step: usize = @as(usize, 1) << @intCast(len);
+            for (0..count) |_| {
+                const sym = self.symbols[idx];
+                idx += 1;
+                const rev: usize = @bitReverse(code) >> shift_rev;
+                const entry: u16 = (sym << 4) | @as(u16, @intCast(len));
+                var slot: usize = rev;
+                while (slot < fast_lut_size) : (slot += step) {
+                    self.fast_lut[slot] = entry;
+                }
+                code += 1;
+            }
+            code <<= 1;
+        }
     }
 
     fn buildFromLengths(self: *PrefixTree, allocator: std.mem.Allocator, lens: []const u8) Error!void {
@@ -146,10 +230,23 @@ const PrefixTree = struct {
         }
         self.symbols = syms;
         self.is_single = false;
+        self.buildFastTable();
     }
 
-    fn decode(self: *const PrefixTree, br: *BitReader) Error!u16 {
+    inline fn decode(self: *const PrefixTree, br: *BitReader) Error!u16 {
         if (self.is_single) return self.single_sym;
+        if (br.bits < fast_lut_bits) br.fillSoft(fast_lut_bits);
+        const e = self.fast_lut[@as(usize, @intCast(br.buf & fast_lut_mask))];
+        const cb: u6 = @intCast(e & 0xF);
+        if (cb != 0 and cb <= br.bits) {
+            br.buf >>= cb;
+            br.bits -= cb;
+            return e >> 4;
+        }
+        return self.decodeSlow(br);
+    }
+
+    noinline fn decodeSlow(self: *const PrefixTree, br: *BitReader) Error!u16 {
         var code: i32 = 0;
         var first: i32 = 0;
         var index: usize = 0;
@@ -274,6 +371,7 @@ fn readPrefixCode(allocator: std.mem.Allocator, br: *BitReader, alphabet_size: u
             },
             else => unreachable,
         }
+        tree.buildFastTable();
         return tree;
     }
 
@@ -646,11 +744,6 @@ pub const BrotliDecompressor = struct {
         return 17;
     }
 
-    fn pushByte(self: *BrotliDecompressor, b: u8) Error!void {
-        self.out.append(self.allocator, b) catch return error.OutOfMemory;
-        self.total_produced += 1;
-    }
-
     fn decodeNextMetaBlock(self: *BrotliDecompressor) Error!bool {
         if (!self.started) {
             const wbits = try self.readWbits();
@@ -700,11 +793,13 @@ pub const BrotliDecompressor = struct {
             if (is_uncompressed == 1) {
                 try self.br.alignByteZeroCheck();
                 self.out.ensureUnusedCapacity(self.allocator, mlen) catch return error.OutOfMemory;
-                for (0..mlen) |_| {
-                    const b = try self.br.readAlignedByte();
-                    self.out.appendAssumeCapacity(b);
-                    self.total_produced += 1;
-                }
+                const start_len = self.out.items.len;
+                self.out.items.len = start_len + mlen;
+                self.br.readAlignedExact(self.out.items[start_len..]) catch |err| {
+                    self.out.items.len = start_len;
+                    return err;
+                };
+                self.total_produced += mlen;
                 return true;
             }
 
@@ -789,17 +884,21 @@ pub const BrotliDecompressor = struct {
             const copy_len: usize = copy_base[copy_code] + try self.br.readBits(copy_extra[copy_code]);
 
             // Emit literals
-            for (0..insert_len) |_| {
-                try lit_blk.maybeSwitch(&self.br);
-                lit_blk.rem_len -= 1;
+            if (insert_len > 0) {
+                self.out.ensureUnusedCapacity(self.allocator, insert_len) catch return error.OutOfMemory;
+                for (0..insert_len) |_| {
+                    try lit_blk.maybeSwitch(&self.br);
+                    lit_blk.rem_len -= 1;
 
-                const cur_len = self.out.items.len;
-                const p1: u8 = if (cur_len >= 1) self.out.items[cur_len - 1] else 0;
-                const p2: u8 = if (cur_len >= 2) self.out.items[cur_len - 2] else 0;
-                const ctx_id = literalContext(ctx_modes[lit_blk.cur_type], p1, p2);
-                const tree_id = lit_cmap.map[lit_blk.cur_type * 64 + ctx_id];
-                const lit_sym = try lit_trees[tree_id].decode(&self.br);
-                try self.pushByte(@intCast(lit_sym));
+                    const cur_len = self.out.items.len;
+                    const p1: u8 = if (cur_len >= 1) self.out.items[cur_len - 1] else 0;
+                    const p2: u8 = if (cur_len >= 2) self.out.items[cur_len - 2] else 0;
+                    const ctx_id = literalContext(ctx_modes[lit_blk.cur_type], p1, p2);
+                    const tree_id = lit_cmap.map[lit_blk.cur_type * 64 + ctx_id];
+                    const lit_sym = try lit_trees[tree_id].decode(&self.br);
+                    self.out.appendAssumeCapacity(@intCast(lit_sym));
+                    self.total_produced += 1;
+                }
             }
 
             if (self.total_produced >= target_produced) break;
@@ -860,10 +959,25 @@ pub const BrotliDecompressor = struct {
             const max_dist = @min(self.total_produced, self.max_window);
             if (dist <= max_dist) {
                 if (dist == 0 or dist > self.out.items.len) return error.CorruptStream;
-                for (0..copy_len) |_| {
-                    const b = self.out.items[self.out.items.len - dist];
-                    try self.pushByte(b);
+                self.out.ensureUnusedCapacity(self.allocator, copy_len) catch return error.OutOfMemory;
+                const op = self.out.items.len;
+                self.out.items.len = op + copy_len;
+                const buf = self.out.items;
+                const d: usize = @intCast(dist);
+                if (d >= copy_len) {
+                    @memcpy(buf[op .. op + copy_len], buf[op - d .. op - d + copy_len]);
+                } else if (d == 1) {
+                    @memset(buf[op .. op + copy_len], buf[op - 1]);
+                } else {
+                    @memcpy(buf[op .. op + d], buf[op - d .. op]);
+                    var copied: usize = d;
+                    while (copied < copy_len) {
+                        const step = @min(copied, copy_len - copied);
+                        @memcpy(buf[op + copied .. op + copied + step], buf[op .. op + step]);
+                        copied += step;
+                    }
                 }
+                self.total_produced += copy_len;
             } else {
                 // Static dictionary word + RFC 7932 Appendix B transform
                 if (copy_len < 4 or copy_len > 24) return error.CorruptStream;

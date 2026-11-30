@@ -10,6 +10,27 @@ pub const windows1252_80_9f = [32]u16{
     0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0xfffd, 0x017e, 0x0178,
 };
 
+fn packBmpUtf8(cp: u16) u32 {
+    if (cp >= 0x0800) {
+        return (@as(u32, 3) << 24) |
+            (@as(u32, 0x80 | (cp & 0x3F)) << 16) |
+            (@as(u32, 0x80 | ((cp >> 6) & 0x3F)) << 8) |
+            @as(u32, 0xE0 | (cp >> 12));
+    } else if (cp >= 0x0080) {
+        return (@as(u32, 2) << 24) |
+            (@as(u32, 0x80 | (cp & 0x3F)) << 8) |
+            @as(u32, 0xC0 | (cp >> 6));
+    }
+    return (@as(u32, 1) << 24) | @as(u32, cp);
+}
+
+/// Packed LE UTF-8 for Windows-1252 `0x80..0x9F`: `(utf8_len << 24) | (u2 << 16) | (u1 << 8) | u0`.
+pub const windows1252_80_9f_utf8: [32]u32 = blk: {
+    var out: [32]u32 = undefined;
+    for (windows1252_80_9f, 0..) |cp, idx| out[idx] = packBmpUtf8(cp);
+    break :blk out;
+};
+
 pub const windows1251_high = [128]u16{
     0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021, 0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
     0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0xfffd, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
@@ -19,6 +40,13 @@ pub const windows1251_high = [128]u16{
     0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042a, 0x042b, 0x042c, 0x042d, 0x042e, 0x042f,
     0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043a, 0x043b, 0x043c, 0x043d, 0x043e, 0x043f,
     0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044a, 0x044b, 0x044c, 0x044d, 0x044e, 0x044f,
+};
+
+/// Packed LE UTF-8 for Windows-1251 `0x80..0xFF`: `(utf8_len << 24) | (u2 << 16) | (u1 << 8) | u0`.
+pub const windows1251_high_utf8: [128]u32 = blk: {
+    var out: [128]u32 = undefined;
+    for (windows1251_high, 0..) |cp, idx| out[idx] = packBmpUtf8(cp);
+    break :blk out;
 };
 
 pub const Gb18030Range = struct { ptr: u32, cp: u21 };
@@ -4310,13 +4338,59 @@ const gb18030_two_byte_extra = [_]Gb18030ExtraEntry{
     .{ .key = 0xFE9D, .cp = 0x4D18 }, .{ .key = 0xFE9E, .cp = 0x4D19 }, .{ .key = 0xFE9F, .cp = 0x4DAE },
 };
 
-pub fn lookupGb18030TwoByteExtra(b0: u8, b1: u8) ?u21 {
-    const key: u16 = (@as(u16, b0) << 8) | b1;
-    const Entry = @TypeOf(gb18030_two_byte_extra[0]);
-    const idx = std.sort.binarySearch(Entry, &gb18030_two_byte_extra, key, struct {
-        fn cmp(context: u16, item: Entry) std.math.Order {
-            return std.math.order(context, item.key);
+/// Bitmask over GBK lead index `b0 - 0x81` (`0..125`) indicating rows that contain at least one
+/// GB18030 2-byte override beyond CP936 (`0xA2`, `0xA8`, `0xA9`, `0xFE`).
+pub const gb18030_extra_lead_mask: u128 = blk: {
+    var mask: u128 = 0;
+    for (gb18030_two_byte_extra) |e| {
+        const b0: u8 = @intCast(e.key >> 8);
+        std.debug.assert(b0 >= 0x81 and b0 <= 0xFE);
+        mask |= @as(u128, 1) << @intCast(b0 - 0x81);
+    }
+    break :blk mask;
+};
+
+const gb18030_a9_extra: [0x95 - 0x89 + 1]u16 = blk: {
+    var t: [0x95 - 0x89 + 1]u16 = @splat(0);
+    for (gb18030_two_byte_extra) |e| {
+        if ((e.key >> 8) == 0xA9) {
+            const b1: u8 = @truncate(e.key);
+            t[b1 - 0x89] = e.cp;
         }
-    }.cmp) orelse return null;
-    return gb18030_two_byte_extra[idx].cp;
+    }
+    break :blk t;
+};
+
+const gb18030_fe_extra: [0x9F - 0x50 + 1]u16 = blk: {
+    var t: [0x9F - 0x50 + 1]u16 = @splat(0);
+    for (gb18030_two_byte_extra) |e| {
+        if ((e.key >> 8) == 0xFE) {
+            const b1: u8 = @truncate(e.key);
+            t[b1 - 0x50] = e.cp;
+        }
+    }
+    break :blk t;
+};
+
+/// O(1) lookup for GB18030 2-byte entries that differ from CP936/GBK.
+pub inline fn lookupGb18030TwoByteExtra(b0: u8, b1: u8) ?u21 {
+    return switch (b0) {
+        0xA2 => if (b1 == 0xE3) 0x20AC else null,
+        0xA8 => if (b1 == 0xBF) 0x01F9 else null,
+        0xA9 => if (b1 >= 0x89 and b1 <= 0x95) blk: {
+            const cp = gb18030_a9_extra[b1 - 0x89];
+            break :blk if (cp != 0) @as(u21, cp) else null;
+        } else null,
+        0xFE => if (b1 >= 0x50 and b1 <= 0x9F) blk: {
+            const cp = gb18030_fe_extra[b1 - 0x50];
+            break :blk if (cp != 0) @as(u21, cp) else null;
+        } else null,
+        else => null,
+    };
+}
+
+/// O(1) packed LE UTF-8 lookup for GB18030 2-byte override rows (`0` if not overridden).
+pub inline fn lookupGb18030TwoByteExtraUtf8(b0: u8, b1: u8) u32 {
+    const cp = lookupGb18030TwoByteExtra(b0, b1) orelse return 0;
+    return packBmpUtf8(@intCast(cp));
 }

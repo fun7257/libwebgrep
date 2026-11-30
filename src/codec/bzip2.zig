@@ -24,26 +24,74 @@ const Bzip2Crc = std.hash.crc.@"CRC-32/BZIP2";
 
 const BitReader = struct {
     upstream: *std.Io.Reader,
+    in_buf: [4096]u8 = undefined,
+    in_pos: usize = 0,
+    in_end: usize = 0,
     buf: u64 = 0,
     bits: u7 = 0,
     eof_hit: bool = false,
 
-    fn fill(self: *BitReader, want: u7) Error!void {
-        while (self.bits < want) {
-            var b: [1]u8 = undefined;
-            const n = self.upstream.readSliceShort(&b) catch return error.CorruptStream;
-            if (n == 0) {
-                self.eof_hit = true;
-                return error.CorruptStream;
-            }
-            self.buf = (self.buf << 8) | b[0];
+    fn refillBuf(self: *BitReader) Error!void {
+        if (self.eof_hit) return;
+        const rem = self.in_end - self.in_pos;
+        if (rem > 0 and self.in_pos > 0) {
+            @memmove(self.in_buf[0..rem], self.in_buf[self.in_pos..self.in_end]);
+        }
+        self.in_pos = 0;
+        self.in_end = rem;
+        const n = self.upstream.readSliceShort(self.in_buf[self.in_end..]) catch return error.CorruptStream;
+        if (n == 0) {
+            self.eof_hit = true;
+            return;
+        }
+        self.in_end += n;
+    }
+
+    inline fn pullBitsFast(self: *BitReader) void {
+        if (self.in_end - self.in_pos >= 4 and self.bits <= 32) {
+            const w = std.mem.readInt(u32, self.in_buf[self.in_pos..][0..4], .big);
+            self.buf = (self.buf << 32) | w;
+            self.in_pos += 4;
+            self.bits += 32;
+            return;
+        }
+        while (self.bits <= 56 and self.in_pos < self.in_end) {
+            self.buf = (self.buf << 8) | self.in_buf[self.in_pos];
+            self.in_pos += 1;
             self.bits += 8;
         }
     }
 
-    fn readBits(self: *BitReader, comptime T: type, n: u6) Error!T {
+    fn fill(self: *BitReader, want: u7) Error!void {
+        if (self.bits >= want) return;
+        self.pullBitsFast();
+        while (self.bits < want) {
+            if (self.in_pos >= self.in_end) {
+                try self.refillBuf();
+                if (self.in_pos >= self.in_end) return error.CorruptStream;
+            }
+            self.pullBitsFast();
+        }
+    }
+
+    fn fillSoft(self: *BitReader, want: u7) void {
+        if (self.bits >= want) return;
+        self.pullBitsFast();
+        while (self.bits < want and !self.eof_hit) {
+            if (self.in_pos >= self.in_end) {
+                self.refillBuf() catch {
+                    self.eof_hit = true;
+                    return;
+                };
+                if (self.in_pos >= self.in_end) return;
+            }
+            self.pullBitsFast();
+        }
+    }
+
+    inline fn readBits(self: *BitReader, comptime T: type, n: u6) Error!T {
         if (n == 0) return 0;
-        try self.fill(n);
+        if (self.bits < n) try self.fill(n);
         const shift: u6 = @intCast(self.bits - n);
         const mask: u64 = if (n == 64) std.math.maxInt(u64) else ((@as(u64, 1) << n) - 1);
         const val: u64 = (self.buf >> shift) & mask;
@@ -51,7 +99,7 @@ const BitReader = struct {
         return @intCast(val);
     }
 
-    fn readBit(self: *BitReader) Error!u1 {
+    inline fn readBit(self: *BitReader) Error!u1 {
         return self.readBits(u1, 1);
     }
 
@@ -64,16 +112,23 @@ const BitReader = struct {
         if (self.bits >= 8) {
             return try self.readBits(u8, 8);
         }
-        var b: [1]u8 = undefined;
-        const n = self.upstream.readSliceShort(&b) catch return error.CorruptStream;
-        if (n == 0) return null;
-        return b[0];
+        if (self.in_pos >= self.in_end) {
+            try self.refillBuf();
+            if (self.in_pos >= self.in_end) return null;
+        }
+        const b = self.in_buf[self.in_pos];
+        self.in_pos += 1;
+        return b;
     }
 };
+
+const fast_huff_bits: u5 = 8;
+const fast_huff_size: usize = 1 << fast_huff_bits;
 
 const HuffTable = struct {
     min_len: u5 = 0,
     max_len: u5 = 0,
+    fast_lut: [fast_huff_size]u16 = @splat(0),
     limit: [max_code_len + 2]i32 = @splat(0),
     base: [max_code_len + 2]i32 = @splat(0),
     perm: [max_alpha_size]u16 = @splat(0),
@@ -102,6 +157,7 @@ const HuffTable = struct {
 
         self.base = @splat(0);
         self.limit = @splat(0);
+        self.fast_lut = @splat(0);
         for (0..alpha_size) |sym| {
             self.base[lens[sym] + 1] += 1;
         }
@@ -110,8 +166,24 @@ const HuffTable = struct {
         }
 
         var vec: i32 = 0;
+        var lut_pp: usize = 0;
         for (min_l..@as(usize, max_l) + 1) |len| {
-            vec += self.base[len + 1] - self.base[len];
+            const cnt: usize = @intCast(self.base[len + 1] - self.base[len]);
+            if (len <= fast_huff_bits) {
+                const shift: u4 = @intCast(fast_huff_bits - len);
+                const span: usize = @as(usize, 1) << shift;
+                for (0..cnt) |k| {
+                    const sym = self.perm[lut_pp + k];
+                    const c_u: usize = @intCast(vec + @as(i32, @intCast(k)));
+                    if (c_u < (@as(usize, 1) << @intCast(len))) {
+                        const entry: u16 = (sym << 4) | @as(u16, @intCast(len));
+                        const start_slot = c_u << shift;
+                        @memset(self.fast_lut[start_slot .. start_slot + span], entry);
+                    }
+                }
+            }
+            lut_pp += cnt;
+            vec += @intCast(cnt);
             self.limit[len] = vec - 1;
             vec <<= 1;
         }
@@ -120,7 +192,21 @@ const HuffTable = struct {
         }
     }
 
-    fn decode(self: *const HuffTable, br: *BitReader) Error!u16 {
+    inline fn decode(self: *const HuffTable, br: *BitReader) Error!u16 {
+        if (br.bits < fast_huff_bits) br.fillSoft(fast_huff_bits);
+        if (br.bits >= fast_huff_bits) {
+            const top8: usize = @intCast((br.buf >> @intCast(br.bits - fast_huff_bits)) & 0xFF);
+            const e = self.fast_lut[top8];
+            const cb: u7 = @intCast(e & 0xF);
+            if (cb != 0) {
+                br.bits -= cb;
+                return e >> 4;
+            }
+        }
+        return self.decodeSlow(br);
+    }
+
+    noinline fn decodeSlow(self: *const HuffTable, br: *BitReader) Error!u16 {
         var len: usize = self.min_len;
         var vec: i32 = @intCast(try br.readBits(u32, self.min_len));
         while (vec > self.limit[len]) {
@@ -382,9 +468,10 @@ pub const Bzip2Decompressor = struct {
 
         while (written < dest.len) {
             if (self.rle_pending > 0) {
-                dest[written] = self.rle_byte;
-                self.rle_pending -= 1;
-                written += 1;
+                const take = @min(@as(usize, self.rle_pending), dest.len - written);
+                @memset(dest[written .. written + take], self.rle_byte);
+                self.rle_pending -= @intCast(take);
+                written += take;
                 continue;
             }
 

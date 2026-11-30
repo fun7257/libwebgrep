@@ -82,6 +82,7 @@ pub fn parseIntoWithOptions(
         var line = text[line_start..line_end];
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (try parseLineWithLimits(allocator, line, options.case_insensitive, max_len)) |item| {
+            errdefer allocator.free(item.text);
             if (out.items.len >= cap) return error.GlobCountExceeded;
             try out.append(allocator, item);
         }
@@ -541,4 +542,43 @@ test "compound extensions (*.gen.c, *.local.log), nested negation, dotfiles, and
     try std.testing.expect(isIgnored(&anc_set, "generated", true, &scratch));
     try std.testing.expect(isIgnored(&anc_set, "foo.gen.c", false, &scratch));
     try std.testing.expect(!isIgnored(&anc_set, "foo.c", false, &scratch));
+}
+
+test "parseIntoWithOptions frees item.text on GlobCountExceeded and OutOfMemory without arena" {
+    const rules =
+        \\# header comment
+        \\*.log
+        \\!keep.log
+        \\build/
+        \\/anchored/file.txt
+        \\\#escaped\ name\ 
+    ;
+
+    // 1. Deterministic GlobCountExceeded cleanup with non-arena std.testing.allocator
+    {
+        var out: std.ArrayList(glob.Glob) = .empty;
+        defer {
+            for (out.items) |g| std.testing.allocator.free(g.text);
+            out.deinit(std.testing.allocator);
+        }
+        try std.testing.expectError(
+            error.GlobCountExceeded,
+            parseIntoWithOptions(std.testing.allocator, rules, &out, .{ .max_rules = 2 }),
+        );
+        try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    }
+
+    // 2. Exhaustive OOM injection across every allocation in parseIntoWithOptions
+    const oomParse = struct {
+        fn f(alloc: std.mem.Allocator, text: []const u8) !void {
+            var out: std.ArrayList(glob.Glob) = .empty;
+            defer {
+                for (out.items) |g| alloc.free(g.text);
+                out.deinit(alloc);
+            }
+            try parseIntoWithOptions(alloc, text, &out, .{});
+            try std.testing.expectEqual(@as(usize, 5), out.items.len);
+        }
+    }.f;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, oomParse, .{rules});
 }

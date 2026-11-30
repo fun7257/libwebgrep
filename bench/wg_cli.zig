@@ -598,8 +598,10 @@ fn appendScopedFile(
     out: *AncestorIgnores,
 ) !void {
     const data = dir.readFileAlloc(io, sub_path, gpa, .limited(1024 * 1024)) catch return;
-    errdefer gpa.free(data);
+    var transferred = false;
+    errdefer if (!transferred) gpa.free(data);
     try out.file_bufs.append(gpa, data);
+    transferred = true;
     try out.scoped.append(gpa, .{
         .repo_prefix = repo_prefix,
         .text = data,
@@ -877,8 +879,10 @@ fn searchSingleFileWithSink(
 
 fn loadPatternFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, cli: *CliArgs) !void {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
-    errdefer gpa.free(data);
+    var transferred = false;
+    errdefer if (!transferred) gpa.free(data);
     try cli.pattern_file_bufs.append(gpa, data);
+    transferred = true;
     if (data.len == 0) return;
     const body = if (data[data.len - 1] == '\n') data[0 .. data.len - 1] else data;
     var it = std.mem.splitScalar(u8, body, '\n');

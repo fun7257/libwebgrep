@@ -415,8 +415,10 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
 
             // Multi-worker path: Chase-Lev deques + per-worker node pools + Io.Group
             const deques = try allocator.alloc(Queue, workers);
+            defer allocator.free(deques);
             var ready_deques: usize = 0;
             const pools = try allocator.alloc(WorkerPool, workers);
+            defer allocator.free(pools);
             @memset(pools, .{});
 
             state.deques = deques;
@@ -443,8 +445,6 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
                     allocator.destroy(n);
                     gcur = next;
                 }
-                allocator.free(pools);
-                allocator.free(deques);
             }
 
             for (deques) |*q| {
@@ -683,4 +683,34 @@ test "Scheduler: early handle.stop(), external cancel token, and error propagati
             &.{0},
         ),
     );
+}
+
+test "Scheduler: checkAllAllocationFailures OOM cleanup across 1-worker and multi-worker setup" {
+    const CountCtx = struct {
+        visited: std.atomic.Value(u32) = .init(0),
+
+        pub fn run(self: *@This(), _: u32, _: Scheduler(u32, @This()).Handle) void {
+            _ = self.visited.fetchAdd(1, .monotonic);
+        }
+    };
+
+    const runCase = struct {
+        fn f(alloc: std.mem.Allocator, threads: u32) !void {
+            var ctx = CountCtx{};
+            const tasks = [_]u32{ 1, 2, 3, 4, 5, 6 };
+            try Scheduler(u32, CountCtx).run(
+                alloc,
+                std.testing.io,
+                .{ .max_threads = threads },
+                &ctx,
+                &tasks,
+            );
+            try std.testing.expectEqual(@as(u32, tasks.len), ctx.visited.load(.acquire));
+        }
+    }.f;
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, runCase, .{@as(u32, 1)});
+    if (!builtin.single_threaded) {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, runCase, .{@as(u32, 2)});
+    }
 }

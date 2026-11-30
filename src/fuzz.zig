@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const aho = @import("finder/aho.zig");
 const ascii = @import("finder/ascii.zig");
+const bloom_mod = @import("finder/bloom.zig");
 const cpuid = @import("io/cpuid.zig");
 const frequency = @import("finder/frequency.zig");
 const memchr = @import("finder/memchr.zig");
@@ -26,12 +27,17 @@ const Multi = @import("finder/multi.zig").Multi;
 const regex_mod = @import("regex.zig");
 const Regex = regex_mod.Regex;
 const RegexSet = regex_mod.RegexSet;
+const archive_mod = @import("codec/archive.zig");
+const decompress_mod = @import("codec/decompress.zig");
 const encoding = @import("codec/encoding.zig");
 const offset_map_mod = @import("codec/offset_map.zig");
+const seekable_mod = @import("codec/seekable.zig");
+const probe_mod = @import("probe.zig");
 const source_mod = @import("source.zig");
 const searcher = @import("searcher.zig");
 const search_format = @import("search/format.zig");
 const search_state = @import("search/state.zig");
+const search_tree = @import("search/tree.zig");
 const sink_mod = @import("sink.zig");
 const walker = @import("walk/walker.zig");
 
@@ -2242,5 +2248,551 @@ test "fuzz: OOM Injection (checkAllAllocationFailures) — AhoCorasick, RegexSet
         const root_path = path_buf[0..path_len];
 
         try std.testing.checkAllAllocationFailures(gpa, oomWalkerAudit, .{root_path});
+    }
+}
+
+// ============================================================================
+// 12. Expanded OOM Injection Suite (Decompressors, Archives, Pull, Parallel,
+//     Seekable/Bloom, Walker EntryStore Spill, and GroupedTeddy)
+// ============================================================================
+
+const OomEventCountSink = struct {
+    matches: u64 = 0,
+    matched_lines: u64 = 0,
+
+    pub fn event(self: *@This(), ev: sink_mod.Event) sink_mod.Flow {
+        switch (ev) {
+            .match => |m| {
+                self.matched_lines += 1;
+                self.matches += if (m.matches.len > 0) @as(u64, @intCast(m.matches.len)) else 1;
+            },
+            else => {},
+        }
+        return .cont;
+    }
+};
+
+fn oomFastGzipStream(alloc: std.mem.Allocator, gz_bytes: []const u8, expected_len: usize) !void {
+    var gs = try decompress_mod.FastGzipStream.init(alloc, .{
+        .max_decompressed_bytes = expected_len + 1024,
+        .max_compression_ratio = 1000,
+    });
+    defer gs.deinit(alloc);
+
+    var map = offset_map_mod.OffsetMap{};
+    defer map.deinit(alloc);
+
+    var ctx = FixedChunkCtx{ .data = gz_bytes, .step = 257 };
+    var raw_read: u64 = 0;
+    var total_dec: u64 = 0;
+    var dst: [193]u8 = undefined;
+    while (true) {
+        const n = try gs.read(alloc, FixedChunkCtx.readFn, &ctx, &dst, &raw_read, &total_dec, &map);
+        if (n == 0) break;
+    }
+    try std.testing.expectEqual(@as(u64, expected_len), total_dec);
+}
+
+fn oomBrotliDecompressor(alloc: std.mem.Allocator, br_bytes: []const u8, expected_len: usize) !void {
+    var r = std.Io.Reader.fixed(br_bytes);
+    var dec = decompress_mod.brotli.BrotliDecompressor.init(alloc, &r);
+    defer dec.deinit();
+
+    var dst: [64]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = try dec.read(&dst);
+        if (n == 0) break;
+        total += n;
+    }
+    try std.testing.expectEqual(expected_len, total);
+}
+
+fn oomBzip2Decompressor(alloc: std.mem.Allocator, bz2_bytes: []const u8, expected_len: usize) !void {
+    var r = std.Io.Reader.fixed(bz2_bytes);
+    var dec = decompress_mod.bzip2.Bzip2Decompressor.init(alloc, &r);
+    defer dec.deinit();
+
+    var dst: [64]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = try dec.read(&dst);
+        if (n == 0) break;
+        total += n;
+    }
+    try std.testing.expectEqual(expected_len, total);
+}
+
+fn oomLz4Decompressor(alloc: std.mem.Allocator, lz4_bytes: []const u8, expected_len: usize) !void {
+    var r = std.Io.Reader.fixed(lz4_bytes);
+    var dec = decompress_mod.lz4.Lz4Decompressor.init(alloc, &r);
+    defer dec.deinit();
+
+    var dst: [64]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = try dec.read(&dst);
+        if (n == 0) break;
+        total += n;
+    }
+    try std.testing.expectEqual(expected_len, total);
+}
+
+test "fuzz: OOM Injection — FastGzipStream, Brotli, Bzip2, and Lz4 decompressors" {
+    const gpa = std.testing.allocator;
+
+    // 1. FastGzipStream (dynamic/fixed Huffman gzip stream + OffsetMap)
+    {
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(gpa);
+        const line = "2026-11-30 INFO [api] needle=alpha_beta_gamma latency=12ms ok\n";
+        for (0..64) |_| try plain.appendSlice(gpa, line);
+
+        var comp_out = try std.Io.Writer.Allocating.initCapacity(gpa, 1024);
+        defer comp_out.deinit();
+        var comp_buf: [65536]u8 = undefined;
+        var comp = try std.compress.flate.Compress.init(&comp_out.writer, &comp_buf, .gzip, .level_4);
+        try comp.writer.writeAll(plain.items);
+        try comp.finish();
+
+        try std.testing.checkAllAllocationFailures(gpa, oomFastGzipStream, .{ comp_out.written(), plain.items.len });
+    }
+
+    // 2. BrotliDecompressor (single-stream RFC 7932 q6 vector using static dictionary + transforms)
+    {
+        const line = "The quick brown fox jumps over the lazy dog. HTTP/1.1 200 OK Content-Type: application/json\n";
+        const expected_len = line.len * 6;
+        const br_q6 = [_]u8{
+            0x1f, 0x27, 0x02, 0x00, 0x04, 0x02, 0xbc, 0xe6, 0x13, 0x3a, 0x90, 0xc5, 0xeb, 0x83, 0x46, 0x83,
+            0x44, 0xb4, 0x53, 0x0e, 0xd8, 0xc3, 0x04, 0x6b, 0x21, 0x84, 0x1a, 0x00, 0x9d, 0xe1, 0xb0, 0x31,
+            0x76, 0x6e, 0x16, 0x38, 0x4e, 0x4e, 0xdb, 0x0a, 0xe6, 0x2d, 0xf9, 0xbe, 0x3c, 0x33, 0xf5, 0xf2,
+            0xd2, 0x5f, 0xd3, 0x7a, 0xb0, 0xdc, 0xd5, 0xfe, 0x81, 0x71, 0x8c, 0xd9, 0xff, 0x51, 0x2e, 0x8d,
+            0xc2, 0x63, 0x69, 0x4b, 0x59, 0xd6, 0x87, 0xc0, 0xa1, 0x1e, 0xe5, 0xda, 0xb2, 0x41, 0x40, 0xd8,
+            0x37, 0x14, 0xf9,
+        };
+        try std.testing.checkAllAllocationFailures(gpa, oomBrotliDecompressor, .{ @as([]const u8, &br_q6), expected_len });
+    }
+
+    // 3. Bzip2Decompressor (single-stream reference bz2 vector)
+    {
+        const rep = "AAAAAABBBBBB";
+        const expected = "hello bzip2 world! " ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ "\nline two\n";
+        const bz2_vec = [_]u8{
+            0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0xe6, 0x98, 0x03, 0x29, 0x00, 0x00,
+            0x2e, 0x5d, 0x80, 0x10, 0x10, 0x60, 0x00, 0x10, 0x00, 0x30, 0x00, 0x16, 0x65, 0xd4, 0x90, 0x20,
+            0x00, 0x54, 0x50, 0x34, 0xd0, 0xc9, 0x89, 0x81, 0x29, 0x4f, 0xd2, 0x8f, 0x48, 0xf5, 0x1b, 0x49,
+            0xa6, 0x90, 0x04, 0x01, 0x4f, 0x0a, 0x79, 0x9c, 0x58, 0x06, 0xb3, 0x34, 0xf4, 0x03, 0x20, 0x15,
+            0x62, 0xae, 0xfa, 0xcb, 0xdf, 0x7c, 0xe9, 0x6c, 0x9b, 0xb1, 0x68, 0x91, 0x77, 0x24, 0x53, 0x85,
+            0x09, 0x0e, 0x69, 0x80, 0x32, 0x90,
+        };
+        try std.testing.checkAllAllocationFailures(gpa, oomBzip2Decompressor, .{ @as([]const u8, &bz2_vec), expected.len });
+    }
+
+    // 4. Lz4Decompressor (single-frame LZ4 Frame)
+    {
+        const payload = "alpha_beta_gamma_0123456789\nsecond line with LZ4 frame OOM test!\n";
+        const frame = try decompress_mod.lz4.compressLz4StoredAlloc(gpa, payload);
+        defer gpa.free(frame);
+        try std.testing.checkAllAllocationFailures(gpa, oomLz4Decompressor, .{ frame, payload.len });
+    }
+}
+
+fn oomArchiveTree(alloc: std.mem.Allocator, archive_bytes: []const u8, expected_path: []const u8) !void {
+    var tree = try archive_mod.ArchiveTree.initFromSlice(alloc, archive_bytes, .{ .format = .auto });
+    defer tree.deinit();
+    try std.testing.expect(source_mod.Memory.lookup(tree.rootNode(), expected_path) != null);
+}
+
+fn oomSearchTarStream(alloc: std.mem.Allocator, tar_bytes: []const u8, expected_matches: u64, map_corrupt_to_oom: bool) !void {
+    var reader = std.Io.Reader.fixed(tar_bytes);
+    var finder = try Finder.init("needle", .{});
+    var sink = OomEventCountSink{};
+    const summary = search_tree.searchTarStream(
+        OomEventCountSink,
+        alloc,
+        std.testing.io,
+        &sink,
+        &reader,
+        &finder,
+        .{
+            .search = .{ .line_numbers = true },
+        },
+    ) catch |err| {
+        if (map_corrupt_to_oom and err == error.CorruptArchive) return error.OutOfMemory;
+        return err;
+    };
+    if (summary.matches != expected_matches or sink.matches != expected_matches) return error.OutOfMemory;
+}
+
+fn oomSourcePull(alloc: std.mem.Allocator, haystack: []const u8, expected_matches: usize) !void {
+    var finder = try Finder.init("needle", .{});
+    var pull = searcher.openSourcePull(alloc, &finder, "oom-src-pull", haystack, .{
+        .line_numbers = true,
+    });
+    defer pull.deinit();
+
+    var matches: usize = 0;
+    while (try pull.next()) |ev| {
+        if (ev.kind == .match) matches += 1;
+    }
+    try std.testing.expectEqual(expected_matches, matches);
+}
+
+fn oomReaderPull(
+    alloc: std.mem.Allocator,
+    payload: []const u8,
+    compression: searcher.Compression,
+    expected_matches: usize,
+) !void {
+    var reader = std.Io.Reader.fixed(payload);
+    var finder = try Finder.init("needle", .{});
+    var pull = try searcher.openReaderPull(alloc, &finder, "oom-rdr-pull", &reader, .{
+        .line_numbers = true,
+        .compression = compression,
+        .buffer_size = 64,
+    });
+    defer pull.deinit();
+
+    var matches: usize = 0;
+    var saw_begin = false;
+    var saw_end = false;
+    var saw_summary = false;
+    while (try pull.next()) |ev| {
+        switch (ev.kind) {
+            .begin => saw_begin = true,
+            .match => matches += 1,
+            .end => saw_end = true,
+            .summary => saw_summary = true,
+            else => {},
+        }
+    }
+    if (!saw_begin or !saw_end or !saw_summary or matches != expected_matches) return error.OutOfMemory;
+}
+
+test "fuzz: OOM Injection — ArchiveTree (TAR/ZIP), searchTarStream, SourcePull, and ReaderPull" {
+    const gpa = std.testing.allocator;
+
+    const tar_bytes = try archive_mod.buildTestTarAlloc(gpa, &.{
+        .{ .path = "src", .kind = .directory },
+        .{ .path = "src/a.txt", .data = "first line\nneedle match 1\n" },
+        .{ .path = "src/b.txt", .data = "needle match 2\ntail\n" },
+    });
+    defer gpa.free(tar_bytes);
+
+    const tgz_bytes = try decompress_mod.compressGzipStoredAlloc(gpa, tar_bytes);
+    defer gpa.free(tgz_bytes);
+
+    const zip_bytes = try archive_mod.buildTestZipAlloc(gpa, &.{
+        .{ .path = "stored.txt", .data = "stored needle\n", .zip_method = .store },
+        .{ .path = "sub/deflated.txt", .data = "deflated needle line\n", .zip_method = .deflate },
+    });
+    defer gpa.free(zip_bytes);
+
+    // 1. ArchiveTree (TAR + ZIP)
+    try std.testing.checkAllAllocationFailures(gpa, oomArchiveTree, .{ tar_bytes, "src/b.txt" });
+    try std.testing.checkAllAllocationFailures(gpa, oomArchiveTree, .{ zip_bytes, "sub/deflated.txt" });
+
+    // 2. searchTarStream (uncompressed .tar + compressed .tar.gz)
+    try std.testing.checkAllAllocationFailures(gpa, oomSearchTarStream, .{ tar_bytes, @as(u64, 2), false });
+    try std.testing.checkAllAllocationFailures(gpa, oomSearchTarStream, .{ tgz_bytes, @as(u64, 2), true });
+
+    // 3. SourcePull & ReaderPull (plain + gzip)
+    const pull_text = "alpha\nneedle one\nbeta\nneedle two\ngamma\nneedle three\n";
+    const pull_gz = try decompress_mod.compressGzipStoredAlloc(gpa, pull_text);
+    defer gpa.free(pull_gz);
+
+    try std.testing.checkAllAllocationFailures(gpa, oomSourcePull, .{ pull_text, @as(usize, 3) });
+    try std.testing.checkAllAllocationFailures(gpa, oomReaderPull, .{ pull_text, .none, @as(usize, 3) });
+    try std.testing.checkAllAllocationFailures(gpa, oomReaderPull, .{ pull_gz, .gzip, @as(usize, 3) });
+}
+
+fn oomParallelSlice(alloc: std.mem.Allocator, haystack: []const u8, expected_matches: u64) !void {
+    var single_io = std.Io.Threaded.init_single_threaded;
+    const io = single_io.io();
+    var finder = try Finder.init("needle", .{});
+    var sink = OomEventCountSink{};
+    const res = try searcher.searchSourceSliceParallel(
+        OomEventCountSink,
+        alloc,
+        io,
+        &sink,
+        "par-slice",
+        haystack,
+        &finder,
+        .{
+            .line_numbers = true,
+            .max_source_bytes = haystack.len + 1024,
+        },
+        .{
+            .workers = 2,
+            .chunk_size = 256,
+            .min_parallel_bytes = 512,
+        },
+    );
+    if (res.soft_error != null or res.matches != expected_matches or sink.matches != expected_matches) {
+        return error.OutOfMemory;
+    }
+}
+
+fn oomParallelAt(alloc: std.mem.Allocator, haystack: []const u8, expected_matches: u64) !void {
+    var single_io = std.Io.Threaded.init_single_threaded;
+    const io = single_io.io();
+    var finder = try Finder.init("needle", .{});
+    var sink = OomEventCountSink{};
+    const ra = probe_mod.RandomAccess.fromSlice(&haystack);
+    const res = try searcher.searchSourceParallelAt(
+        OomEventCountSink,
+        alloc,
+        io,
+        &sink,
+        ra,
+        "par-ra",
+        &finder,
+        .{
+            .line_numbers = true,
+            .max_source_bytes = haystack.len + 1024,
+        },
+        .{
+            .workers = 2,
+            .chunk_size = 256,
+            .min_parallel_bytes = 512,
+        },
+    );
+    if (res.soft_error != null or res.matches != expected_matches or sink.matches != expected_matches) {
+        return error.OutOfMemory;
+    }
+}
+
+fn checkAllAllocationFailuresAllowFallback(
+    backing_allocator: std.mem.Allocator,
+    comptime test_fn: anytype,
+    extra_args: anytype,
+) !void {
+    const needed_alloc_count = blk: {
+        var fa = std.testing.FailingAllocator.init(backing_allocator, .{
+            .resize_fail_index = 0,
+        });
+        try @call(.auto, test_fn, .{fa.allocator()} ++ extra_args);
+        break :blk fa.alloc_index;
+    };
+    try std.testing.expect(needed_alloc_count > 0);
+
+    for (0..needed_alloc_count) |fail_index| {
+        var fa = std.testing.FailingAllocator.init(backing_allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        if (@call(.auto, test_fn, .{fa.allocator()} ++ extra_args)) |_| {
+            // `parallel_source` may recover from transient worker OOM via zero-alloc sequential `direct()`.
+            try std.testing.expect(fa.has_induced_failure);
+        } else |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        }
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+    }
+}
+
+test "fuzz: OOM Injection — searchSourceSliceParallel and searchSourceParallelAt" {
+    const gpa = std.testing.allocator;
+
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    var expected: u64 = 0;
+    for (0..48) |i| {
+        if (i % 4 == 0) {
+            try doc.appendSlice(gpa, "2026-11-30 INFO worker_chunk_line needle_hit_payload=ok\n");
+            expected += 1;
+        } else {
+            try doc.appendSlice(gpa, "2026-11-30 INFO worker_chunk_line regular_log_payload=0\n");
+        }
+    }
+
+    try checkAllAllocationFailuresAllowFallback(gpa, oomParallelSlice, .{ doc.items, expected });
+    try checkAllAllocationFailuresAllowFallback(gpa, oomParallelAt, .{ doc.items, expected });
+}
+
+fn oomZstdSeekTable(alloc: std.mem.Allocator, seekable_zst: []const u8, expected_total: u64) !void {
+    const slice_ref = seekable_zst;
+    const ra = probe_mod.RandomAccess.fromSlice(&slice_ref);
+    var table = try seekable_mod.ZstdSeekTable.parseFromRandomAccess(alloc, ra);
+    defer table.deinit(alloc);
+    try std.testing.expectEqual(expected_total, table.total_uncompressed_size);
+
+    const ser = try table.serializeAlloc(alloc);
+    defer alloc.free(ser);
+    var reparsed = try seekable_mod.ZstdSeekTable.parseFromSlice(alloc, ser);
+    defer reparsed.deinit(alloc);
+    try std.testing.expectEqual(table.entries.len, reparsed.entries.len);
+
+    const zr = seekable_mod.SeekableZstdReader.init(alloc, ra, &reparsed);
+    var cross_buf: [128]u8 = undefined;
+    const got = try zr.randomAccess().readAtFull(450, &cross_buf);
+    try std.testing.expectEqual(@as(usize, 128), got);
+}
+
+fn oomGzipIndex(alloc: std.mem.Allocator, multi_gz: []const u8, expected_total: u64) !void {
+    var gz_idx = try seekable_mod.GzipIndex.buildFromSlice(alloc, multi_gz, 512);
+    defer gz_idx.deinit(alloc);
+    try std.testing.expectEqual(expected_total, gz_idx.total_uncompressed_size);
+
+    const ser = try gz_idx.serializeAlloc(alloc);
+    defer alloc.free(ser);
+    var deser = try seekable_mod.GzipIndex.deserialize(alloc, ser);
+    defer deser.deinit(alloc);
+    try std.testing.expectEqual(gz_idx.checkpoints.len, deser.checkpoints.len);
+
+    const slice_ref = multi_gz;
+    const ra = probe_mod.RandomAccess.fromSlice(&slice_ref);
+    const gr = seekable_mod.IndexedGzipReader.init(alloc, ra, &deser);
+    var probe_buf: [96]u8 = undefined;
+    const got = try gr.randomAccess().readAtFull(128, &probe_buf);
+    try std.testing.expectEqual(@as(usize, 96), got);
+}
+
+fn oomNgramBloom(alloc: std.mem.Allocator) !void {
+    var bloom = try bloom_mod.NgramBloom.init(alloc, .{
+        .bit_count = 1024,
+        .num_hashes = 3,
+        .ngram_len = 3,
+        .ascii_lower = true,
+    });
+    defer bloom.deinit();
+
+    bloom.addSlice("alpha beta gamma needle delta epsilon 2026-11-30\n");
+    const ser = try bloom.serializeAlloc(alloc);
+    defer alloc.free(ser);
+
+    var deser = try bloom_mod.NgramBloom.deserialize(alloc, ser);
+    defer deser.deinit();
+    try std.testing.expectEqualSlices(u8, bloom.bits, deser.bits);
+}
+
+test "fuzz: OOM Injection — ZstdSeekTable, GzipIndex, and NgramBloom serialization" {
+    const gpa = std.testing.allocator;
+
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    var line_tmp: [80]u8 = undefined;
+    for (0..40) |idx| {
+        const s = try std.fmt.bufPrint(&line_tmp, "2026-11-30T00:00:00Z seq={d:0>4} msg=seekable_record_{d}\n", .{ idx, idx * 3 });
+        try raw.appendSlice(gpa, s);
+    }
+
+    const seekable_zst = try seekable_mod.compressSeekableZstdAlloc(gpa, raw.items, 512);
+    defer gpa.free(seekable_zst);
+    try std.testing.checkAllAllocationFailures(gpa, oomZstdSeekTable, .{ seekable_zst, @as(u64, raw.items.len) });
+
+    const mid = raw.items.len / 2;
+    const multi_gz = try seekable_mod.compressMultiMemberGzipAlloc(gpa, &.{ raw.items[0..mid], raw.items[mid..] });
+    defer gpa.free(multi_gz);
+    try std.testing.checkAllAllocationFailures(gpa, oomGzipIndex, .{ multi_gz, @as(u64, raw.items.len) });
+
+    try std.testing.checkAllAllocationFailures(gpa, oomNgramBloom, .{});
+}
+
+fn oomWalkerEntryStoreSpill(alloc: std.mem.Allocator, root_path: []const u8, expected_files: usize) !void {
+    const SpillCtx = struct {
+        stop: *std.atomic.Value(bool),
+        found: usize = 0,
+        saw_oom: bool = false,
+
+        fn push(_: *anyopaque, j: *walker.Job) anyerror!void {
+            j.destroy(std.testing.io);
+            return error.OutOfMemory;
+        }
+
+        fn onFile(ctx: *anyopaque, _: walker.Visit) anyerror!walker.Control {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.found += 1;
+            return .cont;
+        }
+
+        fn onErr(ctx: *anyopaque, _: []const u8, err: anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (err == error.OutOfMemory) {
+                self.saw_oom = true;
+                self.stop.store(true, .release);
+            }
+        }
+    };
+
+    var session = walker.Session.init(alloc);
+    defer session.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var wctx = SpillCtx{ .stop = &stop };
+
+    var host = walker.Host{
+        .allocator = alloc,
+        .io = std.testing.io,
+        .config = .{
+            .sort_by = .path,
+        },
+        .session = &session,
+        .stop = &stop,
+        .push = SpillCtx.push,
+        .push_ctx = &wctx,
+        .on_file = SpillCtx.onFile,
+        .file_ctx = &wctx,
+        .on_error = SpillCtx.onErr,
+        .error_ctx = &wctx,
+    };
+
+    const root_job = try walker.createRoot(&host, root_path);
+    walker.process(&host, root_job);
+    if (wctx.saw_oom or wctx.found != expected_files) return error.OutOfMemory;
+}
+
+fn oomGroupedTeddy(alloc: std.mem.Allocator, pats: []const []const u8) !void {
+    var multi = try Multi.init(alloc, pats, .{ .case = .sensitive, .unicode_case = false });
+    defer multi.deinit();
+
+    if (comptime teddy_on) {
+        try std.testing.expect(multi.kind == .ac);
+        try std.testing.expect(multi.kind.ac.grouped != null);
+    }
+    const hit = multi.find("some leading text Retat trailing bytes", 0, .leftmost_first);
+    try std.testing.expect(hit != null);
+}
+
+test "fuzz: OOM Injection — Walker EntryStore heap spill (>135 entries) and GroupedTeddy (54 patterns)" {
+    const gpa = std.testing.allocator;
+
+    // 1. Walker EntryStore heap spill (>128 inline stack entries -> 140 files sorted by path)
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+
+        try tmp.dir.createDir(io, "many", .default_dir);
+        var name_buf: [32]u8 = undefined;
+        const file_count: usize = 140;
+        for (0..file_count) |i| {
+            const sub = try std.fmt.bufPrint(&name_buf, "many/f_{d:0>3}.txt", .{i});
+            try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "x\n" });
+        }
+
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path_len = try tmp.dir.realPathFile(io, "many", &path_buf);
+        const root_path = path_buf[0..path_len];
+
+        try std.testing.checkAllAllocationFailures(gpa, oomWalkerEntryStoreSpill, .{ root_path, file_count });
+    }
+
+    // 2. GroupedTeddy: 54 patterns = 18 distinct rare leading uppercase bytes ('A'..'R') > 16 anchor cap,
+    //    followed by high-frequency ASCII ('e', 't', 'a') so each group's rarest 3-byte window is
+    //    "{'A'+g}et" (18 <= 24 unique keys) with 3 suffixes each.
+    {
+        const suffix_chars = "aet";
+        var storage: [54][5]u8 = undefined;
+        var pats: [54][]const u8 = undefined;
+        for (0..18) |g| {
+            for (0..3) |s| {
+                const idx = g * 3 + s;
+                storage[idx] = .{ 'A' + @as(u8, @intCast(g)), 'e', 't', 'a', suffix_chars[s] };
+                pats[idx] = &storage[idx];
+            }
+        }
+        try std.testing.checkAllAllocationFailures(gpa, oomGroupedTeddy, .{@as([]const []const u8, &pats)});
     }
 }

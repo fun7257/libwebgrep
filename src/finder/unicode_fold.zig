@@ -9,6 +9,7 @@
 //!      haystack byte span rather than `pattern.len`.
 //! [HotPath] `findFolded` -> `findNextLead` (`memchr.find` / `findEither` / `findAny`) -> `matchFoldedPrefix`.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const memchr = @import("memchr.zig");
 const case_table = @import("../tables/unicode_case_table.zig");
@@ -430,6 +431,591 @@ fn expandRecursive(
         prefix.shrinkRetainingCapacity(saved_len);
     }
 }
+
+/// Exact SIMD packed-pair matcher for Unicode case-folded literals where every codepoint has
+/// constant UTF-8 byte length across all of its Simple Case Folding equivalents (length 2..64 bytes).
+///
+/// Examples: Cyrillic (`кириллица` / `Кириллица`, including `р`/`Р` (`0xD1 0x80`/`0xD0 0xA0`) and
+/// `ц`/`Ц` (`0xD1 0x86`/`0xD0 0xA6`)), Greek (`σίγμα` / `Σίγμα` / `ςίγμα`), Latin-1 (`café`, `naïve`),
+/// and mixed ASCII + non-ASCII literals.
+///
+/// Uses per-byte OR-masks (`(h | mask) == val`) for zero-false-negative SIMD scanning + SIMD/SWAR
+/// full-window check, followed by O(1) exact checks for the few codepoints whose equivalents differ
+/// in > 1 bit (e.g., 2 `u16` comparisons for `р` and `ц` in `кириллица`).
+/// Prefers rare UTF-8 continuation bytes (`0x80..0xBF`) over common lead bytes (`0xC2..0xF4`) as SIMD anchors.
+pub const UnicodeFixedMatcher = struct {
+    pub const max_len: usize = 64;
+    pub const max_extras: usize = 16;
+
+    pub const ExtraCheck = struct {
+        offset: u8,
+        len: u8,
+        n_alts: u8,
+        u16_alt0: u16 = 0,
+        u16_alt1: u16 = 0,
+        alts: [4][4]u8 = @splat(@splat(0)),
+    };
+
+    len: u8,
+    values: [max_len]u8,
+    masks: [max_len]u8,
+    anchor_index: u8,
+    other_index: u8,
+    anchor_val: u8,
+    anchor_mask: u8,
+    other_val: u8,
+    other_mask: u8,
+    extra_count: u8,
+    can_match_nul: bool,
+    extras: [max_extras]ExtraCheck,
+
+    pub fn tryInit(pattern: []const u8, rank: *const [256]u8) ?UnicodeFixedMatcher {
+        if (pattern.len < 2 or pattern.len > max_len) return null;
+        var values: [max_len]u8 = @splat(0);
+        var masks: [max_len]u8 = @splat(0);
+        var is_lead: [max_len]bool = @splat(false);
+        var extras: [max_extras]ExtraCheck = undefined;
+        var extra_count: usize = 0;
+
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < pattern.len) {
+            const b = pattern[i];
+            const slen: usize = if (b < 0x80) 1 else (std.unicode.utf8ByteSequenceLength(b) catch return null);
+            if (i + slen > pattern.len) return null;
+            const cp: u21 = decodeUtf8(pattern[i .. i + slen]) catch return null;
+
+            var eq: [4]u21 = undefined;
+            const n_eq = foldEquivalents(cp, &eq);
+            if (n_eq == 0 or n_eq > 4) return null;
+
+            var encs: [4][4]u8 = @splat(@splat(0));
+            for (0..n_eq) |e_idx| {
+                const l = std.unicode.utf8Encode(eq[e_idx], &encs[e_idx]) catch return null;
+                if (l != slen) return null; // cross-byte-length folding (e.g. ß/ẞ, k/K, s/ſ)
+            }
+            if (out_len + slen > max_len) return null;
+
+            var total_diff_bits: u32 = 0;
+            for (0..slen) |k| {
+                var or_all: u8 = 0;
+                var and_all: u8 = 0xFF;
+                for (0..n_eq) |e_idx| {
+                    or_all |= encs[e_idx][k];
+                    and_all &= encs[e_idx][k];
+                }
+                const diff_mask = or_all ^ and_all;
+                values[out_len + k] = or_all;
+                masks[out_len + k] = diff_mask;
+                is_lead[out_len + k] = (slen > 1 and k == 0);
+                total_diff_bits += @popCount(diff_mask);
+            }
+
+            // (h | diff_mask) == or_all is exact iff n_eq == 1 or (n_eq == 2 and total_diff_bits == 1).
+            const is_exact_cp = (n_eq == 1) or (n_eq == 2 and total_diff_bits == 1);
+            if (!is_exact_cp) {
+                if (extra_count >= max_extras) return null;
+                var ex = ExtraCheck{
+                    .offset = @intCast(out_len),
+                    .len = @intCast(slen),
+                    .n_alts = @intCast(n_eq),
+                    .alts = encs,
+                };
+                if (slen == 2 and n_eq == 2) {
+                    ex.u16_alt0 = @bitCast(encs[0][0..2].*);
+                    ex.u16_alt1 = @bitCast(encs[1][0..2].*);
+                }
+                extras[extra_count] = ex;
+                extra_count += 1;
+            }
+
+            out_len += slen;
+            i += slen;
+        }
+        if (out_len != pattern.len) return null;
+
+        var can_match_nul = false;
+        var eff_ranks: [max_len]u16 = undefined;
+        for (0..out_len) |idx| {
+            const v = values[idx];
+            const m = masks[idx];
+            if ((0 | m) == v) can_match_nul = true;
+            var r: u16 = if (m == 0)
+                rank[v]
+            else if (@popCount(m) == 1)
+                @as(u16, @max(rank[v], rank[v ^ m])) + 15
+            else
+                @as(u16, 150) + @as(u16, @popCount(m)) * 30;
+            // UTF-8 lead bytes (e.g. 0xD0/0xD1 for Cyrillic, 0xCE/0xCF for Greek, 0xE4..0xE9 for CJK)
+            // occur on every character of that script; continuation bytes are ~20x rarer.
+            if (is_lead[idx]) r += 200;
+            eff_ranks[idx] = r;
+        }
+
+        var best: usize = 0;
+        var second: usize = 1;
+        if (eff_ranks[second] < eff_ranks[best]) {
+            best = 1;
+            second = 0;
+        }
+        var idx: usize = 2;
+        while (idx < out_len) : (idx += 1) {
+            const r = eff_ranks[idx];
+            if (r < eff_ranks[best]) {
+                second = best;
+                best = idx;
+            } else if (r < eff_ranks[second]) {
+                second = idx;
+            } else if (r == eff_ranks[second]) {
+                const cur_dist = if (second > best) second - best else best - second;
+                const new_dist = if (idx > best) idx - best else best - idx;
+                if (new_dist > cur_dist) second = idx;
+            }
+        }
+
+        return .{
+            .len = @intCast(out_len),
+            .values = values,
+            .masks = masks,
+            .anchor_index = @intCast(best),
+            .other_index = @intCast(second),
+            .anchor_val = values[best],
+            .anchor_mask = masks[best],
+            .other_val = values[second],
+            .other_mask = masks[second],
+            .extra_count = @intCast(extra_count),
+            .can_match_nul = can_match_nul,
+            .extras = extras,
+        };
+    }
+
+    pub inline fn confirmAt(self: *const UnicodeFixedMatcher, haystack: []const u8, origin: usize) bool {
+        const m: usize = self.len;
+        const win = haystack[origin..][0..m];
+        const vals = &self.values;
+        const msks = &self.masks;
+
+        const mask_ok: bool = blk: {
+            if (m >= 16) {
+                const V16 = @Vector(16, u8);
+                if (m <= 32) {
+                    const w0: V16 = win[0..16].*;
+                    const m0: V16 = msks[0..16].*;
+                    const v0: V16 = vals[0..16].*;
+                    const w1: V16 = win[m - 16 ..][0..16].*;
+                    const m1: V16 = msks[m - 16 ..][0..16].*;
+                    const v1: V16 = vals[m - 16 ..][0..16].*;
+                    break :blk @reduce(.Or, ((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+                }
+                const w0: V16 = win[0..16].*;
+                const m0: V16 = msks[0..16].*;
+                const v0: V16 = vals[0..16].*;
+                const w1: V16 = win[16..32].*;
+                const m1: V16 = msks[16..32].*;
+                const v1: V16 = vals[16..32].*;
+                const w2: V16 = win[m - 32 ..][0..16].*;
+                const m2: V16 = msks[m - 32 ..][0..16].*;
+                const v2: V16 = vals[m - 32 ..][0..16].*;
+                const w3: V16 = win[m - 16 ..][0..16].*;
+                const m3: V16 = msks[m - 16 ..][0..16].*;
+                const v3: V16 = vals[m - 16 ..][0..16].*;
+                const d = (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) | (((w2 | m2) ^ v2) | ((w3 | m3) ^ v3));
+                break :blk @reduce(.Or, d) == 0;
+            }
+            if (m >= 8) {
+                const w0: u64 = @bitCast(win[0..8].*);
+                const m0: u64 = @bitCast(msks[0..8].*);
+                const v0: u64 = @bitCast(vals[0..8].*);
+                const w1: u64 = @bitCast(win[m - 8 ..][0..8].*);
+                const m1: u64 = @bitCast(msks[m - 8 ..][0..8].*);
+                const v1: u64 = @bitCast(vals[m - 8 ..][0..8].*);
+                break :blk (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+            }
+            if (m >= 4) {
+                const w0: u32 = @bitCast(win[0..4].*);
+                const m0: u32 = @bitCast(msks[0..4].*);
+                const v0: u32 = @bitCast(vals[0..4].*);
+                const w1: u32 = @bitCast(win[m - 4 ..][0..4].*);
+                const m1: u32 = @bitCast(msks[m - 4 ..][0..4].*);
+                const v1: u32 = @bitCast(vals[m - 4 ..][0..4].*);
+                break :blk (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+            }
+            const w0: u16 = @bitCast(win[0..2].*);
+            const m0: u16 = @bitCast(msks[0..2].*);
+            const v0: u16 = @bitCast(vals[0..2].*);
+            const w1: u16 = @bitCast(win[m - 2 ..][0..2].*);
+            const m1: u16 = @bitCast(msks[m - 2 ..][0..2].*);
+            const v1: u16 = @bitCast(vals[m - 2 ..][0..2].*);
+            break :blk (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+        };
+        if (!mask_ok) return false;
+
+        if (self.extra_count == 0) return true;
+        for (self.extras[0..self.extra_count]) |ex| {
+            const off: usize = ex.offset;
+            if (ex.len == 2 and ex.n_alts == 2) {
+                const w: u16 = @bitCast(win[off..][0..2].*);
+                if (w != ex.u16_alt0 and w != ex.u16_alt1) return false;
+            } else {
+                const seg = win[off..][0..ex.len];
+                var ok = false;
+                for (0..ex.n_alts) |a| {
+                    if (std.mem.eql(u8, seg, ex.alts[a][0..ex.len])) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn find(self: *const UnicodeFixedMatcher, haystack: []const u8, start: usize) ?usize {
+        var unused: ?usize = null;
+        return self.findInner(memchr.native_width, haystack, start, false, &unused);
+    }
+
+    pub fn findWatchingNul(self: *const UnicodeFixedMatcher, haystack: []const u8, start: usize, nul_out: *?usize) ?usize {
+        return self.findInner(memchr.native_width, haystack, start, true, nul_out);
+    }
+
+    fn findInner(
+        self: *const UnicodeFixedMatcher,
+        comptime width: comptime_int,
+        haystack: []const u8,
+        start: usize,
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+    ) ?usize {
+        const m: usize = self.len;
+        if (m > haystack.len or start > haystack.len - m) {
+            if (watch_nul and start < haystack.len) {
+                if (memchr.find(width, haystack, start, 0)) |z| nul_out.* = z;
+            }
+            return null;
+        }
+        const last = haystack.len - m;
+        if (self.anchor_mask == 0) {
+            if (self.other_mask == 0) {
+                return self.findLoop(width, haystack, start, last, false, false, watch_nul, nul_out);
+            }
+            return self.findLoop(width, haystack, start, last, false, true, watch_nul, nul_out);
+        } else {
+            if (self.other_mask == 0) {
+                return self.findLoop(width, haystack, start, last, true, false, watch_nul, nul_out);
+            }
+            return self.findLoop(width, haystack, start, last, true, true, watch_nul, nul_out);
+        }
+    }
+
+    inline fn maskedEqVec(
+        comptime width: comptime_int,
+        block: @Vector(width, u8),
+        val: u8,
+        mask: u8,
+        comptime use_mask: bool,
+    ) @Vector(width, bool) {
+        if (!use_mask) return block == @as(@Vector(width, u8), @splat(val));
+        return (block | @as(@Vector(width, u8), @splat(mask))) == @as(@Vector(width, u8), @splat(val));
+    }
+
+    const VecConfirm = union(enum) {
+        none,
+        match: usize,
+        nul,
+    };
+
+    inline fn checkVecBlock(
+        self: *const UnicodeFixedMatcher,
+        comptime width: comptime_int,
+        haystack: []const u8,
+        origin: usize,
+        last: usize,
+        cover_index: usize,
+        comptime a_masked: bool,
+        comptime o_masked: bool,
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+    ) VecConfirm {
+        const V = @Vector(width, u8);
+        const left: V = haystack[origin + self.anchor_index ..][0..width].*;
+        const right: V = haystack[origin + self.other_index ..][0..width].*;
+        const hits_bool = maskedEqVec(width, left, self.anchor_val, self.anchor_mask, a_masked) &
+            maskedEqVec(width, right, self.other_val, self.other_mask, o_masked);
+        const cover = if (self.anchor_index <= self.other_index) left else right;
+        const zeros_bool = if (watch_nul) (cover == @as(V, @splat(0))) else @as(@Vector(width, bool), @splat(false));
+
+        if (comptime width == 16 and builtin.cpu.arch.endian() == .little) {
+            const hits_u8: V = @select(u8, hits_bool, @as(V, @splat(0xFF)), @as(V, @splat(0)));
+            const halves: [2]u64 = @bitCast(hits_u8);
+            if ((halves[0] | halves[1]) != 0) {
+                inline for (0..2) |half_idx| {
+                    var word: u64 = halves[half_idx];
+                    while (word != 0) {
+                        const lane: usize = @as(usize, @ctz(word)) >> 3;
+                        word &= ~(@as(u64, 0xFF) << @intCast(lane * 8));
+                        const rel = half_idx * 8 + lane;
+                        const at = origin + rel;
+                        if (at > last) break;
+                        if (self.confirmAt(haystack, at)) {
+                            if (watch_nul) {
+                                const check_start = origin + cover_index;
+                                const check_end = at + self.len;
+                                const z_u8: V = @select(u8, zeros_bool, @as(V, @splat(0xFF)), @as(V, @splat(0)));
+                                const zh: [2]u64 = @bitCast(z_u8);
+                                if ((zh[0] | zh[1]) != 0) {
+                                    @branchHint(.cold);
+                                    const zrel: usize = if (zh[0] != 0)
+                                        @as(usize, @ctz(zh[0])) >> 3
+                                    else
+                                        8 + (@as(usize, @ctz(zh[1])) >> 3);
+                                    const zpos = check_start + zrel;
+                                    if (zpos < check_end) {
+                                        nul_out.* = zpos;
+                                        return .nul;
+                                    }
+                                }
+                                if (self.can_match_nul and check_end > check_start + width) {
+                                    @branchHint(.cold);
+                                    if (memchr.find(width, haystack[0..check_end], check_start + width, 0)) |z| {
+                                        nul_out.* = z;
+                                        return .nul;
+                                    }
+                                }
+                            }
+                            return .{ .match = at };
+                        }
+                    }
+                }
+            }
+            if (watch_nul) {
+                const z_u8: V = @select(u8, zeros_bool, @as(V, @splat(0xFF)), @as(V, @splat(0)));
+                const zh: [2]u64 = @bitCast(z_u8);
+                if ((zh[0] | zh[1]) != 0) {
+                    @branchHint(.cold);
+                    const zrel: usize = if (zh[0] != 0)
+                        @as(usize, @ctz(zh[0])) >> 3
+                    else
+                        8 + (@as(usize, @ctz(zh[1])) >> 3);
+                    nul_out.* = origin + cover_index + zrel;
+                    return .nul;
+                }
+            }
+            return .none;
+        }
+
+        const MaskInt = @Int(.unsigned, width);
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            var bits: MaskInt = @bitCast(hits_bool);
+            while (bits != 0) : (bits &= bits - 1) {
+                const rel: usize = @ctz(bits);
+                const at = origin + rel;
+                if (at > last) break;
+                if (self.confirmAt(haystack, at)) {
+                    if (watch_nul) {
+                        const check_start = origin + cover_index;
+                        const check_end = at + self.len;
+                        const zmask: MaskInt = @bitCast(zeros_bool);
+                        if (zmask != 0) {
+                            @branchHint(.cold);
+                            const zpos = check_start + @as(usize, @ctz(zmask));
+                            if (zpos < check_end) {
+                                nul_out.* = zpos;
+                                return .nul;
+                            }
+                        }
+                        if (self.can_match_nul and check_end > check_start + width) {
+                            @branchHint(.cold);
+                            if (memchr.find(width, haystack[0..check_end], check_start + width, 0)) |z| {
+                                nul_out.* = z;
+                                return .nul;
+                            }
+                        }
+                    }
+                    return .{ .match = at };
+                }
+            }
+            if (watch_nul) {
+                const zmask: MaskInt = @bitCast(zeros_bool);
+                if (zmask != 0) {
+                    @branchHint(.cold);
+                    nul_out.* = origin + cover_index + @as(usize, @ctz(zmask));
+                    return .nul;
+                }
+            }
+            return .none;
+        }
+
+        // Big-endian fallback
+        var rem_hits = hits_bool;
+        const Index = std.simd.VectorIndex(@TypeOf(rem_hits));
+        const indices = comptime std.simd.iota(Index, width);
+        while (std.simd.firstTrue(rem_hits)) |rel| {
+            rem_hits = @select(bool, indices == @as(@Vector(width, Index), @splat(rel)), @as(@Vector(width, bool), @splat(false)), rem_hits);
+            const at = origin + @as(usize, rel);
+            if (at > last) break;
+            if (self.confirmAt(haystack, at)) {
+                if (watch_nul) {
+                    const check_start = origin + cover_index;
+                    const check_end = at + self.len;
+                    if (std.simd.firstTrue(zeros_bool)) |zrel| {
+                        const zpos = check_start + @as(usize, zrel);
+                        if (zpos < check_end) {
+                            nul_out.* = zpos;
+                            return .nul;
+                        }
+                    }
+                    if (self.can_match_nul and check_end > check_start + width) {
+                        if (memchr.find(width, haystack[0..check_end], check_start + width, 0)) |z| {
+                            nul_out.* = z;
+                            return .nul;
+                        }
+                    }
+                }
+                return .{ .match = at };
+            }
+        }
+        if (watch_nul) {
+            if (std.simd.firstTrue(zeros_bool)) |zrel| {
+                nul_out.* = origin + cover_index + @as(usize, zrel);
+                return .nul;
+            }
+        }
+        return .none;
+    }
+
+    inline fn hotMaskU8(
+        self: *const UnicodeFixedMatcher,
+        comptime width: comptime_int,
+        haystack: []const u8,
+        origin: usize,
+        comptime a_masked: bool,
+        comptime o_masked: bool,
+        comptime watch_nul: bool,
+    ) @Vector(width, u8) {
+        const V = @Vector(width, u8);
+        const left: V = haystack[origin + self.anchor_index ..][0..width].*;
+        const right: V = haystack[origin + self.other_index ..][0..width].*;
+        var m = maskedEqVec(width, left, self.anchor_val, self.anchor_mask, a_masked) &
+            maskedEqVec(width, right, self.other_val, self.other_mask, o_masked);
+        if (watch_nul) {
+            const cover = if (self.anchor_index <= self.other_index) left else right;
+            m = m | (cover == @as(V, @splat(0)));
+        }
+        return @select(u8, m, @as(V, @splat(0xFF)), @as(V, @splat(0)));
+    }
+
+    fn findLoop(
+        self: *const UnicodeFixedMatcher,
+        comptime width: comptime_int,
+        haystack: []const u8,
+        start: usize,
+        last: usize,
+        comptime a_masked: bool,
+        comptime o_masked: bool,
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+    ) ?usize {
+        const max_index: usize = @max(self.anchor_index, self.other_index);
+        const cover_index: usize = @min(self.anchor_index, self.other_index);
+        if (watch_nul and cover_index > 0) {
+            const prefix_end = @min(haystack.len, start + cover_index);
+            if (memchr.find(width, haystack[0..prefix_end], start, 0)) |z| {
+                nul_out.* = z;
+                return null;
+            }
+        }
+
+        var origin = start;
+
+        // Probe one `width`-byte vector first so dense hits resolve in 2 vector loads instead of 8.
+        if (origin <= last and origin + max_index + width <= haystack.len) {
+            const probe = self.hotMaskU8(width, haystack, origin, a_masked, o_masked, watch_nul);
+            const has_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
+                const h: [2]u64 = @bitCast(probe);
+                break :blk (h[0] | h[1]) != 0;
+            } else @reduce(.Or, probe) != 0;
+            if (has_hit) {
+                switch (self.checkVecBlock(width, haystack, origin, last, cover_index, a_masked, o_masked, watch_nul, nul_out)) {
+                    .match => |at| return at,
+                    .nul => return null,
+                    .none => {},
+                }
+            }
+            origin += width;
+        }
+
+        const stride = width * 4;
+        while (origin <= last and origin + max_index + stride <= haystack.len) {
+            var masks: [4]@Vector(width, u8) = undefined;
+            inline for (0..4) |k| {
+                masks[k] = self.hotMaskU8(width, haystack, origin + k * width, a_masked, o_masked, watch_nul);
+            }
+            const combined = (masks[0] | masks[1]) | (masks[2] | masks[3]);
+            const any_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
+                const h: [2]u64 = @bitCast(combined);
+                break :blk (h[0] | h[1]) != 0;
+            } else @reduce(.Or, combined) != 0;
+            if (any_hit) {
+                @branchHint(.unlikely);
+                inline for (0..4) |k| {
+                    const k_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
+                        const hk: [2]u64 = @bitCast(masks[k]);
+                        break :blk (hk[0] | hk[1]) != 0;
+                    } else @reduce(.Or, masks[k]) != 0;
+                    if (k_hit) {
+                        switch (self.checkVecBlock(width, haystack, origin + k * width, last, cover_index, a_masked, o_masked, watch_nul, nul_out)) {
+                            .match => |at| return at,
+                            .nul => return null,
+                            .none => {},
+                        }
+                    }
+                }
+            }
+            origin += stride;
+        }
+
+        while (origin <= last and origin + max_index + width <= haystack.len) {
+            const vec_m = self.hotMaskU8(width, haystack, origin, a_masked, o_masked, watch_nul);
+            const has_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
+                const h: [2]u64 = @bitCast(vec_m);
+                break :blk (h[0] | h[1]) != 0;
+            } else @reduce(.Or, vec_m) != 0;
+            if (has_hit) {
+                @branchHint(.unlikely);
+                switch (self.checkVecBlock(width, haystack, origin, last, cover_index, a_masked, o_masked, watch_nul, nul_out)) {
+                    .match => |at| return at,
+                    .nul => return null,
+                    .none => {},
+                }
+            }
+            origin += width;
+        }
+
+        var tail_hit: ?usize = null;
+        var i = origin;
+        while (i <= last) : (i += 1) {
+            if ((haystack[i + self.anchor_index] | self.anchor_mask) != self.anchor_val) continue;
+            if ((haystack[i + self.other_index] | self.other_mask) != self.other_val) continue;
+            if (self.confirmAt(haystack, i)) {
+                tail_hit = i;
+                break;
+            }
+        }
+        if (watch_nul) {
+            const from = @min(haystack.len, origin + cover_index);
+            const nul_limit = if (tail_hit) |pos| @min(haystack.len, @max(from, pos + self.len)) else haystack.len;
+            if (from < nul_limit) {
+                if (memchr.find(width, haystack[0..nul_limit], from, 0)) |z| {
+                    nul_out.* = z;
+                    return null;
+                }
+            }
+        }
+        return tail_hit;
+    }
+};
 
 test "BMP Unicode Simple Case Folding across scripts and cross-byte-length pairs" {
     try std.testing.expectEqual(@as(u21, 'a'), toLowerSimple('A'));

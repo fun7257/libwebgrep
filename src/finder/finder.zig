@@ -37,6 +37,7 @@ pub const Finder = struct {
         byte: u8,
         pair: packed_pair.PackedPair,
         masked_pair: packed_pair.MaskedPair,
+        unicode_fixed: unicode_fold.UnicodeFixedMatcher,
     };
 
     pub fn init(pattern: []const u8, options: matcher.FindOptions) (matcher.LimitError || error{PatternHasNewline})!Finder {
@@ -56,18 +57,24 @@ pub const Finder = struct {
         var uni_len: usize = 0;
         var uni_cp_before: usize = 0;
         var masked_opt: ?packed_pair.MaskedPair = null;
+        var uni_fixed_opt: ?unicode_fold.UnicodeFixedMatcher = null;
         if (unicode_folded) {
             masked_opt = tryBuildMaskedPair(pattern, rank);
             if (masked_opt == null) {
-                const best = findSafeAsciiRun(pattern);
-                uni_off = best.off;
-                uni_len = best.len;
-                uni_cp_before = best.cp_before;
+                uni_fixed_opt = unicode_fold.UnicodeFixedMatcher.tryInit(pattern, rank);
+                if (uni_fixed_opt == null) {
+                    const best = findSafeAsciiRun(pattern);
+                    uni_off = best.off;
+                    uni_len = best.len;
+                    uni_cp_before = best.cp_before;
+                }
             }
         }
 
         const kind: Kind = if (masked_opt) |mp|
             .{ .masked_pair = mp }
+        else if (uni_fixed_opt) |uf|
+            .{ .unicode_fixed = uf }
         else if (unicode_folded and uni_len >= 2)
             .{ .pair = packed_pair.PackedPair.init(pattern[uni_off .. uni_off + uni_len], rank, true) }
         else switch (pattern.len) {
@@ -76,7 +83,7 @@ pub const Finder = struct {
             else => .{ .pair = packed_pair.PackedPair.init(pattern, rank, ignore_case) },
         };
 
-        const min_win = if (unicode_folded and masked_opt == null) pattern.len *| 3 else pattern.len;
+        const min_win = if (unicode_folded and masked_opt == null and uni_fixed_opt == null) pattern.len *| 3 else pattern.len;
 
         return .{
             .pattern = pattern,
@@ -218,6 +225,11 @@ pub const Finder = struct {
             const pos = mp.find(memchr.native_width, haystack, start) orelse return null;
             return .{ .start = pos, .end = pos + mp.len, .pattern_id = null };
         }
+        if (self.kind == .unicode_fixed) {
+            const uf = &self.kind.unicode_fixed;
+            const pos = uf.find(haystack, start) orelse return null;
+            return .{ .start = pos, .end = pos + uf.len, .pattern_id = null };
+        }
         if (self.unicode_folded) {
             if (self.unicode_ascii_len >= 2) {
                 return self.findUnicodePrefiltered(haystack, start, null);
@@ -239,7 +251,7 @@ pub const Finder = struct {
                 return .{ .start = i, .end = i + 1, .pattern_id = null };
             },
             .pair => return self.findPair(haystack, start),
-            .masked_pair => unreachable,
+            .masked_pair, .unicode_fixed => unreachable,
         }
     }
 
@@ -254,6 +266,11 @@ pub const Finder = struct {
             const mp = &self.kind.masked_pair;
             const pos = mp.findWatchingNul(memchr.native_width, haystack, start, nul) orelse return null;
             return .{ .start = pos, .end = pos + mp.len, .pattern_id = null };
+        }
+        if (self.kind == .unicode_fixed) {
+            const uf = &self.kind.unicode_fixed;
+            const pos = uf.findWatchingNul(haystack, start, nul) orelse return null;
+            return .{ .start = pos, .end = pos + uf.len, .pattern_id = null };
         }
         if (self.unicode_folded) {
             if (self.unicode_ascii_len >= 2) {
@@ -294,7 +311,7 @@ pub const Finder = struct {
                 return .{ .start = found.index, .end = found.index + 1, .pattern_id = null };
             },
             .pair => return self.findPairWatched(haystack, start, nul),
-            .masked_pair => unreachable,
+            .masked_pair, .unicode_fixed => unreachable,
         }
     }
 
@@ -488,6 +505,10 @@ pub const Finder = struct {
         if (self.kind == .masked_pair) {
             const mp = &self.kind.masked_pair;
             return span.len == mp.len and mp.confirmAt(span, 0);
+        }
+        if (self.kind == .unicode_fixed) {
+            const uf = &self.kind.unicode_fixed;
+            return span.len == uf.len and uf.confirmAt(span, 0);
         }
         if (self.unicode_folded) {
             return unicode_fold.eqlFolded(self.pattern, span);
@@ -702,4 +723,88 @@ test "Finder ignore_case with non-letter anchor and findWatched NUL handling" {
     nul = null;
     try std.testing.expect(f.findWatched(&buf, 0, &nul) == null);
     try std.testing.expectEqual(@as(?usize, 135), nul);
+}
+
+test "Finder UnicodeFixedMatcher exact SIMD fast path for Cyrillic and Greek case folding" {
+    // Cyrillic 'кириллица' has р/Р (D1 80 / D0 A0) and ц/Ц (D1 86 / D0 A6) crossing 0xD0/0xD1 boundary.
+    const f_cyr = try Finder.init("кириллица", .{ .case = .insensitive, .unicode_case = true });
+    try std.testing.expect(f_cyr.kind == .unicode_fixed);
+    try std.testing.expect(f_cyr.acceptsSpan("Кириллица", .earliest));
+    try std.testing.expect(f_cyr.acceptsSpan("КИРИЛЛИЦА", .earliest));
+    try std.testing.expect(f_cyr.acceptsSpan("кириллица", .earliest));
+    try std.testing.expect(f_cyr.acceptsSpan("кИрИлЛиЦа", .earliest));
+    try std.testing.expect(!f_cyr.acceptsSpan("кириллицы", .earliest));
+
+    // Decoy that passes per-byte OR mask for р (0xD0 0x80 instead of 0xD0 0xA0 / 0xD1 0x80) MUST be rejected!
+    var fake_r = "кириллица".*;
+    fake_r[4] = 0xD0;
+    fake_r[5] = 0x80; // U+0400, NOT р/Р!
+    try std.testing.expect(!f_cyr.acceptsSpan(&fake_r, .earliest));
+
+    // Decoy with 0xD1 0xA0 for р (U+0460) MUST also be rejected!
+    var fake_r2 = "кириллица".*;
+    fake_r2[4] = 0xD1;
+    fake_r2[5] = 0xA0;
+    try std.testing.expect(!f_cyr.acceptsSpan(&fake_r2, .earliest));
+
+    // Test across offsets spanning 1-vector probe, 4-vector (64B) unrolled loop, 16B remainder, and scalar tail.
+    const offsets = [_]usize{ 0, 1, 7, 15, 16, 31, 63, 64, 127, 140, 180 };
+    for (offsets) |off| {
+        var buf: [240]u8 = @splat(' ');
+        // Place decoys earlier than `off` when room permits
+        if (off >= fake_r.len + 2) {
+            @memcpy(buf[0..fake_r.len], &fake_r);
+        }
+        const target = "Кириллица";
+        @memcpy(buf[off..][0..target.len], target);
+        const hit = f_cyr.find(&buf, 0, .earliest) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(off, hit.start);
+        try std.testing.expectEqual(off + target.len, hit.end);
+
+        // Differential check against unicode_fold.findFolded
+        const ref = unicode_fold.findFolded(&buf, "кириллица", 0).?;
+        try std.testing.expectEqual(ref.start, hit.start);
+        try std.testing.expectEqual(ref.end, hit.end);
+
+        var nul: ?usize = null;
+        const hw = f_cyr.findWatched(&buf, 0, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(off, hw.start);
+        try std.testing.expect(nul == null);
+
+        // NUL after match must still return the match
+        if (off + target.len + 1 < buf.len) {
+            buf[off + target.len + 1] = 0;
+            nul = null;
+            const hw2 = f_cyr.findWatched(&buf, 0, &nul) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(off, hw2.start);
+            try std.testing.expect(nul == null);
+            buf[off + target.len + 1] = ' ';
+        }
+
+        // NUL strictly before match (including at byte 0 before anchor_index) must report NUL and return null
+        if (off > 0) {
+            buf[0] = 0;
+            nul = null;
+            try std.testing.expect(f_cyr.findWatched(&buf, 0, &nul) == null);
+            try std.testing.expectEqual(@as(?usize, 0), nul);
+            buf[0] = ' ';
+
+            buf[off - 1] = 0;
+            nul = null;
+            try std.testing.expect(f_cyr.findWatched(&buf, 0, &nul) == null);
+            try std.testing.expectEqual(@as(?usize, off - 1), nul);
+        }
+    }
+
+    // Greek 3-way sigma equivalence (σ / Σ / ς)
+    const f_grk = try Finder.init("σίγμα", .{ .case = .insensitive, .unicode_case = true });
+    try std.testing.expect(f_grk.kind == .unicode_fixed);
+    try std.testing.expect(f_grk.acceptsSpan("Σίγμα", .earliest));
+    try std.testing.expect(f_grk.acceptsSpan("ςίγμα", .earliest));
+    try std.testing.expect(f_grk.acceptsSpan("ΣΊΓΜΑ", .earliest));
+    var gbuf: [200]u8 = @splat('x');
+    @memcpy(gbuf[130..][0.."Σίγμα".len], "Σίγμα");
+    const ghit = f_grk.find(&gbuf, 0, .earliest) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 130), ghit.start);
+    try std.testing.expectEqual(@as(usize, 130 + "Σίγμα".len), ghit.end);
 }

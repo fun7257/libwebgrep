@@ -25,9 +25,29 @@ const frequency = @import("frequency.zig");
 const matcher = @import("../matcher.zig");
 const memchr = @import("memchr.zig");
 
+const WasmNibbleIsa = struct {
+    pub const lanes: usize = 16;
+    pub inline fn lookup(table_v: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
+        return asm (
+            \\ local.get %[table]
+            \\ local.get %[idx]
+            \\ i8x16.swizzle
+            \\ local.set %[out]
+            : [out] "=r" (-> @Vector(16, u8)),
+            : [table] "r" (table_v),
+              [idx] "r" (idx),
+        );
+    }
+    pub inline fn shift(a: @Vector(16, u8), b: @Vector(16, u8), comptime n: u8) @Vector(16, u8) {
+        return std.simd.mergeShift(a, b, @intCast(n));
+    }
+};
+
 const static_avx2_nibble = builtin.cpu.arch == .x86_64 and build_options.teddy == .avx2 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
-const static_nibble_isa = static_avx2_nibble or switch (builtin.cpu.arch) {
+const static_wasm_nibble = (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) and
+    std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128);
+const static_nibble_isa = static_avx2_nibble or static_wasm_nibble or switch (builtin.cpu.arch) {
     .aarch64 => std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon),
     .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3),
     else => false,
@@ -36,6 +56,8 @@ const runtime_nibble_isa = !static_nibble_isa and builtin.cpu.arch == .x86_64 an
 const has_nibble_isa = static_nibble_isa or runtime_nibble_isa;
 const nibble_isa = if (static_avx2_nibble)
     @import("teddy_avx2.zig")
+else if (static_wasm_nibble)
+    WasmNibbleIsa
 else if (has_nibble_isa) switch (builtin.cpu.arch) {
     .aarch64 => @import("teddy_neon.zig"),
     .x86_64 => @import("teddy_ssse3.zig"),
@@ -43,6 +65,7 @@ else if (has_nibble_isa) switch (builtin.cpu.arch) {
 } else struct {};
 const nibble_lanes: usize = if (has_nibble_isa) nibble_isa.lanes else 16;
 const NibbleVec = @Vector(nibble_lanes, u8);
+const rt_avx2_mod = if (runtime_nibble_isa) @import("teddy_avx2_rt.zig") else struct {};
 
 const sentinel: u32 = 0;
 
@@ -186,6 +209,7 @@ pub const Ac = struct {
     min_len: u32,
     use_anchor: bool,
     use_nibble_skip: bool = false,
+    use_avx2_rt: bool = false,
     start_lo: [16]u8,
     start_hi: [16]u8,
     grouped: ?*GroupedTeddy = null,
@@ -300,7 +324,10 @@ pub const Ac = struct {
 
         outer: while (ls.i < ls.scan_end) {
             if (comptime has_nibble_isa) {
-                const nibble_stride = nibble_lanes * 4;
+                const nibble_stride: usize = if (comptime runtime_nibble_isa)
+                    (if (self.use_avx2_rt) 128 else nibble_lanes * 4)
+                else
+                    nibble_lanes * 4;
                 if (self.use_nibble_skip and ls.state == 0 and best == null and
                     ls.i >= ls.skip_cooldown and ls.i + nibble_stride <= ls.scan_end)
                 {
@@ -314,18 +341,19 @@ pub const Ac = struct {
                         }
                         ls.nul_checked = ls.i;
                     }
-                    const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
-                    const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
                     const before = ls.i;
-                    const skip_res = nibbleSkip(
-                        lo_v,
-                        hi_v,
-                        haystack,
-                        ls.i,
-                        watch_nul,
-                        &ls.nul_checked,
-                        nul_out,
-                    );
+                    const skip_res = if (comptime runtime_nibble_isa) blk: {
+                        if (self.use_avx2_rt) {
+                            break :blk nibbleSkipAvx2Rt(&self.start_lo, &self.start_hi, haystack, ls.i, watch_nul, &ls.nul_checked, nul_out);
+                        }
+                        const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
+                        const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
+                        break :blk nibbleSkip(lo_v, hi_v, haystack, ls.i, watch_nul, &ls.nul_checked, nul_out);
+                    } else blk: {
+                        const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
+                        const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
+                        break :blk nibbleSkip(lo_v, hi_v, haystack, ls.i, watch_nul, &ls.nul_checked, nul_out);
+                    };
                     if (skip_res.nul_hit) return null;
                     ls.i = skip_res.pos;
                     if (ls.i >= ls.scan_end) break :outer;
@@ -793,6 +821,36 @@ pub const Ac = struct {
         return .{ .pos = i };
     }
 
+    noinline fn nibbleSkipAvx2Rt(
+        lo: *const [16]u8,
+        hi: *const [16]u8,
+        haystack: []const u8,
+        start_i: usize,
+        comptime watch_nul: bool,
+        nul_checked: *usize,
+        nul_out: *?usize,
+    ) NibbleSkipResult {
+        if (haystack.len - start_i < 32) return .{ .pos = start_i };
+        const limit = haystack.len - 32;
+        var acc_buf: [32]u8 = undefined;
+        const hit = rt_avx2_mod.skipMissesFp1(watch_nul, haystack.ptr, start_i, limit, lo, hi, &acc_buf);
+        if (watch_nul and hit.pos > nul_checked.*) nul_checked.* = hit.pos;
+        if (hit.pos > limit) return .{ .pos = hit.pos };
+        if (watch_nul and hit.nul_mask != 0) {
+            const z_rel: usize = @ctz(hit.nul_mask);
+            if (hit.acc_mask == 0 or z_rel < @as(usize, @ctz(hit.acc_mask))) {
+                nul_out.* = hit.pos + z_rel;
+                return .{ .pos = hit.pos, .nul_hit = true };
+            }
+        }
+        if (hit.acc_mask != 0) {
+            const pos = hit.pos + @as(usize, @ctz(hit.acc_mask));
+            if (watch_nul and pos > nul_checked.*) nul_checked.* = pos;
+            return .{ .pos = pos };
+        }
+        return .{ .pos = hit.pos };
+    }
+
     noinline fn findAnchored(
         self: *const Ac,
         haystack: []const u8,
@@ -915,14 +973,26 @@ pub const Ac = struct {
 
         while (i < scan_end) {
             if (comptime has_nibble_isa) {
-                const nibble_stride = nibble_lanes * 4;
+                const nibble_stride: usize = if (comptime runtime_nibble_isa)
+                    (if (self.use_avx2_rt) 128 else nibble_lanes * 4)
+                else
+                    nibble_lanes * 4;
                 if (self.use_nibble_skip and state == 0 and
                     i >= skip_cooldown and i + nibble_stride <= scan_end)
                 {
-                    const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
-                    const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
                     const before = i;
-                    const skip_res = nibbleSkip(lo_v, hi_v, haystack, i, false, &dummy_nul_checked, &dummy_nul_out);
+                    const skip_res = if (comptime runtime_nibble_isa) blk: {
+                        if (self.use_avx2_rt) {
+                            break :blk nibbleSkipAvx2Rt(&self.start_lo, &self.start_hi, haystack, i, false, &dummy_nul_checked, &dummy_nul_out);
+                        }
+                        const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
+                        const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
+                        break :blk nibbleSkip(lo_v, hi_v, haystack, i, false, &dummy_nul_checked, &dummy_nul_out);
+                    } else blk: {
+                        const lo_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_lo));
+                        const hi_v: NibbleVec = std.simd.repeat(nibble_lanes, @as(@Vector(16, u8), self.start_hi));
+                        break :blk nibbleSkip(lo_v, hi_v, haystack, i, false, &dummy_nul_checked, &dummy_nul_out);
+                    };
                     i = skip_res.pos;
                     if (i >= scan_end) return null;
                     if (i >= before + nibble_stride) {
@@ -1093,7 +1163,19 @@ pub const Ac = struct {
         var pos = start;
         var nul_checked = start;
 
-        const status: GroupedStatus = if (comptime fp == 3) blk: {
+        const status: GroupedStatus = if (comptime runtime_nibble_isa) blk: {
+            if (self.use_avx2_rt) {
+                break :blk self.scanGroupedAvx2Rt(fp, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, nul_out);
+            }
+            if (comptime fp == 3) {
+                if (gt.key_count > num_group_buckets) {
+                    break :blk self.scanGroupedSimd(fp, true, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
+                } else {
+                    break :blk self.scanGroupedSimd(fp, false, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
+                }
+            }
+            break :blk self.scanGroupedSimd(fp, false, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
+        } else if (comptime fp == 3) blk: {
             if (gt.key_count > num_group_buckets) {
                 break :blk self.scanGroupedSimd(fp, true, mode, end_only, watch_nul, gt, haystack, start, &pos, &nul_checked, &best, &lo_tab, &hi_tab, nul_out);
             } else {
@@ -1139,6 +1221,110 @@ pub const Ac = struct {
         }
         if (comptime end_only) return chosen.end;
         return .{ .start = chosen.start, .end = chosen.end, .pattern_id = chosen.id };
+    }
+
+    fn scanGroupedAvx2Rt(
+        self: *const Ac,
+        comptime fp: u8,
+        comptime mode: matcher.MatchMode,
+        comptime end_only: bool,
+        comptime watch_nul: bool,
+        gt: *const GroupedTeddy,
+        haystack: []const u8,
+        start: usize,
+        pos_ref: *usize,
+        nul_checked_ref: *usize,
+        best_ref: *?Cand,
+        nul_out: *?usize,
+    ) GroupedStatus {
+        const fast_extra: usize = fp - 1;
+        const rt_stride: usize = 32;
+        if (haystack.len < rt_stride + fast_extra) return .cont;
+        const limit = haystack.len - (rt_stride + fast_extra);
+        var pos = pos_ref.*;
+        var nul_checked = nul_checked_ref.*;
+        var local_best = best_ref.*;
+        var acc_bytes: [32]u8 = undefined;
+        defer {
+            pos_ref.* = pos;
+            if (watch_nul) nul_checked_ref.* = nul_checked;
+            best_ref.* = local_best;
+        }
+
+        // Sub-phase 1A: probe fp0 only in 128B-unrolled AVX2 when fp0 bytes are rare.
+        if (local_best == null and gt.fp0_fast_ok) {
+            var fp0_hits: u32 = 0;
+            while (pos <= limit) {
+                const hit = rt_avx2_mod.skipMissesFp1(watch_nul, haystack.ptr, pos, limit, &gt.lo[0], &gt.hi[0], &acc_bytes);
+                if (watch_nul and local_best == null and hit.pos > nul_checked) nul_checked = hit.pos;
+                if (hit.pos > limit) {
+                    pos = hit.pos;
+                    return .cont;
+                }
+                pos = hit.pos;
+                if (hit.acc_mask != 0) {
+                    fp0_hits += 1;
+                    var bits = hit.acc_mask;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const lane: usize = @ctz(bits);
+                        const at = pos + lane;
+                        if (local_best != null and doneGrouped(gt, end_only, local_best, at, mode)) return .done;
+                        var bm = acc_bytes[lane];
+                        const b1 = haystack[at + 1];
+                        bm &= gt.lo[1][b1 & 0x0f] & gt.hi[1][b1 >> 4];
+                        if (comptime fp == 3) {
+                            if (bm != 0) {
+                                const b2 = haystack[at + 2];
+                                bm &= gt.lo[2][b2 & 0x0f] & gt.hi[2][b2 >> 4];
+                            }
+                        }
+                        if (bm != 0) {
+                            if (self.confirmGroupedAt(fp, end_only, gt, haystack, at, start, mode, &local_best, bm)) return .done;
+                        }
+                    }
+                }
+                if (watch_nul and local_best == null) {
+                    if (hit.nul_mask != 0) {
+                        nul_out.* = pos + @as(usize, @ctz(hit.nul_mask));
+                        return .found_nul;
+                    }
+                    nul_checked = pos + rt_stride;
+                }
+                pos += rt_stride;
+                if (local_best != null or fp0_hits >= 4) break;
+            }
+        }
+
+        // Sub-phase 1B + Phase 2: full 2B/3B 128B-unrolled AVX2 with direct `acc_mask` dispatch.
+        while (pos <= limit) {
+            if (local_best != null and doneGrouped(gt, end_only, local_best, pos, mode)) return .done;
+            const hit = if (comptime fp == 3)
+                rt_avx2_mod.skipMissesFp3(watch_nul, haystack.ptr, pos, limit, &gt.lo, &gt.hi, &acc_bytes)
+            else
+                rt_avx2_mod.skipMissesFp2(watch_nul, haystack.ptr, pos, limit, &gt.lo, &gt.hi, &acc_bytes);
+            if (watch_nul and local_best == null and hit.pos > nul_checked) nul_checked = hit.pos;
+            if (hit.pos > limit) {
+                pos = hit.pos;
+                break;
+            }
+            pos = hit.pos;
+            var bits = hit.acc_mask;
+            while (bits != 0) : (bits &= bits - 1) {
+                const lane: usize = @ctz(bits);
+                const at = pos + lane;
+                if (local_best != null and doneGrouped(gt, end_only, local_best, at, mode)) return .done;
+                if (self.confirmGroupedAt(fp, end_only, gt, haystack, at, start, mode, &local_best, acc_bytes[lane])) return .done;
+            }
+            if (watch_nul and local_best == null) {
+                if (hit.nul_mask != 0) {
+                    nul_out.* = pos + @as(usize, @ctz(hit.nul_mask));
+                    return .found_nul;
+                }
+                nul_checked = pos + rt_stride;
+            }
+            pos += rt_stride;
+        }
+        return .cont;
     }
 
     inline fn scanGroupedSimd(
@@ -1634,11 +1820,13 @@ pub fn build(
     // Fast path 2: when a large pattern set collapses into <= 24 unique rarest 3-byte
     // (or <= 12 unique 2-byte) fingerprints, use a grouped SIMD Teddy prefilter with O(1)
     // key/common-window verification and skip building the full AC tables altogether.
+    const rt_feats = if (comptime runtime_nibble_isa) cpuid.detectX86() else cpuid.X86Features{};
+    const rt_avx2 = if (comptime runtime_nibble_isa) rt_feats.avx2 else false;
     if (comptime has_nibble_isa) {
         const grouped_isa_ok = if (comptime static_nibble_isa)
             true
         else if (comptime runtime_nibble_isa)
-            cpuid.detectX86().ssse3
+            rt_feats.ssse3
         else
             false;
         if (grouped_isa_ok and empty_id == null and non_empty_count > 0) {
@@ -1665,6 +1853,7 @@ pub fn build(
                     .min_len = gt.min_tail_len,
                     .use_anchor = false,
                     .use_nibble_skip = false,
+                    .use_avx2_rt = rt_avx2,
                     .start_lo = @splat(0),
                     .start_hi = @splat(0),
                     .grouped = gt,
@@ -2003,7 +2192,7 @@ pub fn build(
     const isa_ok = if (comptime static_nibble_isa)
         true
     else if (comptime runtime_nibble_isa)
-        cpuid.detectX86().ssse3
+        rt_feats.ssse3
     else
         false;
     const use_nibble_skip = isa_ok and nibble_pass <= 160;
@@ -2030,6 +2219,7 @@ pub fn build(
         .min_len = anchor.min_len,
         .use_anchor = false,
         .use_nibble_skip = use_nibble_skip,
+        .use_avx2_rt = rt_avx2,
         .start_lo = start_lo,
         .start_hi = start_hi,
         .allocator = allocator,

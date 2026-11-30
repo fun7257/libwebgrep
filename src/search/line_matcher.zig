@@ -1030,15 +1030,15 @@ inline fn eqlPatSlice(a: []const u8, b: []const u8, comptime ci: bool) bool {
     return std.mem.eql(u8, a, b);
 }
 
-inline fn vecEqPatByte(v: @Vector(16, u8), b: u8, comptime ci: bool) @Vector(16, bool) {
+inline fn vecEqPatByte(comptime W: comptime_int, v: @Vector(W, u8), b: u8, comptime ci: bool) @Vector(W, bool) {
     if (comptime ci) {
         if (std.ascii.isAlphabetic(b)) {
-            const lower: @Vector(16, u8) = @splat(std.ascii.toLower(b));
-            const mask20: @Vector(16, u8) = @splat(0x20);
+            const lower: @Vector(W, u8) = @splat(std.ascii.toLower(b));
+            const mask20: @Vector(W, u8) = @splat(0x20);
             return (v | mask20) == lower;
         }
     }
-    const target: @Vector(16, u8) = @splat(b);
+    const target: @Vector(W, u8) = @splat(b);
     return v == target;
 }
 
@@ -1051,7 +1051,8 @@ fn countWholeLineShortSimd(
     pat: []const u8,
     saw_nul: *bool,
 ) u64 {
-    const Vec = @Vector(16, u8);
+    const W = memchr.native_width;
+    const Vec = @Vector(W, u8);
     const nl_vec: Vec = @splat('\n');
     const cr_vec: Vec = @splat('\r');
     const zero_vec: Vec = @splat(0);
@@ -1060,7 +1061,7 @@ fn countWholeLineShortSimd(
     const n = slice.len;
     if (n < pat_len) {
         if (comptime watch_nul) {
-            if (memchr.find(memchr.native_width, slice, 0, 0) != null) saw_nul.* = true;
+            if (memchr.find(W, slice, 0, 0) != null) saw_nul.* = true;
         }
         return 0;
     }
@@ -1081,27 +1082,27 @@ fn countWholeLineShortSimd(
     var i: usize = 0;
     var nul_acc: Vec = @splat(0);
 
-    if (n >= 16 + need_extra - 1) {
-        const simd_limit = n - (16 + need_extra - 1);
+    if (n >= W + need_extra - 1) {
+        const simd_limit = n - (W + need_extra - 1);
         while (i <= simd_limit) {
             var acc: Vec = @splat(0);
             var iters: usize = 0;
             while (iters < 255 and i <= simd_limit) : ({
                 iters += 1;
-                i += 16;
+                i += W;
             }) {
-                const v0: Vec = slice[i..][0..16].*;
+                const v0: Vec = slice[i..][0..W].*;
                 if (comptime watch_nul) {
                     nul_acc |= @as(Vec, @intFromBool(v0 == zero_vec));
                 }
                 var m = (v0 == nl_vec);
                 inline for (0..pat_len) |k| {
-                    const vk: Vec = slice[i + 1 + k ..][0..16].*;
-                    m = m & vecEqPatByte(vk, pat[k], ci);
+                    const vk: Vec = slice[i + 1 + k ..][0..W].*;
+                    m = m & vecEqPatByte(W, vk, pat[k], ci);
                 }
-                const vend: Vec = slice[i + 1 + pat_len ..][0..16].*;
+                const vend: Vec = slice[i + 1 + pat_len ..][0..W].*;
                 if (comptime strip_cr) {
-                    const vend1: Vec = slice[i + 2 + pat_len ..][0..16].*;
+                    const vend1: Vec = slice[i + 2 + pat_len ..][0..W].*;
                     const end_ok = (vend == nl_vec) | ((vend == cr_vec) & (vend1 == nl_vec));
                     m = m & end_ok;
                 } else {
@@ -1115,12 +1116,12 @@ fn countWholeLineShortSimd(
                     return 0;
                 }
             }
-            total += @reduce(.Add, @as(@Vector(16, u32), acc));
+            total += @reduce(.Add, @as(@Vector(W, u32), acc));
         }
     }
 
     if (comptime watch_nul) {
-        if (memchr.find(memchr.native_width, slice, i, 0) != null) {
+        if (memchr.find(W, slice, i, 0) != null) {
             saw_nul.* = true;
             return 0;
         }

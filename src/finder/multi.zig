@@ -5,7 +5,7 @@
 //! Otherwise, when Teddy is enabled, there are at most 32 patterns, and none are empty, uses Teddy.
 //! All remaining cases use Aho-Corasick, which still applies a single-byte SIMD prefilter when
 //! anchor bytes fit within 16 distinct values.
-//! Teddy is selected via `-Dteddy` (defaults to `neon` on aarch64 and `off` on other architectures).
+//! Teddy is selected via `-Dteddy` (defaults to `neon` on aarch64, static `avx2`/`ssse3` or `runtime` dispatch on x86_64, and `off` on other architectures).
 //!
 //! Smart case is evaluated per pattern: a pattern ignores case only if it contains no uppercase letters.
 //! When patterns disagree on case sensitivity, search falls back to a scalar scan; when they agree,

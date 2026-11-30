@@ -6,7 +6,6 @@
 //! The loop exits SIMD only when both bytes hit together. Even if individual bytes are common,
 //! as long as their relative offset does not match, execution stays entirely within vector instructions.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const ascii = @import("ascii.zig");
 const memchr = @import("memchr.zig");
@@ -279,6 +278,7 @@ pub const PackedPair = struct {
         guard: *Guard,
         nul_out: *?usize,
     ) ?usize {
+        @setEvalBranchQuota(10_000);
         const max_index = @max(@max(self.anchor_index, self.other_index), @max(self.third_index, self.fourth_index));
         const cover_index = @min(self.anchor_index, self.other_index);
         // When the minimum anchor offset is non-zero, SIMD loads do not cover the leading bytes after `start`.
@@ -290,39 +290,27 @@ pub const PackedPair = struct {
         var previous = start;
 
         // Probe a single `width`-byte vector at `origin = start` before entering the 4-vector (128B) unrolled loop.
-        // Dense hits in the first 32 bytes resolve in 2 vector loads + inline confirm instead of preloading 8 vectors.
+        // Dense hits in the first `width` bytes resolve in 2 vector loads + inline confirm instead of preloading 8 vectors.
         if (origin <= last and origin + max_index + width <= haystack.len) {
             const first_mask = hotMask(self, width, haystack, origin, a_fold, o_fold, watch_nul);
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const bits: MaskInt = @bitCast(first_mask);
-                if (bits != 0) {
-                    if (!watched and self.pattern.len <= owns_search_max_len) {
-                        switch (confirmBitsInline(self, width, haystack, origin, last, bits, cover_index, fold, watch_nul, nul_out)) {
-                            .match => |at| return at,
-                            .nul => return null,
-                            .none => {},
-                        }
-                    } else {
-                        const rel = @call(
-                            .never_inline,
-                            takeHitMask,
-                            .{ self, width, haystack, origin, last, bits, &previous, fold, watched, watch_nul, guard, nul_out },
-                        );
-                        if (watch_nul and nul_out.* != null) return null;
-                        if (rel) |found| return origin + found;
-                        if (watched and guard.gave_up) return null;
+            const bits = memchr.laneMask(width, first_mask);
+            if (bits != 0) {
+                if (!watched and self.pattern.len <= owns_search_max_len) {
+                    switch (confirmBitsInline(self, width, haystack, origin, last, bits, cover_index, fold, watch_nul, nul_out)) {
+                        .match => |at| return at,
+                        .nul => return null,
+                        .none => {},
                     }
+                } else {
+                    const rel = @call(
+                        .never_inline,
+                        takeHitMask,
+                        .{ self, width, haystack, origin, last, bits, &previous, fold, watched, watch_nul, guard, nul_out },
+                    );
+                    if (watch_nul and nul_out.* != null) return null;
+                    if (rel) |found| return origin + found;
+                    if (watched and guard.gave_up) return null;
                 }
-            } else if (@reduce(.Or, first_mask)) {
-                const rel = @call(
-                    .never_inline,
-                    takeHit,
-                    .{ self, width, haystack, origin, last, &previous, fold, watched, watch_nul, guard, nul_out },
-                );
-                if (watch_nul and nul_out.* != null) return null;
-                if (rel) |found| return origin + found;
-                if (watched and guard.gave_up) return null;
             }
             origin += width;
         }
@@ -336,16 +324,9 @@ pub const PackedPair = struct {
             }
             if (@reduce(.Or, (masks[0] | masks[1]) | (masks[2] | masks[3]))) {
                 @branchHint(.unlikely);
-                if (comptime builtin.cpu.arch.endian() == .little) {
-                    const MaskInt = @Int(.unsigned, width);
-                    const bit_arr = [4]MaskInt{
-                        @bitCast(masks[0]),
-                        @bitCast(masks[1]),
-                        @bitCast(masks[2]),
-                        @bitCast(masks[3]),
-                    };
-                    for (bit_arr, 0..) |bits, k| {
-                        if (bits == 0) continue;
+                inline for (0..4) |k| {
+                    const bits = memchr.laneMask(width, masks[k]);
+                    if (bits != 0) {
                         const at_origin = origin + k * width;
                         if (!watched and self.pattern.len <= owns_search_max_len) {
                             switch (confirmBitsInline(self, width, haystack, at_origin, last, bits, cover_index, fold, watch_nul, nul_out)) {
@@ -364,62 +345,35 @@ pub const PackedPair = struct {
                             if (watched and guard.gave_up) return null;
                         }
                     }
-                } else {
-                    inline for (0..4) |k| {
-                        if (@reduce(.Or, masks[k])) {
-                            const at = origin + k * width;
-                            const rel = @call(
-                                .never_inline,
-                                takeHit,
-                                .{ self, width, haystack, at, last, &previous, fold, watched, watch_nul, guard, nul_out },
-                            );
-                            if (watch_nul and nul_out.* != null) return null;
-                            if (rel) |found| return at + found;
-                            if (watched and guard.gave_up) return null;
-                        }
-                    }
                 }
             }
             origin += stride;
         }
         while (origin <= last and origin + max_index + width <= haystack.len) {
             const vec_mask = hotMask(self, width, haystack, origin, a_fold, o_fold, watch_nul);
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const bits: MaskInt = @bitCast(vec_mask);
-                if (bits != 0) {
-                    @branchHint(.unlikely);
-                    if (!watched and self.pattern.len <= owns_search_max_len) {
-                        switch (confirmBitsInline(self, width, haystack, origin, last, bits, cover_index, fold, watch_nul, nul_out)) {
-                            .match => |at| return at,
-                            .nul => return null,
-                            .none => {},
-                        }
-                    } else {
-                        const rel = @call(
-                            .never_inline,
-                            takeHitMask,
-                            .{ self, width, haystack, origin, last, bits, &previous, fold, watched, watch_nul, guard, nul_out },
-                        );
-                        if (watch_nul and nul_out.* != null) return null;
-                        if (rel) |found| return origin + found;
-                        if (watched and guard.gave_up) return null;
-                    }
-                }
-            } else if (@reduce(.Or, vec_mask)) {
+            const bits = memchr.laneMask(width, vec_mask);
+            if (bits != 0) {
                 @branchHint(.unlikely);
-                const rel = @call(
-                    .never_inline,
-                    takeHit,
-                    .{ self, width, haystack, origin, last, &previous, fold, watched, watch_nul, guard, nul_out },
-                );
-                if (watch_nul and nul_out.* != null) return null;
-                if (rel) |found| return origin + found;
-                if (watched and guard.gave_up) return null;
+                if (!watched and self.pattern.len <= owns_search_max_len) {
+                    switch (confirmBitsInline(self, width, haystack, origin, last, bits, cover_index, fold, watch_nul, nul_out)) {
+                        .match => |at| return at,
+                        .nul => return null,
+                        .none => {},
+                    }
+                } else {
+                    const rel = @call(
+                        .never_inline,
+                        takeHitMask,
+                        .{ self, width, haystack, origin, last, bits, &previous, fold, watched, watch_nul, guard, nul_out },
+                    );
+                    if (watch_nul and nul_out.* != null) return null;
+                    if (rel) |found| return origin + found;
+                    if (watched and guard.gave_up) return null;
+                }
             }
             origin += width;
         }
-        const tail_hit = scalarFrom(self, haystack, origin, last, &previous, fold, watched, guard);
+        const tail_hit = scalarFrom(self, width, haystack, origin, last, &previous, fold, watched, guard);
         if (watch_nul) {
             const from = @min(haystack.len, origin + cover_index);
             const nul_limit = if (tail_hit) |pos| @min(haystack.len, @max(from, pos + self.pattern.len)) else haystack.len;
@@ -525,12 +479,77 @@ pub const MaskedPair = struct {
     }
 
     pub inline fn confirmAt(self: *const MaskedPair, haystack: []const u8, origin: usize) bool {
+        return self.confirmAtWidth(memchr.native_width, haystack, origin);
+    }
+
+    inline fn confirmAtWidth(self: *const MaskedPair, comptime width: comptime_int, haystack: []const u8, origin: usize) bool {
         const m: usize = self.len;
-        const window = haystack[origin..][0..m];
-        for (0..m) |k| {
-            if ((window[k] | self.masks[k]) != self.values[k]) return false;
+        const win = haystack[origin..][0..m];
+        const vals = &self.values;
+        const msks = &self.masks;
+        if (comptime width >= 32) {
+            if (m >= 32) {
+                const V32 = @Vector(32, u8);
+                const w0: V32 = win[0..32].*;
+                const m0: V32 = msks[0..32].*;
+                const v0: V32 = vals[0..32].*;
+                const w1: V32 = win[m - 32 ..][0..32].*;
+                const m1: V32 = msks[m - 32 ..][0..32].*;
+                const v1: V32 = vals[m - 32 ..][0..32].*;
+                return @reduce(.Or, ((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+            }
         }
-        return true;
+        if (m >= 16) {
+            const V16 = @Vector(16, u8);
+            if (m <= 32) {
+                const w0: V16 = win[0..16].*;
+                const m0: V16 = msks[0..16].*;
+                const v0: V16 = vals[0..16].*;
+                const w1: V16 = win[m - 16 ..][0..16].*;
+                const m1: V16 = msks[m - 16 ..][0..16].*;
+                const v1: V16 = vals[m - 16 ..][0..16].*;
+                return @reduce(.Or, ((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+            }
+            const w0: V16 = win[0..16].*;
+            const m0: V16 = msks[0..16].*;
+            const v0: V16 = vals[0..16].*;
+            const w1: V16 = win[16..32].*;
+            const m1: V16 = msks[16..32].*;
+            const v1: V16 = vals[16..32].*;
+            const w2: V16 = win[m - 32 ..][0..16].*;
+            const m2: V16 = msks[m - 32 ..][0..16].*;
+            const v2: V16 = vals[m - 32 ..][0..16].*;
+            const w3: V16 = win[m - 16 ..][0..16].*;
+            const m3: V16 = msks[m - 16 ..][0..16].*;
+            const v3: V16 = vals[m - 16 ..][0..16].*;
+            const d = (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) | (((w2 | m2) ^ v2) | ((w3 | m3) ^ v3));
+            return @reduce(.Or, d) == 0;
+        }
+        if (m >= 8) {
+            const w0: u64 = @bitCast(win[0..8].*);
+            const m0: u64 = @bitCast(msks[0..8].*);
+            const v0: u64 = @bitCast(vals[0..8].*);
+            const w1: u64 = @bitCast(win[m - 8 ..][0..8].*);
+            const m1: u64 = @bitCast(msks[m - 8 ..][0..8].*);
+            const v1: u64 = @bitCast(vals[m - 8 ..][0..8].*);
+            return (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+        }
+        if (m >= 4) {
+            const w0: u32 = @bitCast(win[0..4].*);
+            const m0: u32 = @bitCast(msks[0..4].*);
+            const v0: u32 = @bitCast(vals[0..4].*);
+            const w1: u32 = @bitCast(win[m - 4 ..][0..4].*);
+            const m1: u32 = @bitCast(msks[m - 4 ..][0..4].*);
+            const v1: u32 = @bitCast(vals[m - 4 ..][0..4].*);
+            return (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+        }
+        const w0: u16 = @bitCast(win[0..2].*);
+        const m0: u16 = @bitCast(msks[0..2].*);
+        const v0: u16 = @bitCast(vals[0..2].*);
+        const w1: u16 = @bitCast(win[m - 2 ..][0..2].*);
+        const m1: u16 = @bitCast(msks[m - 2 ..][0..2].*);
+        const v1: u16 = @bitCast(vals[m - 2 ..][0..2].*);
+        return (((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
     }
 
     pub fn find(self: *const MaskedPair, comptime width: comptime_int, haystack: []const u8, start: usize) ?usize {
@@ -703,58 +722,26 @@ pub const MaskedPair = struct {
                 maskedByteVec(width, b4, self.fourth_val, self.fourth_mask, true);
         }
 
-        if (comptime builtin.cpu.arch.endian() == .little) {
-            const MaskInt = @Int(.unsigned, width);
-            var mask: MaskInt = @bitCast(hits);
-            while (mask != 0) : (mask &= mask - 1) {
-                const rel: usize = @ctz(mask);
-                const at = origin + rel;
-                if (at > last) continue;
-                if (self.confirmAt(haystack, at)) {
-                    if (watch_nul) {
-                        const check_start = @min(haystack.len, origin + cover_index);
-                        const check_end = @min(haystack.len, @max(check_start, at + self.len));
-                        if (noteNul(haystack[check_start..check_end], check_start, nul_out)) return null;
-                    }
-                    return rel;
+        var mask = memchr.laneMask(width, hits);
+        while (mask != 0) : (mask = memchr.clearFirstMaskLane(width, mask)) {
+            const rel = memchr.firstMaskLane(width, mask);
+            const at = origin + rel;
+            if (at > last) break;
+            if (self.confirmAtWidth(width, haystack, at)) {
+                if (watch_nul) {
+                    const check_start = @min(haystack.len, origin + cover_index);
+                    const check_end = @min(haystack.len, @max(check_start, at + self.len));
+                    if (noteNul(haystack[check_start..check_end], check_start, nul_out)) return null;
                 }
-            }
-        } else {
-            const Index = std.simd.VectorIndex(@TypeOf(hits));
-            const indices = comptime std.simd.iota(Index, width);
-            while (std.simd.firstTrue(hits)) |rel| {
-                hits = @select(
-                    bool,
-                    indices == @as(@Vector(width, Index), @splat(rel)),
-                    @as(@Vector(width, bool), @splat(false)),
-                    hits,
-                );
-                const at = origin + @as(usize, rel);
-                if (at > last) continue;
-                if (self.confirmAt(haystack, at)) {
-                    if (watch_nul) {
-                        const check_start = @min(haystack.len, origin + cover_index);
-                        const check_end = @min(haystack.len, @max(check_start, at + self.len));
-                        if (noteNul(haystack[check_start..check_end], check_start, nul_out)) return null;
-                    }
-                    return @as(usize, rel);
-                }
+                return rel;
             }
         }
 
         if (watch_nul) {
             const block: @Vector(width, u8) = haystack[origin + cover_index ..][0..width].*;
             const zeros = block == @as(@Vector(width, u8), @splat(0));
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const zmask: MaskInt = @bitCast(zeros);
-                if (zmask != 0) {
-                    nul_out.* = origin + cover_index + @as(usize, @ctz(zmask));
-                    return null;
-                }
-            } else if (@reduce(.Or, zeros)) {
-                const zrel = std.simd.firstTrue(zeros).?;
-                nul_out.* = origin + cover_index + @as(usize, zrel);
+            if (memchr.firstTrueLane(width, zeros)) |zrel| {
+                nul_out.* = origin + cover_index + zrel;
                 return null;
             }
         }
@@ -774,27 +761,25 @@ inline fn confirmBitsInline(
     haystack: []const u8,
     at_origin: usize,
     last: usize,
-    bits: @Int(.unsigned, width),
+    bits: memchr.LaneMask(width),
     cover_index: usize,
     comptime fold: bool,
     comptime watch_nul: bool,
     nul_out: *?usize,
 ) InlineHit {
-    const MaskInt = @Int(.unsigned, width);
     var m_bits = bits;
-    while (m_bits != 0) : (m_bits &= m_bits - 1) {
-        const rel: usize = @ctz(m_bits);
+    while (m_bits != 0) : (m_bits = memchr.clearFirstMaskLane(width, m_bits)) {
+        const rel = memchr.firstMaskLane(width, m_bits);
         const at = at_origin + rel;
         if (at > last) break;
-        if (confirmFast(self, haystack, at, fold)) {
+        if (confirmFast(self, width, haystack, at, fold)) {
             if (watch_nul) {
                 const check_start = at_origin + cover_index;
                 const check_end = at + self.pattern.len;
                 const cover: @Vector(width, u8) = haystack[check_start..][0..width].*;
-                const zmask: MaskInt = @bitCast(cover == @as(@Vector(width, u8), @splat(0)));
-                if (zmask != 0) {
+                if (memchr.firstTrueLane(width, cover == @as(@Vector(width, u8), @splat(0)))) |zrel| {
                     @branchHint(.cold);
-                    const zpos = check_start + @as(usize, @ctz(zmask));
+                    const zpos = check_start + zrel;
                     if (zpos < check_end) {
                         nul_out.* = zpos;
                         return .nul;
@@ -813,23 +798,31 @@ inline fn confirmBitsInline(
     if (watch_nul) {
         const check_start = at_origin + cover_index;
         const cover: @Vector(width, u8) = haystack[check_start..][0..width].*;
-        const zmask: MaskInt = @bitCast(cover == @as(@Vector(width, u8), @splat(0)));
-        if (zmask != 0) {
+        if (memchr.firstTrueLane(width, cover == @as(@Vector(width, u8), @splat(0)))) |zrel| {
             @branchHint(.cold);
-            nul_out.* = check_start + @as(usize, @ctz(zmask));
+            nul_out.* = check_start + zrel;
             return .nul;
         }
     }
     return .none;
 }
 
-inline fn confirmFastFold(self: *const PackedPair, haystack: []const u8, origin: usize) bool {
+inline fn confirmFastFold(self: *const PackedPair, comptime width: comptime_int, haystack: []const u8, origin: usize) bool {
     const pat = self.pattern;
     const m = pat.len;
     const win = haystack[origin..][0..m];
     if (m <= owns_search_max_len) {
         const lower = &self.pat_lower;
         const mask = &self.pat_mask;
+        if (comptime width >= 32) {
+            if (m == 32) {
+                const V32 = @Vector(32, u8);
+                const w0: V32 = win[0..32].*;
+                const m0: V32 = mask[0..32].*;
+                const l0: V32 = lower[0..32].*;
+                return @reduce(.Or, (w0 | m0) ^ l0) == 0;
+            }
+        }
         if (m >= 16) {
             const V16 = @Vector(16, u8);
             const w0: V16 = win[0..16].*;
@@ -872,11 +865,22 @@ inline fn confirmFastFold(self: *const PackedPair, haystack: []const u8, origin:
     return std.ascii.eqlIgnoreCase(pat, win);
 }
 
-inline fn confirmFast(self: *const PackedPair, haystack: []const u8, origin: usize, comptime fold: bool) bool {
-    if (fold) return confirmFastFold(self, haystack, origin);
+inline fn confirmFast(self: *const PackedPair, comptime width: comptime_int, haystack: []const u8, origin: usize, comptime fold: bool) bool {
+    if (fold) return confirmFastFold(self, width, haystack, origin);
     const pat = self.pattern;
     const m = pat.len;
     const win = haystack[origin..][0..m];
+    if (comptime width >= 32) {
+        if (m >= 32 and m <= 64) {
+            const V32 = @Vector(32, u8);
+            const a0: V32 = pat[0..32].*;
+            const b0: V32 = win[0..32].*;
+            if (m == 32) return @reduce(.Or, a0 ^ b0) == 0;
+            const a1: V32 = pat[m - 32 ..][0..32].*;
+            const b1: V32 = win[m - 32 ..][0..32].*;
+            return @reduce(.Or, (a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+    }
     if (m <= owns_search_max_len) {
         if (m >= 16) {
             const V16 = @Vector(16, u8);
@@ -950,7 +954,7 @@ fn noteNul(haystack: []const u8, base: usize, nul_out: *?usize) bool {
     return true;
 }
 
-/// Little-endian out-of-line verification path consuming the already-computed `MaskInt` bitmask
+/// Out-of-line verification path consuming the already-computed `memchr.LaneMask(width)`
 /// instead of reloading `left`/`right` (and avoiding `b3`/`b4` loads for short patterns).
 fn takeHitMask(
     self: *const PackedPair,
@@ -958,7 +962,7 @@ fn takeHitMask(
     haystack: []const u8,
     origin: usize,
     last: usize,
-    raw_mask: @Int(.unsigned, width),
+    raw_mask: memchr.LaneMask(width),
     previous: *usize,
     comptime fold: bool,
     comptime watched: bool,
@@ -966,9 +970,8 @@ fn takeHitMask(
     guard: *Guard,
     nul_out: *?usize,
 ) ?usize {
-    const MaskInt = @Int(.unsigned, width);
     const cover_index = @min(self.anchor_index, self.other_index);
-    var mask: MaskInt = raw_mask;
+    var mask = raw_mask;
     if (watch_nul and watched) {
         // When both guard accounting and NUL watching are active, separate true pair hits from NUL bits
         // so NUL-only positions are never counted as prefilter false positives.
@@ -980,20 +983,20 @@ fn takeHitMask(
             const b4: @Vector(width, u8) = haystack[origin + self.fourth_index ..][0..width].*;
             hits = hits & byteMask(width, b3, self.third, fold) & byteMask(width, b4, self.fourth, fold);
         }
-        mask = @bitCast(hits);
+        mask = memchr.laneMask(width, hits);
     } else if (!watch_nul and (watched or self.pattern.len > owns_search_max_len) and self.pattern.len >= 4) {
         // Long patterns refine the precomputed 2-byte mask with third & fourth rare bytes without reloading anchor/other.
         const b3: @Vector(width, u8) = haystack[origin + self.third_index ..][0..width].*;
         const b4: @Vector(width, u8) = haystack[origin + self.fourth_index ..][0..width].*;
-        const extra: MaskInt = @bitCast(byteMask(width, b3, self.third, fold) & byteMask(width, b4, self.fourth, fold));
+        const extra = memchr.laneMask(width, byteMask(width, b3, self.third, fold) & byteMask(width, b4, self.fourth, fold));
         mask &= extra;
     }
 
-    while (mask != 0) : (mask &= mask - 1) {
-        const rel: usize = @ctz(mask);
+    while (mask != 0) : (mask = memchr.clearFirstMaskLane(width, mask)) {
+        const rel = memchr.firstMaskLane(width, mask);
         const at = origin + rel;
         if (at > last) break;
-        if (confirmFast(self, haystack, at, fold)) {
+        if (confirmFast(self, width, haystack, at, fold)) {
             if (watch_nul) {
                 const check_start = @min(haystack.len, origin + cover_index);
                 const check_end = @min(haystack.len, @max(check_start, at + self.pattern.len));
@@ -1007,10 +1010,8 @@ fn takeHitMask(
         if (guard.gave_up) {
             if (watch_nul) {
                 const block: @Vector(width, u8) = haystack[origin + cover_index ..][0..width].*;
-                const zeros = block == @as(@Vector(width, u8), @splat(0));
-                const zmask: MaskInt = @bitCast(zeros);
-                if (zmask != 0) {
-                    nul_out.* = origin + cover_index + @as(usize, @ctz(zmask));
+                if (memchr.firstTrueLane(width, block == @as(@Vector(width, u8), @splat(0)))) |zrel| {
+                    nul_out.* = origin + cover_index + zrel;
                 }
             }
             return null;
@@ -1019,81 +1020,8 @@ fn takeHitMask(
 
     if (watch_nul) {
         const block: @Vector(width, u8) = haystack[origin + cover_index ..][0..width].*;
-        const zeros = block == @as(@Vector(width, u8), @splat(0));
-        const zmask: MaskInt = @bitCast(zeros);
-        if (zmask != 0) {
-            nul_out.* = origin + cover_index + @as(usize, @ctz(zmask));
-            return null;
-        }
-    }
-    return null;
-}
-
-/// Returns the match start relative to `origin`. Outlined fallback for big-endian targets.
-fn takeHit(
-    self: *const PackedPair,
-    comptime width: comptime_int,
-    haystack: []const u8,
-    origin: usize,
-    last: usize,
-    previous: *usize,
-    comptime fold: bool,
-    comptime watched: bool,
-    comptime watch_nul: bool,
-    guard: *Guard,
-    nul_out: *?usize,
-) ?usize {
-    const cover_index = @min(self.anchor_index, self.other_index);
-    const left: @Vector(width, u8) = haystack[origin + self.anchor_index ..][0..width].*;
-    const right: @Vector(width, u8) = haystack[origin + self.other_index ..][0..width].*;
-    var hits = byteMask(width, left, self.anchor, fold) & byteMask(width, right, self.other, fold);
-    if (self.pattern.len >= 4) {
-        const b3: @Vector(width, u8) = haystack[origin + self.third_index ..][0..width].*;
-        const b4: @Vector(width, u8) = haystack[origin + self.fourth_index ..][0..width].*;
-        hits = hits & byteMask(width, b3, self.third, fold) & byteMask(width, b4, self.fourth, fold);
-    }
-
-    const Index = std.simd.VectorIndex(@TypeOf(hits));
-    const indices = comptime std.simd.iota(Index, width);
-    while (std.simd.firstTrue(hits)) |rel| {
-        hits = @select(
-            bool,
-            indices == @as(@Vector(width, Index), @splat(rel)),
-            @as(@Vector(width, bool), @splat(false)),
-            hits,
-        );
-        const at = origin + @as(usize, rel);
-        if (at > last) continue;
-        if (confirmFast(self, haystack, at, fold)) {
-            if (watch_nul) {
-                const check_start = @min(haystack.len, origin + cover_index);
-                const check_end = @min(haystack.len, @max(check_start, at + self.pattern.len));
-                if (noteNul(haystack[check_start..check_end], check_start, nul_out)) return null;
-            }
-            return @as(usize, rel);
-        }
-        if (!watched) continue;
-        guard.noteMiss(at, previous.*);
-        previous.* = at + 1;
-        if (guard.gave_up) {
-            if (watch_nul) {
-                const block: @Vector(width, u8) = haystack[origin + cover_index ..][0..width].*;
-                const zeros = block == @as(@Vector(width, u8), @splat(0));
-                if (@reduce(.Or, zeros)) {
-                    const zrel = std.simd.firstTrue(zeros).?;
-                    nul_out.* = origin + cover_index + @as(usize, zrel);
-                }
-            }
-            return null;
-        }
-    }
-
-    if (watch_nul) {
-        const block: @Vector(width, u8) = haystack[origin + cover_index ..][0..width].*;
-        const zeros = block == @as(@Vector(width, u8), @splat(0));
-        if (@reduce(.Or, zeros)) {
-            const zrel = std.simd.firstTrue(zeros).?;
-            nul_out.* = origin + cover_index + @as(usize, zrel);
+        if (memchr.firstTrueLane(width, block == @as(@Vector(width, u8), @splat(0)))) |zrel| {
+            nul_out.* = origin + cover_index + zrel;
             return null;
         }
     }
@@ -1102,6 +1030,7 @@ fn takeHit(
 
 inline fn scalarFrom(
     self: *const PackedPair,
+    comptime width: comptime_int,
     haystack: []const u8,
     origin: usize,
     last: usize,
@@ -1116,7 +1045,7 @@ inline fn scalarFrom(
         const other_byte = haystack[i + self.other_index];
         if (!ascii.eq(anchor_byte, self.anchor, fold)) continue;
         if (!ascii.eq(other_byte, self.other, fold)) continue;
-        if (confirmFast(self, haystack, i, fold)) return i;
+        if (confirmFast(self, width, haystack, i, fold)) return i;
         if (!watched) continue;
         guard.noteMiss(i, previous.*);
         previous.* = i + 1;

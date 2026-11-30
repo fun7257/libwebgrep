@@ -9,7 +9,6 @@
 //!      haystack byte span rather than `pattern.len`.
 //! [HotPath] `findFolded` -> `findNextLead` (`memchr.find` / `findEither` / `findAny`) -> `matchFoldedPrefix`.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const memchr = @import("memchr.zig");
 const case_table = @import("../tables/unicode_case_table.zig");
@@ -590,12 +589,34 @@ pub const UnicodeFixedMatcher = struct {
     }
 
     pub inline fn confirmAt(self: *const UnicodeFixedMatcher, haystack: []const u8, origin: usize) bool {
+        return self.confirmAtWidth(memchr.native_width, haystack, origin);
+    }
+
+    inline fn confirmAtWidth(
+        self: *const UnicodeFixedMatcher,
+        comptime width: comptime_int,
+        haystack: []const u8,
+        origin: usize,
+    ) bool {
         const m: usize = self.len;
         const win = haystack[origin..][0..m];
         const vals = &self.values;
         const msks = &self.masks;
 
         const mask_ok: bool = blk: {
+            if (comptime width >= 32) {
+                if (m >= 32) {
+                    const V32 = @Vector(32, u8);
+                    const w0: V32 = win[0..32].*;
+                    const m0: V32 = msks[0..32].*;
+                    const v0: V32 = vals[0..32].*;
+                    if (m == 32) break :blk @reduce(.Or, (w0 | m0) ^ v0) == 0;
+                    const w1: V32 = win[m - 32 ..][0..32].*;
+                    const m1: V32 = msks[m - 32 ..][0..32].*;
+                    const v1: V32 = vals[m - 32 ..][0..32].*;
+                    break :blk @reduce(.Or, ((w0 | m0) ^ v0) | ((w1 | m1) ^ v1)) == 0;
+                }
+            }
             if (m >= 16) {
                 const V16 = @Vector(16, u8);
                 if (m <= 32) {
@@ -746,127 +767,27 @@ pub const UnicodeFixedMatcher = struct {
         const cover = if (self.anchor_index <= self.other_index) left else right;
         const zeros_bool = if (watch_nul) (cover == @as(V, @splat(0))) else @as(@Vector(width, bool), @splat(false));
 
-        if (comptime width == 16 and builtin.cpu.arch.endian() == .little) {
-            const hits_u8: V = @select(u8, hits_bool, @as(V, @splat(0xFF)), @as(V, @splat(0)));
-            const halves: [2]u64 = @bitCast(hits_u8);
-            if ((halves[0] | halves[1]) != 0) {
-                inline for (0..2) |half_idx| {
-                    var word: u64 = halves[half_idx];
-                    while (word != 0) {
-                        const lane: usize = @as(usize, @ctz(word)) >> 3;
-                        word &= ~(@as(u64, 0xFF) << @intCast(lane * 8));
-                        const rel = half_idx * 8 + lane;
-                        const at = origin + rel;
-                        if (at > last) break;
-                        if (self.confirmAt(haystack, at)) {
-                            if (watch_nul) {
-                                const check_start = origin + cover_index;
-                                const check_end = at + self.len;
-                                const z_u8: V = @select(u8, zeros_bool, @as(V, @splat(0xFF)), @as(V, @splat(0)));
-                                const zh: [2]u64 = @bitCast(z_u8);
-                                if ((zh[0] | zh[1]) != 0) {
-                                    @branchHint(.cold);
-                                    const zrel: usize = if (zh[0] != 0)
-                                        @as(usize, @ctz(zh[0])) >> 3
-                                    else
-                                        8 + (@as(usize, @ctz(zh[1])) >> 3);
-                                    const zpos = check_start + zrel;
-                                    if (zpos < check_end) {
-                                        nul_out.* = zpos;
-                                        return .nul;
-                                    }
-                                }
-                                if (self.can_match_nul and check_end > check_start + width) {
-                                    @branchHint(.cold);
-                                    if (memchr.find(width, haystack[0..check_end], check_start + width, 0)) |z| {
-                                        nul_out.* = z;
-                                        return .nul;
-                                    }
-                                }
-                            }
-                            return .{ .match = at };
-                        }
-                    }
-                }
-            }
-            if (watch_nul) {
-                const z_u8: V = @select(u8, zeros_bool, @as(V, @splat(0xFF)), @as(V, @splat(0)));
-                const zh: [2]u64 = @bitCast(z_u8);
-                if ((zh[0] | zh[1]) != 0) {
-                    @branchHint(.cold);
-                    const zrel: usize = if (zh[0] != 0)
-                        @as(usize, @ctz(zh[0])) >> 3
-                    else
-                        8 + (@as(usize, @ctz(zh[1])) >> 3);
-                    nul_out.* = origin + cover_index + zrel;
-                    return .nul;
-                }
-            }
-            return .none;
-        }
-
-        const MaskInt = @Int(.unsigned, width);
-        if (comptime builtin.cpu.arch.endian() == .little) {
-            var bits: MaskInt = @bitCast(hits_bool);
-            while (bits != 0) : (bits &= bits - 1) {
-                const rel: usize = @ctz(bits);
-                const at = origin + rel;
-                if (at > last) break;
-                if (self.confirmAt(haystack, at)) {
-                    if (watch_nul) {
-                        const check_start = origin + cover_index;
-                        const check_end = at + self.len;
-                        const zmask: MaskInt = @bitCast(zeros_bool);
-                        if (zmask != 0) {
-                            @branchHint(.cold);
-                            const zpos = check_start + @as(usize, @ctz(zmask));
-                            if (zpos < check_end) {
-                                nul_out.* = zpos;
-                                return .nul;
-                            }
-                        }
-                        if (self.can_match_nul and check_end > check_start + width) {
-                            @branchHint(.cold);
-                            if (memchr.find(width, haystack[0..check_end], check_start + width, 0)) |z| {
-                                nul_out.* = z;
-                                return .nul;
-                            }
-                        }
-                    }
-                    return .{ .match = at };
-                }
-            }
-            if (watch_nul) {
-                const zmask: MaskInt = @bitCast(zeros_bool);
-                if (zmask != 0) {
-                    @branchHint(.cold);
-                    nul_out.* = origin + cover_index + @as(usize, @ctz(zmask));
-                    return .nul;
-                }
-            }
-            return .none;
-        }
-
-        // Big-endian fallback
-        var rem_hits = hits_bool;
-        const Index = std.simd.VectorIndex(@TypeOf(rem_hits));
-        const indices = comptime std.simd.iota(Index, width);
-        while (std.simd.firstTrue(rem_hits)) |rel| {
-            rem_hits = @select(bool, indices == @as(@Vector(width, Index), @splat(rel)), @as(@Vector(width, bool), @splat(false)), rem_hits);
-            const at = origin + @as(usize, rel);
+        // `memchr.laneMask` uses `nibbleMask` (`shrn.8b #4`) strictly on AArch64 width==16,
+        // and `@bitCast` (`pmovmskb`/`vpmovmskb`/`i8x16.bitmask`) with LSB-first `@ctz` elsewhere.
+        var bits = memchr.laneMask(width, hits_bool);
+        while (bits != 0) : (bits = memchr.clearFirstMaskLane(width, bits)) {
+            const rel = memchr.firstMaskLane(width, bits);
+            const at = origin + rel;
             if (at > last) break;
-            if (self.confirmAt(haystack, at)) {
+            if (self.confirmAtWidth(width, haystack, at)) {
                 if (watch_nul) {
                     const check_start = origin + cover_index;
                     const check_end = at + self.len;
-                    if (std.simd.firstTrue(zeros_bool)) |zrel| {
-                        const zpos = check_start + @as(usize, zrel);
+                    if (memchr.firstTrueLane(width, zeros_bool)) |zrel| {
+                        @branchHint(.cold);
+                        const zpos = check_start + zrel;
                         if (zpos < check_end) {
                             nul_out.* = zpos;
                             return .nul;
                         }
                     }
                     if (self.can_match_nul and check_end > check_start + width) {
+                        @branchHint(.cold);
                         if (memchr.find(width, haystack[0..check_end], check_start + width, 0)) |z| {
                             nul_out.* = z;
                             return .nul;
@@ -877,15 +798,16 @@ pub const UnicodeFixedMatcher = struct {
             }
         }
         if (watch_nul) {
-            if (std.simd.firstTrue(zeros_bool)) |zrel| {
-                nul_out.* = origin + cover_index + @as(usize, zrel);
+            if (memchr.firstTrueLane(width, zeros_bool)) |zrel| {
+                @branchHint(.cold);
+                nul_out.* = origin + cover_index + zrel;
                 return .nul;
             }
         }
         return .none;
     }
 
-    inline fn hotMaskU8(
+    inline fn hotMaskBool(
         self: *const UnicodeFixedMatcher,
         comptime width: comptime_int,
         haystack: []const u8,
@@ -893,7 +815,7 @@ pub const UnicodeFixedMatcher = struct {
         comptime a_masked: bool,
         comptime o_masked: bool,
         comptime watch_nul: bool,
-    ) @Vector(width, u8) {
+    ) @Vector(width, bool) {
         const V = @Vector(width, u8);
         const left: V = haystack[origin + self.anchor_index ..][0..width].*;
         const right: V = haystack[origin + self.other_index ..][0..width].*;
@@ -903,7 +825,7 @@ pub const UnicodeFixedMatcher = struct {
             const cover = if (self.anchor_index <= self.other_index) left else right;
             m = m | (cover == @as(V, @splat(0)));
         }
-        return @select(u8, m, @as(V, @splat(0xFF)), @as(V, @splat(0)));
+        return m;
     }
 
     fn findLoop(
@@ -931,12 +853,8 @@ pub const UnicodeFixedMatcher = struct {
 
         // Probe one `width`-byte vector first so dense hits resolve in 2 vector loads instead of 8.
         if (origin <= last and origin + max_index + width <= haystack.len) {
-            const probe = self.hotMaskU8(width, haystack, origin, a_masked, o_masked, watch_nul);
-            const has_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
-                const h: [2]u64 = @bitCast(probe);
-                break :blk (h[0] | h[1]) != 0;
-            } else @reduce(.Or, probe) != 0;
-            if (has_hit) {
+            const probe = self.hotMaskBool(width, haystack, origin, a_masked, o_masked, watch_nul);
+            if (memchr.laneMask(width, probe) != 0) {
                 switch (self.checkVecBlock(width, haystack, origin, last, cover_index, a_masked, o_masked, watch_nul, nul_out)) {
                     .match => |at| return at,
                     .nul => return null,
@@ -948,23 +866,15 @@ pub const UnicodeFixedMatcher = struct {
 
         const stride = width * 4;
         while (origin <= last and origin + max_index + stride <= haystack.len) {
-            var masks: [4]@Vector(width, u8) = undefined;
+            var masks: [4]@Vector(width, bool) = undefined;
             inline for (0..4) |k| {
-                masks[k] = self.hotMaskU8(width, haystack, origin + k * width, a_masked, o_masked, watch_nul);
+                masks[k] = self.hotMaskBool(width, haystack, origin + k * width, a_masked, o_masked, watch_nul);
             }
             const combined = (masks[0] | masks[1]) | (masks[2] | masks[3]);
-            const any_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
-                const h: [2]u64 = @bitCast(combined);
-                break :blk (h[0] | h[1]) != 0;
-            } else @reduce(.Or, combined) != 0;
-            if (any_hit) {
+            if (memchr.laneMask(width, combined) != 0) {
                 @branchHint(.unlikely);
                 inline for (0..4) |k| {
-                    const k_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
-                        const hk: [2]u64 = @bitCast(masks[k]);
-                        break :blk (hk[0] | hk[1]) != 0;
-                    } else @reduce(.Or, masks[k]) != 0;
-                    if (k_hit) {
+                    if (memchr.laneMask(width, masks[k]) != 0) {
                         switch (self.checkVecBlock(width, haystack, origin + k * width, last, cover_index, a_masked, o_masked, watch_nul, nul_out)) {
                             .match => |at| return at,
                             .nul => return null,
@@ -977,12 +887,8 @@ pub const UnicodeFixedMatcher = struct {
         }
 
         while (origin <= last and origin + max_index + width <= haystack.len) {
-            const vec_m = self.hotMaskU8(width, haystack, origin, a_masked, o_masked, watch_nul);
-            const has_hit = if (comptime width == 16 and builtin.cpu.arch.endian() == .little) blk: {
-                const h: [2]u64 = @bitCast(vec_m);
-                break :blk (h[0] | h[1]) != 0;
-            } else @reduce(.Or, vec_m) != 0;
-            if (has_hit) {
+            const vec_m = self.hotMaskBool(width, haystack, origin, a_masked, o_masked, watch_nul);
+            if (memchr.laneMask(width, vec_m) != 0) {
                 @branchHint(.unlikely);
                 switch (self.checkVecBlock(width, haystack, origin, last, cover_index, a_masked, o_masked, watch_nul, nul_out)) {
                     .match => |at| return at,
@@ -998,7 +904,7 @@ pub const UnicodeFixedMatcher = struct {
         while (i <= last) : (i += 1) {
             if ((haystack[i + self.anchor_index] | self.anchor_mask) != self.anchor_val) continue;
             if ((haystack[i + self.other_index] | self.other_mask) != self.other_val) continue;
-            if (self.confirmAt(haystack, i)) {
+            if (self.confirmAtWidth(width, haystack, i)) {
                 tail_hit = i;
                 break;
             }
@@ -1044,4 +950,43 @@ test "BMP Unicode Simple Case Folding across scripts and cross-byte-length pairs
     try std.testing.expect(isWordAt(text, 2)); // U+4F60 at index 2
     try std.testing.expect(isWordBefore(text, 2 + "你好_мир".len)); // Cyrillic 'r' before ')'
     try std.testing.expect(!isWordAt(text, 2 + "你好_мир".len)); // ')'
+}
+
+test "UnicodeFixedMatcher works across widths 16 and 32 including >=32B patterns and watch_nul" {
+    const frequency = @import("frequency.zig");
+    const pats = [_][]const u8{
+        "Привет", // 12 bytes Cyrillic
+        "Δelta_0123456789_Ωmega_abcdef", // 32 bytes mixed Greek/ASCII
+        "Привет_мир_0123456789_Δelta_Ωmega_END!", // 49 bytes (> 32B confirmAt path)
+    };
+    const hay_matches = [_][]const u8{
+        "пРИВЕТ",
+        "δELTA_0123456789_ωMEGA_ABCDEF",
+        "пРИВЕТ_МИР_0123456789_δELTA_ωMEGA_end!",
+    };
+    for (pats, hay_matches) |pat, folded| {
+        const m = UnicodeFixedMatcher.tryInit(pat, &frequency.default_rank).?;
+        var buf: [320]u8 = @splat(' ');
+        const offsets = [_]usize{ 0, 5, 16, 31, 64, 140, 210 };
+        for (offsets) |off| {
+            @memset(&buf, ' ');
+            @memcpy(buf[off .. off + folded.len], folded);
+            inline for (.{ 16, 32 }) |w| {
+                var unused: ?usize = null;
+                try std.testing.expectEqual(@as(?usize, off), m.findInner(w, &buf, 0, false, &unused));
+                var nul: ?usize = null;
+                try std.testing.expectEqual(@as(?usize, off), m.findInner(w, &buf, 0, true, &nul));
+                try std.testing.expectEqual(@as(?usize, null), nul);
+            }
+        }
+        // NUL before match
+        @memset(&buf, ' ');
+        buf[20] = 0;
+        @memcpy(buf[140 .. 140 + folded.len], folded);
+        inline for (.{ 16, 32 }) |w| {
+            var nul: ?usize = null;
+            try std.testing.expectEqual(@as(?usize, null), m.findInner(w, &buf, 0, true, &nul));
+            try std.testing.expectEqual(@as(?usize, 20), nul);
+        }
+    }
 }

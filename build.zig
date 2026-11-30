@@ -11,7 +11,8 @@ pub fn build(b: *std.Build) void {
     const bench_filter = b.option([]const u8, "bench-filter", "Run only benchmark scenarios whose name contains this substring");
     // OS- and ISA-specific optimizations are controlled via build options.
     // Windowed mmap is disabled by default.
-    // Teddy defaults to neon on aarch64 and off on other architectures.
+    // Teddy defaults to neon on aarch64, static avx2/ssse3 or runtime dispatch on x86_64,
+    // and off on other architectures.
     const window_map = b.option(
         bool,
         "mmap-windows",
@@ -25,7 +26,7 @@ pub fn build(b: *std.Build) void {
         else if (std.Target.x86.featureSetHas(target.result.cpu.features, .ssse3))
             .ssse3
         else
-            .off,
+            .runtime,
         else => .off,
     };
     const teddy_request = b.option(

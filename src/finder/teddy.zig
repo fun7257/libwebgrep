@@ -347,71 +347,108 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                 const rt_stride: usize = 32;
                 if (haystack.len >= rt_stride + fast_extra) {
                     const limit = haystack.len - (rt_stride + fast_extra);
-                    outer_rt: while (pos <= limit) {
-                        if (best != null and self.done(Verifier, best, pos, mode)) {
-                            status = .done;
-                            break;
-                        }
-                        const hit_pos = if (comptime fp == 1)
-                            rt_avx2_mod.skipMissesFp1(
-                                haystack.ptr,
-                                pos,
-                                limit,
-                                &self.group.lo[0],
-                                &self.group.hi[0],
-                                watch_nul,
-                            )
-                        else
-                            rt_avx2_mod.skipMissesFp2(
-                                haystack.ptr,
-                                pos,
-                                limit,
-                                &self.group.lo[0],
-                                &self.group.hi[0],
-                                &self.group.lo[1],
-                                &self.group.hi[1],
-                                watch_nul,
-                            );
-                        if (watch_nul and best == null and hit_pos > nul_checked) {
-                            nul_checked = hit_pos;
-                        }
-                        if (hit_pos > limit) {
-                            pos = hit_pos;
-                            break;
-                        }
-                        pos = hit_pos;
-                        var half: usize = 0;
-                        while (half < 2) : (half += 1) {
-                            const at = pos + half * 16;
-                            if (best != null and self.done(Verifier, best, at, mode)) {
-                                status = .done;
-                                break :outer_rt;
-                            }
-                            const b0: Vec = haystack[at..][0..16].*;
-                            var acc0 = nibbleVec(isa, Vec, lo_tab[0], hi_tab[0], b0);
-                            if (comptime fp > 1) {
-                                const b1: Vec = haystack[at + 1 ..][0..16].*;
-                                acc0 &= nibbleVec(isa, Vec, lo_tab[1], hi_tab[1], b1);
-                            }
-                            if (@reduce(.Or, acc0) != 0) {
-                                const acc = evalRefine(fp, acc0, haystack, at, &lo_tab, &hi_tab);
-                                if (@reduce(.Or, acc) != 0) {
-                                    const vec_status = self.scanVec(Verifier, haystack, at, start, mode, &best, aborted_ptr, acc, verifier);
-                                    if (vec_status != .cont) {
-                                        status = vec_status;
-                                        break :outer_rt;
+                    var acc_bytes: [32]u8 = undefined;
+
+                    // Sub-phase 1A (fp >= 2): probe fp0 only in 128B-unrolled AVX2 when fp0 bytes are rare.
+                    // Switches to the full-fp AVX2 kernel once 4 candidate blocks fire.
+                    if (comptime fp >= 2) {
+                        if (self.fp0_fast_ok and best == null) {
+                            var fp0_hits: u32 = 0;
+                            outer_rt_fp0: while (pos <= limit) {
+                                const hit = rt_avx2_mod.skipMissesFp1(
+                                    watch_nul,
+                                    haystack.ptr,
+                                    pos,
+                                    limit,
+                                    &self.group.lo[0],
+                                    &self.group.hi[0],
+                                    &acc_bytes,
+                                );
+                                if (watch_nul and best == null and hit.pos > nul_checked) {
+                                    nul_checked = hit.pos;
+                                }
+                                if (hit.pos > limit) {
+                                    pos = hit.pos;
+                                    break;
+                                }
+                                pos = hit.pos;
+                                if (hit.acc_mask != 0) {
+                                    fp0_hits += 1;
+                                    var bits = hit.acc_mask;
+                                    while (bits != 0) : (bits &= bits - 1) {
+                                        const lane: usize = @ctz(bits);
+                                        const at = pos + lane;
+                                        var bm = acc_bytes[lane];
+                                        const b1 = haystack[at + 1];
+                                        bm &= self.group.lo[1][b1 & 0x0f] & self.group.hi[1][b1 >> 4];
+                                        if (comptime fp == 3) {
+                                            if (bm != 0) {
+                                                const b2 = haystack[at + 2];
+                                                bm &= self.group.lo[2][b2 & 0x0f] & self.group.hi[2][b2 >> 4];
+                                            }
+                                        }
+                                        if (bm != 0) {
+                                            const st = self.confirmAt(Verifier, haystack, at, start, mode, &best, aborted_ptr, bm, verifier);
+                                            if (st != .cont) {
+                                                status = st;
+                                                break :outer_rt_fp0;
+                                            }
+                                        }
                                     }
                                 }
+                                if (watch_nul and best == null) {
+                                    if (hit.nul_mask != 0) {
+                                        nul_out.* = pos + @as(usize, @ctz(hit.nul_mask));
+                                        return if (comptime Verifier == void) null else .none;
+                                    }
+                                    nul_checked = pos + rt_stride;
+                                }
+                                pos += rt_stride;
+                                if (best != null or fp0_hits >= 4) break;
                             }
                         }
-                        if (watch_nul and best == null) {
-                            if (memchr.find(16, haystack[0 .. pos + rt_stride], nul_checked, 0)) |nul_at| {
-                                nul_out.* = nul_at;
-                                return if (comptime Verifier == void) null else .none;
+                    }
+
+                    // Sub-phase 1B + Phase 2: full-fingerprint 128B-unrolled AVX2 (`fp == 1, 2, or 3`)
+                    // with direct `acc_mask`/`acc_bytes` verification (zero SSSE3 reload).
+                    if (status == .cont) {
+                        outer_rt: while (pos <= limit) {
+                            if (best != null and self.done(Verifier, best, pos, mode)) {
+                                status = .done;
+                                break;
                             }
-                            nul_checked = pos + rt_stride;
+                            const hit = switch (fp) {
+                                1 => rt_avx2_mod.skipMissesFp1(watch_nul, haystack.ptr, pos, limit, &self.group.lo[0], &self.group.hi[0], &acc_bytes),
+                                2 => rt_avx2_mod.skipMissesFp2(watch_nul, haystack.ptr, pos, limit, &self.group.lo, &self.group.hi, &acc_bytes),
+                                3 => rt_avx2_mod.skipMissesFp3(watch_nul, haystack.ptr, pos, limit, &self.group.lo, &self.group.hi, &acc_bytes),
+                                else => unreachable,
+                            };
+                            if (watch_nul and best == null and hit.pos > nul_checked) {
+                                nul_checked = hit.pos;
+                            }
+                            if (hit.pos > limit) {
+                                pos = hit.pos;
+                                break;
+                            }
+                            pos = hit.pos;
+                            var bits = hit.acc_mask;
+                            while (bits != 0) : (bits &= bits - 1) {
+                                const lane: usize = @ctz(bits);
+                                const st = self.confirmAt(Verifier, haystack, pos + lane, start, mode, &best, aborted_ptr, acc_bytes[lane], verifier);
+                                if (st != .cont) {
+                                    status = st;
+                                    break :outer_rt;
+                                }
+                            }
+                            if (watch_nul and best == null) {
+                                if (hit.nul_mask != 0) {
+                                    nul_out.* = pos + @as(usize, @ctz(hit.nul_mask));
+                                    return if (comptime Verifier == void) null else .none;
+                                }
+                                nul_checked = pos + rt_stride;
+                            }
+                            pos += rt_stride;
                         }
-                        pos += rt_stride;
                     }
                 }
             } else {

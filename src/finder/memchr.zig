@@ -1,13 +1,16 @@
 //! Single-byte search.
 //!
 //! `find`, `findEither`, `findLast`, `findAny`, and `findSepOrNul` use custom `@Vector` loops
-//! with `@ctz`/`@clz` on bitcast lane masks (little-endian) to avoid horizontal reduction trees.
+//! with arch-aware lane masks (`nibbleMask` `shrn.8b #4` on AArch64 NEON, `@bitCast` + `@ctz`
+//! elsewhere — Zig guarantees LSB-first lane 0 == bit 0 on all endiannesses) to avoid horizontal reduction trees.
 //! Byte counting uses a 63-batch `u8` accumulator to avoid per-vector horizontal reductions.
 //!
-//! `nibbleMask` compresses 16-byte `0xFF`/`0x00` flags into a 64-bit nibble mask for Teddy on NEON.
+//! `nibbleMask` compresses 16-byte `0xFF`/`0x00` flags into a 64-bit nibble mask for NEON.
 
 const builtin = @import("builtin");
 const std = @import("std");
+
+const is_little_endian = builtin.cpu.arch.endian() == .little;
 
 /// Default runtime vector width. Capped at 32 until benchmarks justify AVX-512.
 pub const native_width: comptime_int = blk: {
@@ -15,6 +18,83 @@ pub const native_width: comptime_int = blk: {
     if (suggested >= 32) break :blk 32;
     break :blk 16;
 };
+
+/// Whether `width`-wide bool vectors should use 64-bit nibble-compressed masks (`shrn.8b #4`)
+/// instead of `@bitCast(@Vector(width, bool))`. On AArch64 NEON, LLVM lowers `bool` bitcasts
+/// to a 7-9 instruction constant-table + horizontal-add sequence, whereas `shrn #4` + `fmov` is 2 instructions.
+pub inline fn useNibbleMask(comptime width: comptime_int) bool {
+    return builtin.cpu.arch == .aarch64 and is_little_endian and width == 16;
+}
+
+/// Unsigned integer mask type returned by `laneMask(width, hits)`.
+/// - On little-endian AArch64 with `width == 16`: `u64` (4 bits `0xF` per true lane, LSB-first).
+/// - Otherwise: `@Int(.unsigned, width)` (1 bit per true lane, LSB-first across all endiannesses in Zig).
+pub fn LaneMask(comptime width: comptime_int) type {
+    checkWidth(width);
+    if (useNibbleMask(width)) return u64;
+    return @Int(.unsigned, width);
+}
+
+/// Converts a boolean vector into an integer lane mask suitable for branchless lane extraction.
+/// Zero iff all lanes are false.
+pub inline fn laneMask(comptime width: comptime_int, hits: @Vector(width, bool)) LaneMask(width) {
+    comptime checkWidth(width);
+    if (comptime useNibbleMask(width)) {
+        const flags: @Vector(16, u8) = @select(
+            u8,
+            hits,
+            @as(@Vector(16, u8), @splat(@as(u8, 0xFF))),
+            @as(@Vector(16, u8), @splat(@as(u8, 0))),
+        );
+        return nibbleMask(flags);
+    }
+    return @bitCast(hits);
+}
+
+/// Returns the lowest lane index whose bit/nibble is set in a non-zero `LaneMask(width)`.
+pub inline fn firstMaskLane(comptime width: comptime_int, mask: LaneMask(width)) usize {
+    comptime checkWidth(width);
+    if (comptime useNibbleMask(width)) {
+        return @as(usize, @ctz(mask)) >> 2;
+    }
+    // Zig defines `@bitCast(@Vector(W, bool))` -> `uW` with lane 0 at bit 0 (LSB) on all endiannesses.
+    return @as(usize, @ctz(mask));
+}
+
+/// Clears the lowest set lane from a non-zero `LaneMask(width)` and returns the updated mask.
+pub inline fn clearFirstMaskLane(comptime width: comptime_int, mask: LaneMask(width)) LaneMask(width) {
+    comptime checkWidth(width);
+    if (comptime useNibbleMask(width)) {
+        const tz = @ctz(mask);
+        return mask & ~(@as(u64, 0xF) << @intCast(tz));
+    }
+    return mask & (mask - 1);
+}
+
+/// Returns the highest lane index whose bit/nibble is set in a non-zero `LaneMask(width)`.
+pub inline fn lastMaskLane(comptime width: comptime_int, mask: LaneMask(width)) usize {
+    comptime checkWidth(width);
+    if (comptime useNibbleMask(width)) {
+        return 15 - (@as(usize, @clz(mask)) >> 2);
+    }
+    return (width - 1) - @as(usize, @clz(mask));
+}
+
+/// Returns the lowest true lane index in `hits`, or `null` if all lanes are false.
+pub inline fn firstTrueLane(comptime width: comptime_int, hits: @Vector(width, bool)) ?usize {
+    comptime checkWidth(width);
+    const mask = laneMask(width, hits);
+    if (mask == 0) return null;
+    return firstMaskLane(width, mask);
+}
+
+/// Returns the highest true lane index in `hits`, or `null` if all lanes are false.
+pub inline fn lastTrueLane(comptime width: comptime_int, hits: @Vector(width, bool)) ?usize {
+    comptime checkWidth(width);
+    const mask = laneMask(width, hits);
+    if (mask == 0) return null;
+    return lastMaskLane(width, mask);
+}
 
 /// Finds the first occurrence of `needle` in `haystack[start..]`.
 pub fn find(comptime width: comptime_int, haystack: []const u8, start: usize, needle: u8) ?usize {
@@ -29,14 +109,7 @@ pub fn find(comptime width: comptime_int, haystack: []const u8, start: usize, ne
         // Probe one vector first so short line-end scans resolve in a single load.
         {
             const block: V = haystack[i..][0..width].*;
-            const hit = block == vn;
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const bits: MaskInt = @bitCast(hit);
-                if (bits != 0) return i + @as(usize, @ctz(bits));
-            } else if (@reduce(.Or, hit)) {
-                return i + @as(usize, std.simd.firstTrue(hit).?);
-            }
+            if (firstTrueLane(width, block == vn)) |rel| return i + rel;
             i += width;
         }
         const stride = width * 4;
@@ -49,27 +122,14 @@ pub fn find(comptime width: comptime_int, haystack: []const u8, start: usize, ne
             if (@reduce(.Or, (hits[0] | hits[1]) | (hits[2] | hits[3]))) {
                 @branchHint(.unlikely);
                 inline for (0..4) |k| {
-                    if (comptime builtin.cpu.arch.endian() == .little) {
-                        const MaskInt = @Int(.unsigned, width);
-                        const bits: MaskInt = @bitCast(hits[k]);
-                        if (bits != 0) return i + k * width + @as(usize, @ctz(bits));
-                    } else if (@reduce(.Or, hits[k])) {
-                        return i + k * width + @as(usize, std.simd.firstTrue(hits[k]).?);
-                    }
+                    if (firstTrueLane(width, hits[k])) |rel| return i + k * width + rel;
                 }
             }
             i += stride;
         }
         while (n - i >= width) {
             const block: V = haystack[i..][0..width].*;
-            const hit = block == vn;
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const bits: MaskInt = @bitCast(hit);
-                if (bits != 0) return i + @as(usize, @ctz(bits));
-            } else if (@reduce(.Or, hit)) {
-                return i + @as(usize, std.simd.firstTrue(hit).?);
-            }
+            if (firstTrueLane(width, block == vn)) |rel| return i + rel;
             i += width;
         }
     }
@@ -92,32 +152,57 @@ pub inline fn findSepOrNul(comptime width: usize, haystack: []const u8, start: u
         64 => 64,
         else => @compileError("memchr width must be 16, 32, or 64"),
     };
+    return findSepOrNulImpl(w, haystack, start, sep);
+}
+
+fn findSepOrNulImpl(comptime width: comptime_int, haystack: []const u8, start: usize, sep: u8) SepOrNul {
     if (start >= haystack.len) return .{ .pos = null, .is_nul = false };
     if (sep == 0) {
-        const p = find(w, haystack, start, 0);
+        const p = find(width, haystack, start, 0);
         return .{ .pos = p, .is_nul = (p != null) };
     }
 
-    const V = @Vector(w, u8);
+    const V = @Vector(width, u8);
     const vsep: V = @splat(sep);
     const vzero: V = @splat(0);
     var i: usize = start;
     const n = haystack.len;
-    while (n - i >= w) {
-        const block: V = haystack[i..][0..w].*;
-        const hit = (block == vsep) | (block == vzero);
-        if (comptime builtin.cpu.arch.endian() == .little) {
-            const MaskInt = @Int(.unsigned, w);
-            const bits: MaskInt = @bitCast(hit);
-            if (bits != 0) {
-                const pos = i + @as(usize, @ctz(bits));
+    if (n - i >= width) {
+        // Probe one vector first so short lines resolve in a single load.
+        {
+            const block: V = haystack[i..][0..width].*;
+            if (firstTrueLane(width, (block == vsep) | (block == vzero))) |rel| {
+                const pos = i + rel;
                 return .{ .pos = pos, .is_nul = (haystack[pos] == 0) };
             }
-        } else if (@reduce(.Or, hit)) {
-            const pos = i + @as(usize, std.simd.firstTrue(hit).?);
-            return .{ .pos = pos, .is_nul = (haystack[pos] == 0) };
+            i += width;
         }
-        i += w;
+        const stride = width * 4;
+        while (n - i >= stride) {
+            var hits: [4]@Vector(width, bool) = undefined;
+            inline for (0..4) |k| {
+                const block: V = haystack[i + k * width ..][0..width].*;
+                hits[k] = (block == vsep) | (block == vzero);
+            }
+            if (@reduce(.Or, (hits[0] | hits[1]) | (hits[2] | hits[3]))) {
+                @branchHint(.unlikely);
+                inline for (0..4) |k| {
+                    if (firstTrueLane(width, hits[k])) |rel| {
+                        const pos = i + k * width + rel;
+                        return .{ .pos = pos, .is_nul = (haystack[pos] == 0) };
+                    }
+                }
+            }
+            i += stride;
+        }
+        while (n - i >= width) {
+            const block: V = haystack[i..][0..width].*;
+            if (firstTrueLane(width, (block == vsep) | (block == vzero))) |rel| {
+                const pos = i + rel;
+                return .{ .pos = pos, .is_nul = (haystack[pos] == 0) };
+            }
+            i += width;
+        }
     }
     while (i < n) : (i += 1) {
         const b = haystack[i];
@@ -142,14 +227,7 @@ pub fn findEither(comptime width: comptime_int, haystack: []const u8, start: usi
     if (n - i >= width) {
         {
             const block: V = haystack[i..][0..width].*;
-            const hit = (block == va) | (block == vb);
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const bits: MaskInt = @bitCast(hit);
-                if (bits != 0) return i + @as(usize, @ctz(bits));
-            } else if (@reduce(.Or, hit)) {
-                return i + @as(usize, std.simd.firstTrue(hit).?);
-            }
+            if (firstTrueLane(width, (block == va) | (block == vb))) |rel| return i + rel;
             i += width;
         }
         const stride = width * 4;
@@ -162,27 +240,14 @@ pub fn findEither(comptime width: comptime_int, haystack: []const u8, start: usi
             if (@reduce(.Or, (hits[0] | hits[1]) | (hits[2] | hits[3]))) {
                 @branchHint(.unlikely);
                 inline for (0..4) |k| {
-                    if (comptime builtin.cpu.arch.endian() == .little) {
-                        const MaskInt = @Int(.unsigned, width);
-                        const bits: MaskInt = @bitCast(hits[k]);
-                        if (bits != 0) return i + k * width + @as(usize, @ctz(bits));
-                    } else if (@reduce(.Or, hits[k])) {
-                        return i + k * width + @as(usize, std.simd.firstTrue(hits[k]).?);
-                    }
+                    if (firstTrueLane(width, hits[k])) |rel| return i + k * width + rel;
                 }
             }
             i += stride;
         }
         while (n - i >= width) {
             const block: V = haystack[i..][0..width].*;
-            const hit = (block == va) | (block == vb);
-            if (comptime builtin.cpu.arch.endian() == .little) {
-                const MaskInt = @Int(.unsigned, width);
-                const bits: MaskInt = @bitCast(hit);
-                if (bits != 0) return i + @as(usize, @ctz(bits));
-            } else if (@reduce(.Or, hit)) {
-                return i + @as(usize, std.simd.firstTrue(hit).?);
-            }
+            if (firstTrueLane(width, (block == va) | (block == vb))) |rel| return i + rel;
             i += width;
         }
     }
@@ -198,18 +263,37 @@ pub fn findLast(comptime width: comptime_int, haystack: []const u8, start: usize
     const V = @Vector(width, u8);
     const vn: V = @splat(needle);
     var i: usize = limit;
-    while (i - start >= width) {
-        const at = i - width;
-        const block: V = haystack[at..][0..width].*;
-        const cmp = block == vn;
-        if (comptime builtin.cpu.arch.endian() == .little) {
-            const MaskInt = @Int(.unsigned, width);
-            const bits: MaskInt = @bitCast(cmp);
-            if (bits != 0) return at + (width - 1 - @as(usize, @clz(bits)));
-        } else if (@reduce(.Or, cmp)) {
-            return at + @as(usize, std.simd.lastTrue(cmp).?);
+    if (i - start >= width) {
+        // Probe one vector first so short backward line-start scans resolve in a single load.
+        {
+            const at = i - width;
+            const block: V = haystack[at..][0..width].*;
+            if (lastTrueLane(width, block == vn)) |rel| return at + rel;
+            i = at;
         }
-        i = at;
+        const stride = width * 4;
+        while (i - start >= stride) {
+            const base = i - stride;
+            var hits: [4]@Vector(width, bool) = undefined;
+            inline for (0..4) |k| {
+                const block: V = haystack[base + k * width ..][0..width].*;
+                hits[k] = block == vn;
+            }
+            if (@reduce(.Or, (hits[0] | hits[1]) | (hits[2] | hits[3]))) {
+                @branchHint(.unlikely);
+                inline for (0..4) |rev| {
+                    const k = 3 - rev;
+                    if (lastTrueLane(width, hits[k])) |rel| return base + k * width + rel;
+                }
+            }
+            i = base;
+        }
+        while (i - start >= width) {
+            const at = i - width;
+            const block: V = haystack[at..][0..width].*;
+            if (lastTrueLane(width, block == vn)) |rel| return at + rel;
+            i = at;
+        }
     }
     while (i > start) {
         i -= 1;
@@ -361,13 +445,7 @@ fn firstAny(comptime width: comptime_int, block: @Vector(width, u8), comptime n:
     inline for (1..n) |k| {
         hits = hits | (block == @as(@Vector(width, u8), @splat(bytes[k])));
     }
-    if (comptime builtin.cpu.arch.endian() == .little) {
-        const MaskInt = @Int(.unsigned, width);
-        const bits: MaskInt = @bitCast(hits);
-        return @as(usize, @ctz(bits));
-    } else {
-        return @as(usize, std.simd.firstTrue(hits).?);
-    }
+    return firstTrueLane(width, hits).?;
 }
 
 fn scalarEither(haystack: []const u8, start: usize, end: usize, a: u8, b: u8) ?usize {
@@ -381,7 +459,7 @@ fn scalarEither(haystack: []const u8, start: usize, end: usize, a: u8, b: u8) ?u
 
 /// Compresses each `0xFF` hit byte into four 1-bits. Used in place of movemask on NEON.
 pub inline fn nibbleMask(flags: @Vector(16, u8)) u64 {
-    if (comptime builtin.cpu.arch.endian() == .little) {
+    if (comptime is_little_endian) {
         const lanes: @Vector(8, u16) = @bitCast(flags);
         const shifted = lanes >> @as(@Vector(8, u16), @splat(@as(u16, 4)));
         const narrowed: @Vector(8, u8) = @truncate(shifted);
@@ -568,6 +646,59 @@ test "findSepOrNul: NUL vs newline ordering, same vector, tail bytes, and sep==0
         buf[45] = 0;
         try std.testing.expectEqual(SepOrNul{ .pos = 45, .is_nul = true }, findSepOrNul(w, &buf, 0, 0));
         try std.testing.expectEqual(SepOrNul{ .pos = 2, .is_nul = true }, findSepOrNul(w, "ab\x00cd", 0, 0));
+    }
+}
+
+test "laneMask, firstTrueLane, lastTrueLane, and clearFirstMaskLane match all lanes" {
+    comptime {
+        for (.{ 16, 32, 64 }) |w| {
+            var v0: @Vector(w, bool) = @splat(false);
+            if (firstTrueLane(w, v0) != null) @compileError("expected null");
+            if (lastTrueLane(w, v0) != null) @compileError("expected null");
+            v0[0] = true;
+            if (firstTrueLane(w, v0).? != 0) @compileError("expected lane 0");
+            if (lastTrueLane(w, v0).? != 0) @compileError("expected lane 0");
+            v0[w - 1] = true;
+            if (firstTrueLane(w, v0).? != 0) @compileError("expected lane 0");
+            if (lastTrueLane(w, v0).? != w - 1) @compileError("expected last lane");
+            var m = laneMask(w, v0);
+            if (firstMaskLane(w, m) != 0) @compileError("expected mask lane 0");
+            m = clearFirstMaskLane(w, m);
+            if (firstMaskLane(w, m) != w - 1) @compileError("expected mask last lane");
+            m = clearFirstMaskLane(w, m);
+            if (m != 0) @compileError("expected empty mask");
+        }
+    }
+    inline for (.{ 16, 32, 64 }) |w| {
+        const zero: @Vector(w, bool) = @splat(false);
+        try std.testing.expectEqual(@as(?usize, null), firstTrueLane(w, zero));
+        try std.testing.expectEqual(@as(?usize, null), lastTrueLane(w, zero));
+        for (0..w) |lane| {
+            var single_arr: [w]bool = @splat(false);
+            single_arr[lane] = true;
+            const single: @Vector(w, bool) = single_arr;
+            try std.testing.expectEqual(@as(?usize, lane), firstTrueLane(w, single));
+            try std.testing.expectEqual(@as(?usize, lane), lastTrueLane(w, single));
+            const mask = laneMask(w, single);
+            try std.testing.expect(mask != 0);
+            try std.testing.expectEqual(lane, firstMaskLane(w, mask));
+            try std.testing.expectEqual(lane, lastMaskLane(w, mask));
+            try std.testing.expectEqual(@as(LaneMask(w), 0), clearFirstMaskLane(w, mask));
+        }
+        // Multi-lane iteration
+        var multi_arr: [w]bool = @splat(false);
+        const set_lanes = [_]usize{ 0, 1, 7, 8, w - 2, w - 1 };
+        for (set_lanes) |l| multi_arr[l] = true;
+        const multi: @Vector(w, bool) = multi_arr;
+        try std.testing.expectEqual(@as(?usize, 0), firstTrueLane(w, multi));
+        try std.testing.expectEqual(@as(?usize, w - 1), lastTrueLane(w, multi));
+        var mask = laneMask(w, multi);
+        var idx: usize = 0;
+        while (mask != 0) : (mask = clearFirstMaskLane(w, mask)) {
+            try std.testing.expectEqual(set_lanes[idx], firstMaskLane(w, mask));
+            idx += 1;
+        }
+        try std.testing.expectEqual(set_lanes.len, idx);
     }
 }
 

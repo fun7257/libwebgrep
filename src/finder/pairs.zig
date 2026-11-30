@@ -358,9 +358,8 @@ pub const Engine = struct {
                     }
                     if (watch_nul) {
                         const v0: V = hay[base..][0..width].*;
-                        const z = v0 == zero;
-                        if (@reduce(.Or, z)) {
-                            nul_out.* = base + @as(usize, std.simd.firstTrue(z).?);
+                        if (memchr.firstTrueLane(width, v0 == zero)) |zrel| {
+                            nul_out.* = base + zrel;
                             return null;
                         }
                     }
@@ -387,9 +386,11 @@ pub const Engine = struct {
                     i.* = found;
                     return found;
                 }
-                if (watch_nul and @reduce(.Or, z)) {
-                    nul_out.* = at + @as(usize, std.simd.firstTrue(z).?);
-                    return null;
+                if (watch_nul) {
+                    if (memchr.firstTrueLane(width, z)) |zrel| {
+                        nul_out.* = at + zrel;
+                        return null;
+                    }
                 }
             }
             at += width;
@@ -443,9 +444,8 @@ pub const Engine = struct {
                     }
                     if (watch_nul) {
                         const v0: V = hay[base..][0..width].*;
-                        const z = v0 == @as(V, @splat(0));
-                        if (@reduce(.Or, z)) {
-                            nul_out.* = base + @as(usize, std.simd.firstTrue(z).?);
+                        if (memchr.firstTrueLane(width, v0 == @as(V, @splat(0)))) |zrel| {
+                            nul_out.* = base + zrel;
                             return null;
                         }
                     }
@@ -469,9 +469,8 @@ pub const Engine = struct {
                 }
                 if (watch_nul) {
                     const v0: V = hay[at..][0..width].*;
-                    const z = v0 == @as(V, @splat(0));
-                    if (@reduce(.Or, z)) {
-                        nul_out.* = at + @as(usize, std.simd.firstTrue(z).?);
+                    if (memchr.firstTrueLane(width, v0 == @as(V, @splat(0)))) |zrel| {
+                        nul_out.* = at + zrel;
                         return null;
                     }
                 }
@@ -831,7 +830,7 @@ inline fn windowHits(
 }
 
 inline fn firstTrue(hits: @Vector(width, bool)) ?usize {
-    return if (std.simd.firstTrue(hits)) |idx| @as(usize, idx) else null;
+    return memchr.firstTrueLane(width, hits);
 }
 
 fn equalAt(pat: []const u8, hay: []const u8, comptime ignore: bool) bool {

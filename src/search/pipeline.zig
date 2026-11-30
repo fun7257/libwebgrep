@@ -529,6 +529,23 @@ pub fn searchPrepared(
             if (state.hit_byte_cap) noteLimit(&state, .max_bytes);
             return finishSink(S, sink, &state, config);
         }
+        if (line_matcher_mod.canUseWholeLineFinderFast(S, matcher, &state, config)) {
+            const keep = if (watchesBinary(config))
+                try line_matcher_mod.scanWholeLineFinderFast(S, true, sink, matcher, view, &state, config)
+            else
+                try line_matcher_mod.scanWholeLineFinderFast(S, false, sink, matcher, view, &state, config);
+            if (!keep) {
+                if (state.pending_skip_to != null) {
+                    state.pending_skip_to = null;
+                } else {
+                    state.stopped = true;
+                }
+            }
+            const consumed_f = state.nul_offset == null and (!state.stopped or state.pos >= view.len) and !state.output_blocked;
+            if (consumed_f and !state.hit_byte_cap and state.soft_error == null) state.scanned_all = true;
+            if (state.hit_byte_cap) noteLimit(&state, .max_bytes);
+            return finishSink(S, sink, &state, config);
+        }
     }
     if (comptime line_matcher_mod.isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) {
         if (line_matcher_mod.detectRegexEndAnchoredPlan(S, matcher, &state, config)) |plan| {
@@ -2053,13 +2070,19 @@ pub fn drive(
         const saved_pos_before_fuse = state.pos;
         var finder_fast_handled = false;
         if (comptime line_matcher_mod.isFinderFastEligibleType(S, @TypeOf(matcher))) {
-            if (watchesBinary(config) and line_matcher_mod.canUseFinderFast(S, matcher, &state, config)) {
+            const use_finder_fast = watchesBinary(config) and line_matcher_mod.canUseFinderFast(S, matcher, &state, config);
+            const use_wl_fast = !use_finder_fast and watchesBinary(config) and line_matcher_mod.canUseWholeLineFinderFast(S, matcher, &state, config);
+            if (use_finder_fast or use_wl_fast) {
                 finder_fast_handled = true;
                 search_end = if (eof) filled else lastComplete(buf[0..filled], config);
                 view_end = search_end;
                 skip_match = true;
                 if (search_end > state.pos) {
-                    if (!try line_matcher_mod.scanFinderFast(S, true, sink, matcher, buf[0..search_end], &state, config)) {
+                    const keep = if (use_finder_fast)
+                        try line_matcher_mod.scanFinderFast(S, true, sink, matcher, buf[0..search_end], &state, config)
+                    else
+                        try line_matcher_mod.scanWholeLineFinderFast(S, true, sink, matcher, buf[0..search_end], &state, config);
+                    if (!keep) {
                         if (state.pending_skip_to != null and !state.paused) {
                             checked_incomplete_nul = 0;
                             continue;

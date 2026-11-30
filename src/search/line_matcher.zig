@@ -985,6 +985,553 @@ fn scanRegexEndAnchoredLoop(
     return !state.stopped;
 }
 
+pub fn canUseWholeLineFinderFast(
+    comptime S: type,
+    matcher: anytype,
+    state: *const State,
+    config: SearchConfig,
+) bool {
+    if (comptime !isFinderFastEligibleType(S, @TypeOf(matcher))) return false;
+    return config.whole_line and
+        matcher.pattern.len > 0 and
+        !matcher.unicode_folded and
+        !state.is_pure_empty and
+        !state.long_active and
+        !effectiveMultiline(matcher, config) and
+        !config.invert and
+        !config.null_data and
+        beforeCount(config) == 0 and
+        afterCount(config) == 0 and
+        state.after_left == 0 and
+        config.contains.len == 0 and
+        config.excludes.len == 0 and
+        config.contains_regexes.len == 0 and
+        config.excludes_regexes.len == 0 and
+        config.line_filter == null and
+        config.replacement == null and
+        config.max_count == null and
+        config.max_results == null and
+        !config.exists and
+        !config.files_without_match and
+        !config.passthru and
+        !config.stop_on_nonmatch and
+        config.max_output_bytes == null and
+        config.max_queued_event_bytes == null and
+        config.resume_from == 0 and
+        config.binary != .report and
+        (config.progress_interval == null or config.progress_interval.? == 0) and
+        std.mem.findScalar(u8, matcher.pattern, 0) == null and
+        std.mem.findScalar(u8, matcher.pattern, '\n') == null and
+        (!config.strip_cr or std.mem.findScalar(u8, matcher.pattern, '\r') == null);
+}
+
+inline fn eqlPatSlice(a: []const u8, b: []const u8, comptime ci: bool) bool {
+    if (comptime ci) return std.ascii.eqlIgnoreCase(a, b);
+    return std.mem.eql(u8, a, b);
+}
+
+inline fn vecEqPatByte(v: @Vector(16, u8), b: u8, comptime ci: bool) @Vector(16, bool) {
+    if (comptime ci) {
+        if (std.ascii.isAlphabetic(b)) {
+            const lower: @Vector(16, u8) = @splat(std.ascii.toLower(b));
+            const mask20: @Vector(16, u8) = @splat(0x20);
+            return (v | mask20) == lower;
+        }
+    }
+    const target: @Vector(16, u8) = @splat(b);
+    return v == target;
+}
+
+fn countWholeLineShortSimd(
+    comptime pat_len: usize,
+    comptime ci: bool,
+    comptime strip_cr: bool,
+    comptime watch_nul: bool,
+    slice: []const u8,
+    pat: []const u8,
+    saw_nul: *bool,
+) u64 {
+    const Vec = @Vector(16, u8);
+    const nl_vec: Vec = @splat('\n');
+    const cr_vec: Vec = @splat('\r');
+    const zero_vec: Vec = @splat(0);
+
+    var total: u64 = 0;
+    const n = slice.len;
+    if (n < pat_len) {
+        if (comptime watch_nul) {
+            if (memchr.find(memchr.native_width, slice, 0, 0) != null) saw_nul.* = true;
+        }
+        return 0;
+    }
+
+    // Check line 0 starting at offset 0.
+    if (eqlPatSlice(slice[0..pat_len], pat, ci)) {
+        if (pat_len == n or slice[pat_len] == '\n') {
+            total += 1;
+        } else if (comptime strip_cr) {
+            if (slice[pat_len] == '\r' and (pat_len + 1 == n or slice[pat_len + 1] == '\n')) {
+                total += 1;
+            }
+        }
+    }
+
+    // Interior lines: preceded by slice[i] == '\n', followed by '\n' (or '\r\n' when strip_cr).
+    const need_extra: usize = if (comptime strip_cr) pat_len + 3 else pat_len + 2;
+    var i: usize = 0;
+    var nul_acc: Vec = @splat(0);
+
+    if (n >= 16 + need_extra - 1) {
+        const simd_limit = n - (16 + need_extra - 1);
+        while (i <= simd_limit) {
+            var acc: Vec = @splat(0);
+            var iters: usize = 0;
+            while (iters < 255 and i <= simd_limit) : ({
+                iters += 1;
+                i += 16;
+            }) {
+                const v0: Vec = slice[i..][0..16].*;
+                if (comptime watch_nul) {
+                    nul_acc |= @as(Vec, @intFromBool(v0 == zero_vec));
+                }
+                var m = (v0 == nl_vec);
+                inline for (0..pat_len) |k| {
+                    const vk: Vec = slice[i + 1 + k ..][0..16].*;
+                    m = m & vecEqPatByte(vk, pat[k], ci);
+                }
+                const vend: Vec = slice[i + 1 + pat_len ..][0..16].*;
+                if (comptime strip_cr) {
+                    const vend1: Vec = slice[i + 2 + pat_len ..][0..16].*;
+                    const end_ok = (vend == nl_vec) | ((vend == cr_vec) & (vend1 == nl_vec));
+                    m = m & end_ok;
+                } else {
+                    m = m & (vend == nl_vec);
+                }
+                acc += @as(Vec, @intFromBool(m));
+            }
+            if (comptime watch_nul) {
+                if (@reduce(.Or, nul_acc) != 0) {
+                    saw_nul.* = true;
+                    return 0;
+                }
+            }
+            total += @reduce(.Add, @as(@Vector(16, u32), acc));
+        }
+    }
+
+    if (comptime watch_nul) {
+        if (memchr.find(memchr.native_width, slice, i, 0) != null) {
+            saw_nul.* = true;
+            return 0;
+        }
+    }
+
+    // Scalar tail for remaining interior complete lines.
+    while (i + pat_len + 1 < n) : (i += 1) {
+        if (slice[i] == '\n' and eqlPatSlice(slice[i + 1 .. i + 1 + pat_len], pat, ci)) {
+            const after = i + 1 + pat_len;
+            if (slice[after] == '\n') {
+                total += 1;
+            } else if (comptime strip_cr) {
+                if (slice[after] == '\r' and after + 1 < n and slice[after + 1] == '\n') {
+                    total += 1;
+                }
+            }
+        }
+    }
+
+    // Check final line without trailing '\n' (strictly after at least one '\n').
+    if (n > pat_len and slice[n - 1] != '\n') {
+        if (slice[n - 1 - pat_len] == '\n' and eqlPatSlice(slice[n - pat_len .. n], pat, ci)) {
+            total += 1;
+        } else if (comptime strip_cr) {
+            if (n > pat_len + 1 and slice[n - 1] == '\r' and slice[n - 2 - pat_len] == '\n' and eqlPatSlice(slice[n - 1 - pat_len .. n - 1], pat, ci)) {
+                total += 1;
+            }
+        }
+    }
+
+    return total;
+}
+
+fn dispatchWholeLineShortSimd(
+    comptime watch_nul: bool,
+    slice: []const u8,
+    pat: []const u8,
+    ci: bool,
+    strip_cr: bool,
+    saw_nul: *bool,
+) u64 {
+    switch (pat.len) {
+        1 => {
+            if (ci) {
+                return if (strip_cr)
+                    countWholeLineShortSimd(1, true, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(1, true, false, watch_nul, slice, pat, saw_nul);
+            } else {
+                return if (strip_cr)
+                    countWholeLineShortSimd(1, false, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(1, false, false, watch_nul, slice, pat, saw_nul);
+            }
+        },
+        2 => {
+            if (ci) {
+                return if (strip_cr)
+                    countWholeLineShortSimd(2, true, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(2, true, false, watch_nul, slice, pat, saw_nul);
+            } else {
+                return if (strip_cr)
+                    countWholeLineShortSimd(2, false, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(2, false, false, watch_nul, slice, pat, saw_nul);
+            }
+        },
+        3 => {
+            if (ci) {
+                return if (strip_cr)
+                    countWholeLineShortSimd(3, true, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(3, true, false, watch_nul, slice, pat, saw_nul);
+            } else {
+                return if (strip_cr)
+                    countWholeLineShortSimd(3, false, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(3, false, false, watch_nul, slice, pat, saw_nul);
+            }
+        },
+        4 => {
+            if (ci) {
+                return if (strip_cr)
+                    countWholeLineShortSimd(4, true, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(4, true, false, watch_nul, slice, pat, saw_nul);
+            } else {
+                return if (strip_cr)
+                    countWholeLineShortSimd(4, false, true, watch_nul, slice, pat, saw_nul)
+                else
+                    countWholeLineShortSimd(4, false, false, watch_nul, slice, pat, saw_nul);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+pub fn scanWholeLineFinderFast(
+    comptime S: type,
+    comptime watch_nul: bool,
+    sink: *S,
+    matcher: anytype,
+    buf: []const u8,
+    state: *State,
+    config: SearchConfig,
+) SliceError!bool {
+    if (comptime !isFinderFastEligibleType(S, @TypeOf(matcher))) unreachable;
+    const is_count = comptime isCountSinkType(S);
+    if (comptime is_count) {
+        return scanWholeLineFinderFastLoop(S, watch_nul, true, false, sink, matcher, buf, state, config);
+    }
+    if (state.line_number != null) {
+        return scanWholeLineFinderFastLoop(S, watch_nul, false, true, sink, matcher, buf, state, config);
+    }
+    return scanWholeLineFinderFastLoop(S, watch_nul, false, false, sink, matcher, buf, state, config);
+}
+
+fn scanWholeLineFinderFastLoop(
+    comptime S: type,
+    comptime watch_nul: bool,
+    comptime is_count: bool,
+    comptime track_ln: bool,
+    sink: *S,
+    matcher: anytype,
+    buf: []const u8,
+    state: *State,
+    config: SearchConfig,
+) SliceError!bool {
+    const start_pos = state.pos;
+    if (start_pos >= buf.len) {
+        if (config.stop != null or config.cancel != null or state.deadline_armed) {
+            if (state_mod.flagIsSet(config)) {
+                state.stopped = true;
+                return false;
+            }
+            if (stopInMatch(state, config)) return false;
+        }
+        return !state.stopped;
+    }
+
+    const has_abort = config.stop != null or config.cancel != null or state.deadline_armed;
+    const pat = matcher.pattern;
+
+    // Tier 1: Branchless SIMD whole-line counter for short patterns (1..4 bytes) in count-only mode.
+    if (comptime is_count) {
+        if (pat.len >= 1 and pat.len <= 4 and state.line_number == null and (start_pos == 0 or buf[start_pos - 1] == '\n')) {
+            if (!has_abort) {
+                var saw_nul = false;
+                const hits = dispatchWholeLineShortSimd(watch_nul, buf[start_pos..], pat, matcher.ignore_case, config.strip_cr, &saw_nul);
+                if (comptime watch_nul) {
+                    if (saw_nul) {
+                        @branchHint(.cold);
+                        const nul_idx = memchr.find(memchr.native_width, buf, start_pos, 0).?;
+                        const safe_end = boundedLineStart(buf, start_pos, nul_idx, config);
+                        var unused_nul = false;
+                        const safe_hits = if (safe_end > start_pos)
+                            dispatchWholeLineShortSimd(false, buf[start_pos..safe_end], pat, matcher.ignore_case, config.strip_cr, &unused_nul)
+                        else
+                            0;
+                        return handleFinderFastNul(S, true, false, sink, buf, start_pos, nul_idx, nul_idx, safe_hits, safe_end, 0, 0, state, config);
+                    }
+                }
+                if (hits > 0) {
+                    state.matched_lines += hits;
+                    state.matches += hits;
+                    state.limit_count += hits;
+                    state.results_out += hits;
+                    state.has_sunk = true;
+                    state.last_line_visited = buf.len;
+                    state.last_abs_end = state.abs_base + @as(u64, buf.len);
+                    state.remembered_until = @max(state.remembered_until, buf.len);
+                }
+                state.pos = buf.len;
+                return !state.stopped;
+            }
+        }
+    }
+
+    // Tier 2: Direct Finder whole-line scan with O(1) boundary checks (zero lineStart / matchWholeLine overhead).
+    var pos = start_pos;
+    var matched_delta: u64 = 0;
+    var last_matched_end: usize = start_pos;
+    var aborted = false;
+    var ln: u64 = if (comptime track_ln) state.line_number.? else 0;
+    var counted_pos: usize = if (comptime track_ln) state.last_line_counted else 0;
+
+    while (pos < buf.len) {
+        if (has_abort) {
+            if (state_mod.flagIsSet(config)) {
+                state.stopped = true;
+                aborted = true;
+                break;
+            }
+            if (stopInMatch(state, config)) {
+                aborted = true;
+                break;
+            }
+        }
+
+        const hit: matcher_mod.Match = if (comptime watch_nul) blk: {
+            var nul_pos: ?usize = null;
+            if (matcher.findWatched(buf, pos, &nul_pos)) |m| {
+                break :blk m;
+            }
+            if (nul_pos) |z| {
+                @branchHint(.cold);
+                return handleFinderFastNul(S, is_count, track_ln, sink, buf, pos, z, z, matched_delta, last_matched_end, ln, counted_pos, state, config);
+            }
+            break;
+        } else blk: {
+            break :blk matcher.find(buf, pos, .earliest) orelse break;
+        };
+
+        if (hit.start < pos or hit.start >= buf.len) break;
+
+        const left_ok = (hit.start == 0 or buf[hit.start - 1] == '\n');
+        var right_ok = false;
+        var next_pos: usize = hit.end;
+        if (hit.end == buf.len) {
+            right_ok = true;
+            next_pos = buf.len;
+        } else if (buf[hit.end] == '\n') {
+            right_ok = true;
+            next_pos = hit.end + 1;
+        } else if (config.strip_cr and buf[hit.end] == '\r') {
+            if (hit.end + 1 == buf.len) {
+                right_ok = true;
+                next_pos = buf.len;
+            } else if (buf[hit.end + 1] == '\n') {
+                right_ok = true;
+                next_pos = hit.end + 2;
+            }
+        }
+
+        if (!(left_ok and right_ok)) {
+            const line_end: usize = if (comptime watch_nul) blk: {
+                const tail = memchr.findSepOrNul(memchr.native_width, buf, hit.end, '\n');
+                if (tail.is_nul) {
+                    @branchHint(.cold);
+                    const z = tail.pos orelse hit.end;
+                    return handleFinderFastNul(S, is_count, track_ln, sink, buf, pos, hit.start, z, matched_delta, last_matched_end, ln, counted_pos, state, config);
+                }
+                break :blk if (tail.pos) |p| p + 1 else buf.len;
+            } else blk: {
+                break :blk if (memchr.find(memchr.native_width, buf, hit.end, '\n')) |p| p + 1 else buf.len;
+            };
+            pos = line_end;
+            continue;
+        }
+
+        if (comptime is_count) {
+            matched_delta += 1;
+            last_matched_end = next_pos;
+            pos = next_pos;
+        } else {
+            const ls = hit.start;
+            const ce = hit.end;
+            if (config.max_line_len > 0 and ce - ls > config.max_line_len) {
+                @branchHint(.unlikely);
+                if (matched_delta > 0) {
+                    state.matched_lines += matched_delta;
+                    state.matches += matched_delta;
+                    state.limit_count += matched_delta;
+                    state.results_out += matched_delta;
+                    state.has_sunk = true;
+                    state.last_line_visited = last_matched_end;
+                    state.last_abs_end = state.abs_base + @as(u64, last_matched_end);
+                    state.remembered_until = @max(state.remembered_until, last_matched_end);
+                    matched_delta = 0;
+                }
+                if (comptime track_ln) {
+                    state.line_number = ln;
+                    state.last_line_counted = counted_pos;
+                }
+                state.limit_count += 1;
+                state.pos = next_pos;
+                const known = BufMatch{ .start = ls, .end = ce, .pattern_id = hit.pattern_id };
+                const keep = try sinkMatched(S, sink, matcher, buf, .{ .start = ls, .end = next_pos }, known, state, config);
+                if (comptime track_ln) {
+                    ln = state.line_number orelse 0;
+                    counted_pos = state.last_line_counted;
+                }
+                if (!keep) return false;
+                if (state.pending_skip_to != null) {
+                    if (!applyInBufferSkip(buf, buf.len, state, config)) return false;
+                    pos = state.pos;
+                    if (comptime track_ln) {
+                        ln = state.line_number orelse 0;
+                        counted_pos = state.last_line_counted;
+                    }
+                    continue;
+                }
+                pos = next_pos;
+                continue;
+            }
+
+            if (comptime track_ln) {
+                if (ls > counted_pos) {
+                    ln += memchr.count(memchr.native_width, buf, counted_pos, ls, '\n');
+                }
+                counted_pos = ls;
+            }
+
+            const bytes = buf[ls..ce];
+            const line_abs = state.abs_base + @as(u64, ls);
+            const fast_line = cfg_mod.Line{
+                .bytes = bytes,
+                .text = bytes,
+                .raw = bytes,
+                .replaced = null,
+                .offset = line_abs,
+                .raw_offset = line_abs,
+                .number = if (comptime track_ln) ln else null,
+                .match = .{
+                    .start = 0,
+                    .end = ce - ls,
+                    .pattern_id = hit.pattern_id,
+                },
+                .matches = &.{},
+                .column = null,
+                .u16_column = null,
+                .binary_status = state.binary_status,
+                .truncated = false,
+                .line_len = ce - ls,
+                .window_start = 0,
+            };
+            const action = state_mod.callSinkAction(S, "matched", sink, .{fast_line});
+            matched_delta += 1;
+            last_matched_end = next_pos;
+            if (comptime track_ln) {
+                if (next_pos > ls and buf[next_pos - 1] == '\n') ln += 1;
+                counted_pos = next_pos;
+            }
+            if (action != .cont) {
+                @branchHint(.unlikely);
+                const line_end_abs = state.abs_base + @as(u64, next_pos);
+                state.matched_lines += matched_delta;
+                state.matches += matched_delta;
+                state.limit_count += matched_delta;
+                state.results_out += matched_delta;
+                state.has_sunk = true;
+                state.last_line_visited = next_pos;
+                state.last_abs_end = line_end_abs;
+                state.remembered_until = @max(state.remembered_until, next_pos);
+                state.pos = next_pos;
+                matched_delta = 0;
+                if (comptime track_ln) {
+                    state.line_number = ln;
+                    state.last_line_counted = counted_pos;
+                }
+                switch (action) {
+                    .cont => unreachable,
+                    .skip_to => |target| {
+                        if (target > line_end_abs) {
+                            state.after_left = 0;
+                            state.ring.clear();
+                            state.pending_skip_to = target;
+                            if (!applyInBufferSkip(buf, buf.len, state, config)) return false;
+                            pos = state.pos;
+                            if (comptime track_ln) {
+                                ln = state.line_number orelse 0;
+                                counted_pos = state.last_line_counted;
+                            }
+                            continue;
+                        }
+                    },
+                    .pause => {
+                        state.paused = true;
+                        state.resume_at = line_end_abs;
+                        state.resume_line = if (comptime track_ln) ln else 0;
+                        state.stopped = true;
+                        return false;
+                    },
+                    .stop => {
+                        state.stopped = true;
+                        return false;
+                    },
+                }
+            }
+            pos = next_pos;
+        }
+    }
+
+    if (matched_delta > 0) {
+        state.matched_lines += matched_delta;
+        state.matches += matched_delta;
+        state.limit_count += matched_delta;
+        state.results_out += matched_delta;
+        state.has_sunk = true;
+        state.last_line_visited = last_matched_end;
+        state.last_abs_end = state.abs_base + @as(u64, last_matched_end);
+        state.remembered_until = @max(state.remembered_until, last_matched_end);
+        if (comptime is_count) {
+            if (state.line_number != null) state_mod.countLines(buf, last_matched_end, state, config);
+        }
+    }
+    if (comptime track_ln) {
+        state.line_number = ln;
+        state.last_line_counted = counted_pos;
+    }
+    const scan_end = if (aborted) pos else buf.len;
+    state.pos = scan_end;
+    if (!aborted and has_abort) {
+        if (state_mod.flagIsSet(config) or stopInMatch(state, config)) {
+            state.stopped = true;
+        }
+    }
+    return !state.stopped;
+}
+
 pub fn canUseFinderFast(
     comptime S: type,
     matcher: anytype,
@@ -1376,6 +1923,18 @@ pub fn matchBufferWithLimit(
                 if (!applyInBufferSkip(buf, effective_limit, state, config)) return false;
             }
             return scanFinderFast(S, false, sink, matcher, buf, state, config);
+        }
+        if (limit >= buf.len and canUseWholeLineFinderFast(S, matcher, state, config)) {
+            if (state.stopped) return false;
+            if (state_mod.flagIsSet(config)) {
+                state.stopped = true;
+                return false;
+            }
+            if (stopInMatch(state, config)) return false;
+            if (state.pending_skip_to != null) {
+                if (!applyInBufferSkip(buf, effective_limit, state, config)) return false;
+            }
+            return scanWholeLineFinderFast(S, false, sink, matcher, buf, state, config);
         }
     }
     if (comptime isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) {

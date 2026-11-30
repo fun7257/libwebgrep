@@ -8139,6 +8139,63 @@ test "search-codec: CRLF end-anchor fast path and streaming gzip" {
         try testing.expectEqual(@as(u64, 1), r_nul.matched_lines);
     }
 
+    // 2. R03_whole_line_x: branchless SIMD (len 1..4) and fast Finder (len >4) whole-line parity
+    {
+        var short_buf = std.ArrayList(u8).empty;
+        defer short_buf.deinit(alloc);
+        try short_buf.appendSlice(alloc, "ok\n");
+        for (0..250) |_| {
+            try short_buf.appendSlice(alloc, "ok\nab\nx\nyz\nOK\nok\r\nnotok\nok \n");
+        }
+        try short_buf.appendSlice(alloc, "ok"); // EOF without trailing '\n'
+
+        inline for (.{ "x", "ok", "xyz", "abcd", "notok" }) |pat| {
+            inline for (.{ libwebgrep_case_sensitive, libwebgrep_case_insensitive }) |cm| {
+                var f = try Finder.init(pat, .{ .case = cm, .unicode_case = false });
+                inline for (.{ false, true }) |strip_cr| {
+                    inline for (.{ BinaryPolicy.quit, BinaryPolicy.none }) |bin_pol| {
+                        var cs_slice = CountOnlySink{};
+                        const r_slice = try searchSlice(CountOnlySink, &cs_slice, short_buf.items, "wl-slice", &f, .{
+                            .whole_line = true,
+                            .strip_cr = strip_cr,
+                            .binary = bin_pol,
+                        });
+                        var reader = std.Io.Reader.fixed(short_buf.items);
+                        var cs_stream = CountOnlySink{};
+                        const r_stream = try searchReader(CountOnlySink, alloc, &cs_stream, &reader, "wl-stream", &f, .{
+                            .whole_line = true,
+                            .strip_cr = strip_cr,
+                            .binary = bin_pol,
+                            .buffer_size = 128,
+                        });
+                        var ref_rec = Rec{};
+                        defer ref_rec.deinit(alloc);
+                        const r_ref = try searchSlice(Rec, &ref_rec, short_buf.items, "wl-ref", &f, .{
+                            .whole_line = true,
+                            .strip_cr = strip_cr,
+                            .binary = bin_pol,
+                            .line_numbers = true,
+                        });
+                        try testing.expectEqual(r_ref.matched_lines, r_slice.matched_lines);
+                        try testing.expectEqual(r_ref.matched_lines, r_stream.matched_lines);
+                    }
+                }
+            }
+        }
+
+        // Whole-line SIMD binary NUL quit stops before NUL line
+        var f_ok = try Finder.init("ok", .{});
+        const wl_nul = "ok\nab\nok\nok\x00\nok\nok\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\n";
+        var cs_wnul = CountOnlySink{};
+        const r_wnul = try searchSlice(CountOnlySink, &cs_wnul, wl_nul, "wl-nul", &f_ok, .{
+            .whole_line = true,
+            .strip_cr = false,
+            .binary = .quit,
+        });
+        try testing.expectEqual(Outcome.binary_quit, r_wnul.outcome);
+        try testing.expectEqual(@as(u64, 2), r_wnul.matched_lines);
+    }
+
     // 4. F01_gzip_z: streaming gzip searchReader parity across >512 KiB compressed stream
     {
         var plain = std.ArrayList(u8).empty;
@@ -8166,6 +8223,9 @@ test "search-codec: CRLF end-anchor fast path and streaming gzip" {
         try testing.expectEqual(@as(u64, 1000), r_gz.matched_lines);
     }
 }
+
+const libwebgrep_case_sensitive = @import("../matcher.zig").CaseMode.sensitive;
+const libwebgrep_case_insensitive = @import("../matcher.zig").CaseMode.insensitive;
 
 test {
     _ = @import("challenger_test.zig");

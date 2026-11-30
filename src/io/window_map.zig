@@ -19,6 +19,33 @@ const sink_mod = @import("../sink.zig");
 
 pub const window_len: usize = 8 * 1024 * 1024;
 
+/// True on platforms where zero-copy windowed `mmap` (`searchFileWindowed`) is supported
+/// without missing libc symbols: Linux (direct syscalls), Darwin (`libSystem`), and BSDs
+/// when `builtin.link_libc` is true.
+pub const supported_platform: bool = switch (builtin.os.tag) {
+    .linux => true,
+    .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst => true,
+    .freebsd, .openbsd, .netbsd, .dragonfly => builtin.link_libc,
+    else => false,
+};
+
+inline fn adviseWindowSequential(mapped: []align(std.heap.page_size_min) u8) void {
+    if (comptime @TypeOf(std.posix.MADV) != void and @hasDecl(std.posix.MADV, "SEQUENTIAL")) {
+        std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
+    }
+}
+
+inline fn unmapWindow(mapped: []align(std.heap.page_size_min) u8) void {
+    // On Darwin/BSD, hint MADV.FREE before unmapping so XNU/BSD releases the window's
+    // resident pages promptly and keeps `--mmap` peak RSS bounded near ~8–12 MiB.
+    if (comptime builtin.os.tag != .linux) {
+        if (comptime @TypeOf(std.posix.MADV) != void and @hasDecl(std.posix.MADV, "FREE")) {
+            std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.FREE) catch {};
+        }
+    }
+    std.posix.munmap(mapped);
+}
+
 pub const WindowSearchOutcome = union(enum) {
     done: sink_mod.Result,
     fallback,
@@ -27,7 +54,7 @@ pub const WindowSearchOutcome = union(enum) {
 /// Returns true when `config` and `matcher` satisfy every invariant required for
 /// independent per-window `searchSlice` execution without changing semantics.
 pub fn isEligible(matcher: anytype, config: searcher.SearchConfig) bool {
-    if (comptime builtin.os.tag != .linux) return false;
+    if (comptime !supported_platform) return false;
     if (config.compression != .none) return false;
     if (config.encoding != .none and config.encoding != .auto) return false;
     if (config.charset != null) return false;
@@ -98,7 +125,7 @@ pub fn searchFileWindowedSized(
     win_size: usize,
 ) !WindowSearchOutcome {
     _ = io;
-    if (comptime builtin.os.tag != .linux) return .fallback;
+    if (comptime !supported_platform) return .fallback;
     if (!isEligible(matcher, config)) return .fallback;
     if (win_size == 0) return .fallback;
     matcher_mod.validateMatcher(@TypeOf(matcher));
@@ -145,9 +172,9 @@ pub fn searchFileWindowedSized(
             return error.ReadFailed;
         };
         var still_mapped = true;
-        defer if (still_mapped) std.posix.munmap(mapped);
+        defer if (still_mapped) unmapWindow(mapped);
 
-        std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
+        adviseWindowSequential(mapped);
         const slice = mapped[delta .. delta + valid_len];
 
         if (offset == 0 and config.encoding == .auto) {
@@ -159,7 +186,7 @@ pub fn searchFileWindowedSized(
             slice
         else blk: {
             const last_nl = memchr.findLast(memchr.native_width, slice, 0, slice.len, sep) orelse {
-                std.posix.munmap(mapped);
+                unmapWindow(mapped);
                 still_mapped = false;
                 if (offset == 0) return .fallback;
                 const rem_len: usize = @intCast(remaining);
@@ -171,8 +198,8 @@ pub fn searchFileWindowedSized(
                     file.handle,
                     map_off,
                 ) catch return error.ReadFailed;
-                defer std.posix.munmap(rem_mapped);
-                std.posix.madvise(rem_mapped.ptr, rem_mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
+                defer unmapWindow(rem_mapped);
+                adviseWindowSequential(rem_mapped);
                 var rem_cfg = config;
                 if (track_line_numbers) rem_cfg.initial_line_number = next_line_no;
                 const rem_res = try searchWindowSlice(S, sink, rem_mapped[delta..rem_len], offset, name, matcher, rem_cfg);
@@ -356,7 +383,13 @@ fn readPositional(self: *Reader, dest: []u8) ReadError!usize {
 fn adviseDontNeed(memory: []align(std.heap.page_size_min) u8) void {
     switch (comptime builtin.os.tag) {
         .windows, .wasi => {},
+        .linux => {
+            if (comptime @TypeOf(std.posix.MADV) == void) return;
+            if (comptime !@hasDecl(std.posix.MADV, "DONTNEED")) return;
+            std.posix.madvise(memory.ptr, memory.len, std.posix.MADV.DONTNEED) catch {};
+        },
         else => {
+            if (comptime !builtin.os.tag.isDarwin() and !builtin.link_libc) return;
             if (comptime @TypeOf(std.posix.MADV) == void) return;
             if (comptime !@hasDecl(std.posix.MADV, "DONTNEED")) return;
             std.posix.madvise(memory.ptr, memory.len, std.posix.MADV.DONTNEED) catch {};
@@ -434,7 +467,7 @@ fn TestLineSink(comptime track_tail: bool) type {
 }
 
 test "searchFileWindowedSized multi-window CountSink and line-numbered parity vs searchSlice" {
-    if (comptime builtin.os.tag != .linux) return;
+    if (comptime !supported_platform) return;
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -526,7 +559,7 @@ test "searchFileWindowedSized multi-window CountSink and line-numbered parity vs
 }
 
 test "searchFileWindowedSized preserves CRLF across window boundaries" {
-    if (comptime builtin.os.tag != .linux) return;
+    if (comptime !supported_platform) return;
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -583,7 +616,7 @@ test "searchFileWindowedSized preserves CRLF across window boundaries" {
 }
 
 test "searchFileWindowedSized stops on mid-window NUL with binary quit" {
-    if (comptime builtin.os.tag != .linux) return;
+    if (comptime !supported_platform) return;
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -632,7 +665,7 @@ test "searchFileWindowedSized stops on mid-window NUL with binary quit" {
 }
 
 test "searchFileWindowedSized handles > window single-line fallback, mid-file long line, and BOM fallback" {
-    if (comptime builtin.os.tag != .linux) return;
+    if (comptime !supported_platform) return;
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -747,7 +780,7 @@ fn TestOffsetSink(comptime fast_line: bool) type {
 }
 
 test "searchFileWindowedSized preserves absolute byte_offset and raw_offset across windows" {
-    if (comptime builtin.os.tag != .linux) return;
+    if (comptime !supported_platform) return;
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;

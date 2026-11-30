@@ -13,16 +13,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const internal = @import("libwebgrep_internal");
 
-const FileRa = struct {
-    file: std.Io.File,
-    io: std.Io,
-
-    fn readAt(ctx: ?*anyopaque, offset: u64, dest: []u8) anyerror!usize {
-        const self: *FileRa = @ptrCast(@alignCast(ctx.?));
-        return self.file.readPositional(self.io, &.{dest}, offset);
-    }
-};
-
 const MatchCounter = struct {
     matches: u64 = 0,
     bytes: u64 = 0,
@@ -42,6 +32,7 @@ const MatchCounter = struct {
 const CountSink = struct {};
 
 fn peakRssBytes() u64 {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return 0;
     const ru = std.posix.getrusage(0);
     const raw: u64 = @intCast(ru.maxrss);
     // macOS reports bytes, Linux reports KiB.
@@ -109,8 +100,9 @@ pub fn main(init: std.process.Init) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const size = try file.length(io);
-    var fra = FileRa{ .file = file, .io = io };
-    const ra = internal.probe.RandomAccess{ .ctx = &fra, .read_at = FileRa.readAt, .size = size };
+    var fra = internal.platform.ParallelFileReader.init(io, file);
+    defer fra.deinit();
+    const ra = internal.probe.RandomAccess{ .ctx = &fra, .read_at = internal.platform.ParallelFileReader.readAtCallback, .size = size };
 
     var lit = try internal.Finder.init(switch (pat[0]) {
         'r' => "QQQ_RARE_TOKEN",

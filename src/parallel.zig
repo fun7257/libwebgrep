@@ -144,14 +144,14 @@ const Shared = struct {
     /// Additional sub-worker threads currently leased to intra-source parallel scans.
     extra_workers: std.atomic.Value(u32) = .init(0),
     workers: u32,
-    searches: std.atomic.Value(u64) = .init(0),
-    searches_with_match: std.atomic.Value(u64) = .init(0),
-    matched_lines: std.atomic.Value(u64) = .init(0),
-    matches: std.atomic.Value(u64) = .init(0),
-    bytes_searched: std.atomic.Value(u64) = .init(0),
-    bytes_printed: std.atomic.Value(u64) = .init(0),
+    searches: platform.AtomicU64 = .init(0),
+    searches_with_match: platform.AtomicU64 = .init(0),
+    matched_lines: platform.AtomicU64 = .init(0),
+    matches: platform.AtomicU64 = .init(0),
+    bytes_searched: platform.AtomicU64 = .init(0),
+    bytes_printed: platform.AtomicU64 = .init(0),
     request_cap: u64 = 0,
-    request_used: std.atomic.Value(u64) = .init(0),
+    request_used: platform.AtomicU64 = .init(0),
     errors: std.atomic.Value(u32) = .init(0),
     any_match: std.atomic.Value(bool) = .init(false),
     write_failed: std.atomic.Value(bool) = .init(false),
@@ -450,6 +450,7 @@ fn pushRoots(worker: *Worker, roots: []const []const u8) !void {
 }
 
 fn workerMain(shared: *Shared, index: u32) std.Io.Cancelable!void {
+    if (shared.workers > 1) platform.setSearchThreadQos();
     errdefer requestStop(shared);
     var worker = Worker{
         .shared = shared,
@@ -681,12 +682,31 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
         return .cont;
     }
 
-    const file = visit.dir.openFile(shared.io, visit.name, .{}) catch |err| {
+    if (visit.known_size) |ks| {
+        if (ks == 0 and
+            shared.on_event == null and
+            shared.search.compression == .none and
+            (shared.search.encoding == .none or shared.search.encoding == .auto) and
+            shared.search.charset == null and
+            !shared.search.invert and
+            !shared.search.passthru and
+            !shared.search.files_without_match and
+            shared.search.byte_range == null and
+            shared.search.resume_from == 0)
+        {
+            worker.recordSearch(.{ .outcome = .complete, .scanned_all = true }, 0, 0);
+            return .cont;
+        }
+    }
+
+    // `walker.zig` already verified `visit.name` is a regular file; `allow_directory = true`
+    // avoids a redundant hidden `fstat` inside Zig's `dirOpenFilePosix` on every file.
+    const file = visit.dir.openFile(shared.io, visit.name, .{ .allow_directory = true }) catch |err| {
         shared.note(visit.path, err);
         return .cont;
     };
     defer file.close(shared.io);
-    searchOpen(worker, file, visit.path) catch |err| {
+    searchOpen(worker, file, visit.path, visit.known_size) catch |err| {
         shared.note(visit.path, err);
         switch (err) {
             error.OutOfMemory, error.ContextLinesExceeded, error.BudgetExceeded => {
@@ -711,24 +731,14 @@ fn noteSoft(worker: *Worker, path: []const u8, result: searcher.Result) void {
     if (result.soft_error != null) worker.shared.note(path, error.ReadFailed);
 }
 
-fn searchOpen(worker: *Worker, file: std.Io.File, path: []const u8) !void {
-    if (worker.shared.regex) |re| return searchWith(worker, re, file, path);
-    if (worker.shared.regex_set) |rs| return searchWith(worker, rs, file, path);
-    if (worker.shared.many) |many| return searchWith(worker, many, file, path);
-    return searchWith(worker, &worker.finder, file, path);
+fn searchOpen(worker: *Worker, file: std.Io.File, path: []const u8, known_size: ?u64) !void {
+    if (worker.shared.regex) |re| return searchWith(worker, re, file, path, known_size);
+    if (worker.shared.regex_set) |rs| return searchWith(worker, rs, file, path, known_size);
+    if (worker.shared.many) |many| return searchWith(worker, many, file, path, known_size);
+    return searchWith(worker, &worker.finder, file, path, known_size);
 }
 
 const CountTally = struct {};
-
-const FileRa = struct {
-    file: std.Io.File,
-    io: std.Io,
-
-    fn readAt(ctx: ?*anyopaque, offset: u64, dest: []u8) anyerror!usize {
-        const self: *FileRa = @ptrCast(@alignCast(ctx.?));
-        return self.file.readPositional(self.io, &.{dest}, offset);
-    }
-};
 
 /// Atomically leases spare thread capacity from currently parked top-level workers so that
 /// huge-file escalation accelerates skewed directories without ever oversubscribing `shared.workers`.
@@ -799,6 +809,7 @@ fn tryStreamCompressed(
     path: []const u8,
     engine: anytype,
     cfg: searcher.SearchConfig,
+    known_size: ?u64,
 ) !?searcher.Result {
     const shared = worker.shared;
     if (shared.on_event != null or cfg.compression == .none) return null;
@@ -806,17 +817,20 @@ fn tryStreamCompressed(
     if (cfg.max_source_bytes != null or cfg.max_request_bytes != null or cfg.max_decompressed_bytes != null) return null;
     if (cfg.max_compression_ratio == null or cfg.max_compression_ratio.? != std.math.maxInt(u64)) return null;
 
-    const st = file.stat(shared.io) catch return null;
-    if (st.kind != .file) return null;
-    if (st.size == 0) {
+    const file_size: u64 = if (known_size) |ks| ks else blk: {
+        const st = file.stat(shared.io) catch return null;
+        if (st.kind != .file) return null;
+        break :blk st.size;
+    };
+    if (file_size == 0) {
         var slice_cfg = cfg;
         slice_cfg.compression = .none;
         return try searcher.searchSlice(S, sink, &.{}, path, engine, slice_cfg);
     }
     const max_comp_size: u64 = 64 * 1024 * 1024;
-    if (st.size > max_comp_size) return null;
+    if (file_size > max_comp_size) return null;
 
-    const need: usize = @intCast(st.size);
+    const need: usize = @intCast(file_size);
     if (worker.scratch.len < need) {
         const alloc_sz = @max(need, @as(usize, 64 * 1024));
         if (worker.scratch.len != 0) shared.allocator.free(worker.scratch);
@@ -902,10 +916,11 @@ fn runFileOrMmap(
     path: []const u8,
     engine: anytype,
     cfg: searcher.SearchConfig,
+    known_size: ?u64,
 ) !searcher.Result {
     const shared = worker.shared;
     if (cfg.compression != .none) {
-        if (try tryStreamCompressed(S, worker, sink, file, path, engine, cfg)) |res| {
+        if (try tryStreamCompressed(S, worker, sink, file, path, engine, cfg, known_size)) |res| {
             return res;
         }
     }
@@ -914,17 +929,20 @@ fn runFileOrMmap(
         (cfg.encoding == .none or cfg.encoding == .auto) and
         cfg.charset == null)
     {
-        const st = file.stat(shared.io) catch null;
-        if (st) |info| {
-            if (info.kind == .file and info.size > 0 and info.size <= std.math.maxInt(usize)) {
+        const regular_size: ?u64 = known_size orelse blk: {
+            const st = file.stat(shared.io) catch break :blk null;
+            break :blk if (st.kind == .file) st.size else null;
+        };
+        if (regular_size) |file_size| {
+            if (file_size > 0 and file_size <= std.math.maxInt(usize)) {
                 if (shared.on_event == null) {
-                    switch (try window_map.searchFileWindowed(S, sink, shared.io, file, info.size, path, engine, cfg)) {
+                    switch (try window_map.searchFileWindowed(S, sink, shared.io, file, file_size, path, engine, cfg)) {
                         .done => |res| return res,
                         .fallback => {},
                     }
                 }
                 var mm = std.Io.File.MemoryMap.create(shared.io, file, .{
-                    .len = @intCast(info.size),
+                    .len = @intCast(file_size),
                     .offset = 0,
                     .protection = .{ .read = true, .write = false },
                     .populate = false,
@@ -939,82 +957,84 @@ fn runFileOrMmap(
             }
         }
     } else if (shared.on_event == null) {
-        const st = file.stat(shared.io) catch null;
-        if (st) |info| {
-            if (info.kind == .file) {
-                if (info.size == 0) {
-                    return searcher.searchSlice(S, sink, &.{}, path, engine, cfg);
-                }
-                if (shared.workers > 1 and
-                    info.size >= 16 * 1024 * 1024 and
-                    !cfg.multiline and
-                    cfg.binary != .report and
-                    cfg.compression == .none and
-                    (cfg.encoding == .none or cfg.encoding == .auto) and
-                    cfg.charset == null and
-                    cfg.max_count == null and
-                    !cfg.exists)
-                {
-                    // Escalate huge regular files (>= 16 MiB) to intra-source parallel scanning
-                    // only when all queued directory/file jobs are already claimed and parked
-                    // workers exist, leasing strictly bounded spare slots so total active threads
-                    // never exceed `shared.workers`.
-                    const claimed = claimExtraWorkers(shared);
-                    if (claimed >= 1) {
-                        defer _ = shared.extra_workers.fetchSub(claimed, .acq_rel);
-                        if (cfg.byte_range == null and cfg.resume_from == 0) {
-                            platform.adviseSequentialFile(file);
-                        }
-                        var fra = FileRa{ .file = file, .io = shared.io };
-                        const ra = probe.RandomAccess{
-                            .ctx = &fra,
-                            .read_at = FileRa.readAt,
-                            .size = info.size,
-                        };
-                        return searcher.searchParallelAt(
-                            S,
-                            shared.allocator,
-                            shared.io,
-                            sink,
-                            ra,
-                            path,
-                            engine,
-                            cfg,
-                            .{ .workers = 1 + claimed },
-                        );
+        const regular_size: ?u64 = known_size orelse blk: {
+            const st = file.stat(shared.io) catch break :blk null;
+            break :blk if (st.kind == .file) st.size else null;
+        };
+        if (regular_size) |file_size| {
+            if (file_size == 0) {
+                return searcher.searchSlice(S, sink, &.{}, path, engine, cfg);
+            }
+            if (shared.workers > 1 and
+                file_size >= 16 * 1024 * 1024 and
+                !cfg.multiline and
+                cfg.binary != .report and
+                cfg.compression == .none and
+                (cfg.encoding == .none or cfg.encoding == .auto) and
+                cfg.charset == null and
+                cfg.max_count == null and
+                !cfg.exists)
+            {
+                // Escalate huge regular files (>= 16 MiB) to intra-source parallel scanning
+                // only when all queued directory/file jobs are already claimed and parked
+                // workers exist, leasing strictly bounded spare slots so total active threads
+                // never exceed `shared.workers`.
+                const claimed = claimExtraWorkers(shared);
+                if (claimed >= 1) {
+                    defer _ = shared.extra_workers.fetchSub(claimed, .acq_rel);
+                    if (cfg.byte_range == null and cfg.resume_from == 0) {
+                        platform.adviseSequentialFile(file);
                     }
+                    var fra = platform.ParallelFileReader.init(shared.io, file);
+                    defer fra.deinit();
+                    const ra = probe.RandomAccess{
+                        .ctx = &fra,
+                        .read_at = platform.ParallelFileReader.readAtCallback,
+                        .size = file_size,
+                    };
+                    return searcher.searchParallelAt(
+                        S,
+                        shared.allocator,
+                        shared.io,
+                        sink,
+                        ra,
+                        path,
+                        engine,
+                        cfg,
+                        .{ .workers = 1 + claimed },
+                    );
                 }
-                // Small regular file fast path: read exact size in one `pread` into reusable
-                // `worker.scratch` and invoke `searchSlice` directly (avoiding EOF second `pread`
-                // and `drive()` streaming state-machine overhead).
-                const small_cap: u64 = 256 * 1024;
-                if (info.size <= small_cap and
-                    cfg.byte_range == null and
-                    cfg.resume_from == 0 and
-                    cfg.max_source_bytes == null and
-                    cfg.max_request_bytes == null and
-                    cfg.compression == .none and
-                    (cfg.encoding == .none or cfg.encoding == .auto) and
-                    cfg.charset == null)
-                {
-                    const need: usize = @intCast(info.size);
-                    if (worker.scratch.len < need) {
-                        const alloc_sz = @max(need, @as(usize, 64 * 1024));
-                        if (worker.scratch.len != 0) shared.allocator.free(worker.scratch);
-                        worker.scratch = &.{};
-                        worker.scratch = try shared.allocator.alloc(u8, alloc_sz);
-                    }
-                    var got: usize = 0;
-                    while (got < need) {
-                        var iov = [_][]u8{worker.scratch[got..need]};
-                        const n = file.readPositional(shared.io, &iov, got) catch break;
-                        if (n == 0) break;
-                        got += n;
-                    }
-                    var slice_cfg = cfg;
-                    if (slice_cfg.decode_allocator == null) slice_cfg.decode_allocator = shared.allocator;
-                    return searcher.searchSlice(S, sink, worker.scratch[0..got], path, engine, slice_cfg);
+            }
+            // Small regular file fast path: read exact size in one `pread` into reusable
+            // `worker.scratch` and invoke `searchSlice` directly (avoiding EOF second `pread`
+            // and `drive()` streaming state-machine overhead).
+            const small_cap: u64 = 256 * 1024;
+            if (file_size <= small_cap and
+                cfg.byte_range == null and
+                cfg.resume_from == 0 and
+                cfg.max_source_bytes == null and
+                cfg.max_request_bytes == null and
+                cfg.compression == .none and
+                (cfg.encoding == .none or cfg.encoding == .auto) and
+                cfg.charset == null)
+            {
+                const need: usize = @intCast(file_size);
+                if (worker.scratch.len < need) {
+                    const alloc_sz = @max(need, @as(usize, 64 * 1024));
+                    if (worker.scratch.len != 0) shared.allocator.free(worker.scratch);
+                    worker.scratch = &.{};
+                    worker.scratch = try shared.allocator.alloc(u8, alloc_sz);
                 }
+                var got: usize = 0;
+                while (got < need) {
+                    var iov = [_][]u8{worker.scratch[got..need]};
+                    const n = file.readPositional(shared.io, &iov, got) catch break;
+                    if (n == 0) break;
+                    got += n;
+                }
+                var slice_cfg = cfg;
+                if (slice_cfg.decode_allocator == null) slice_cfg.decode_allocator = shared.allocator;
+                return searcher.searchSlice(S, sink, worker.scratch[0..got], path, engine, slice_cfg);
             }
         }
     }
@@ -1191,7 +1211,7 @@ fn fileHeadHasNul(io: std.Io, file: std.Io.File, worker: *Worker) bool {
     return std.mem.findScalar(u8, stack_buf[0..got], 0) != null;
 }
 
-fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const u8) !void {
+fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const u8, known_size: ?u64) !void {
     const shared = worker.shared;
     var cfg = worker.config();
     if (cfg.compression == .auto) {
@@ -1218,11 +1238,11 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
 
     var result = if (shared.emit == .count and shared.count_lines_only) blk: {
         var count_sink = CountTally{};
-        break :blk try runFileOrMmap(CountTally, worker, &count_sink, file, path, engine, cfg);
+        break :blk try runFileOrMmap(CountTally, worker, &count_sink, file, path, engine, cfg, known_size);
     } else if (direct_out and shared.emit == .files_with_matches) blk: {
         cfg.exists = true;
         var count_sink = CountTally{};
-        break :blk try runFileOrMmap(CountTally, worker, &count_sink, file, path, engine, cfg);
+        break :blk try runFileOrMmap(CountTally, worker, &count_sink, file, path, engine, cfg, known_size);
     } else if (direct_out and shared.emit == .text) blk: {
         const defer_bin_flush = cfg.binary == .quit and !cfg.null_data;
         if (shared.only_matching and cfg.replacement != null) {
@@ -1236,7 +1256,7 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .multiline = cfg.multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.only_matching_replace), worker, &text_sink, file, path, engine, cfg);
+            break :blk try runFileOrMmap(FastLineSink(.only_matching_replace), worker, &text_sink, file, path, engine, cfg, known_size);
         } else if (shared.only_matching) {
             var text_sink = FastLineSink(.only_matching){
                 .worker = worker,
@@ -1248,7 +1268,7 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .multiline = cfg.multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.only_matching), worker, &text_sink, file, path, engine, cfg);
+            break :blk try runFileOrMmap(FastLineSink(.only_matching), worker, &text_sink, file, path, engine, cfg, known_size);
         } else if (cfg.replacement != null) {
             var text_sink = FastLineSink(.replace){
                 .worker = worker,
@@ -1260,7 +1280,7 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .multiline = cfg.multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.replace), worker, &text_sink, file, path, engine, cfg);
+            break :blk try runFileOrMmap(FastLineSink(.replace), worker, &text_sink, file, path, engine, cfg, known_size);
         } else {
             var text_sink = FastLineSink(.line){
                 .worker = worker,
@@ -1272,7 +1292,7 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .multiline = cfg.multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.line), worker, &text_sink, file, path, engine, cfg);
+            break :blk try runFileOrMmap(FastLineSink(.line), worker, &text_sink, file, path, engine, cfg, known_size);
         }
     } else blk: {
         var sink = Tally{
@@ -1280,7 +1300,7 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
             .stop_file = shared.emit == .files_with_matches,
             .source_id = path,
         };
-        break :blk try runFileOrMmap(Tally, worker, &sink, file, path, engine, cfg);
+        break :blk try runFileOrMmap(Tally, worker, &sink, file, path, engine, cfg, known_size);
     };
 
     // Match ripgrep binary-quit parity on directory walks: when binary-quit triggers
@@ -1789,6 +1809,62 @@ test "direct text and count walks suppress pre-NUL matches when binary-quit trig
     }
 }
 
+test "directory walk skips opening zero-byte files cleanly and supports mmap on macOS/Linux" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty1.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty2.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hit.txt", .data = "alpha\nneedle\nomega\n" });
+
+    const root = try tempRoot(tmp.dir);
+    defer testing.allocator.free(root);
+
+    // Non-mmap directory walk: all 3 files counted in `searches`, only hit.txt matches.
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var saw = false;
+        const stats = try run(testing.allocator, io, .{
+            .pattern = "needle",
+            .roots = &.{root},
+            .walk = .{ .threads = 1 },
+            .emit = .count,
+            .count_lines_only = true,
+            .write_output = true,
+            .stdout = &out.writer,
+            .saw_output = &saw,
+        });
+        try testing.expectEqual(@as(u64, 3), stats.searches);
+        try testing.expectEqual(@as(u64, 1), stats.searches_with_match);
+        try testing.expectEqual(@as(u64, 1), stats.matched_lines);
+        try testing.expectEqual(@as(u32, 0), stats.errors);
+    }
+
+    // Mmap directory walk: exact parity.
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var saw = false;
+        const stats = try run(testing.allocator, io, .{
+            .pattern = "needle",
+            .roots = &.{root},
+            .walk = .{ .threads = 1 },
+            .use_mmap = true,
+            .emit = .count,
+            .count_lines_only = true,
+            .write_output = true,
+            .stdout = &out.writer,
+            .saw_output = &saw,
+        });
+        try testing.expectEqual(@as(u64, 3), stats.searches);
+        try testing.expectEqual(@as(u64, 1), stats.searches_with_match);
+        try testing.expectEqual(@as(u64, 1), stats.matched_lines);
+        try testing.expectEqual(@as(u32, 0), stats.errors);
+    }
+}
+
 test {
     _ = window_map;
+    _ = platform;
 }

@@ -11,6 +11,20 @@ const ignore = @import("ignore.zig");
 const list_dir = @import("list_dir.zig");
 const types = @import("types.zig");
 
+const AtomicU64 = if (builtin.single_threaded) struct {
+    raw: u64 = 0,
+
+    inline fn init(v: u64) @This() {
+        return .{ .raw = v };
+    }
+
+    inline fn fetchAdd(self: *@This(), delta: u64, _: std.builtin.AtomicOrder) u64 {
+        const prev = self.raw;
+        self.raw +%= delta;
+        return prev;
+    }
+} else std.atomic.Value(u64);
+
 pub const SortBy = enum {
     none,
     path,
@@ -96,6 +110,9 @@ pub const Visit = struct {
     dir: std.Io.Dir,
     name: []const u8,
     size: u64,
+    /// Exact regular-file byte length when already known from bulk directory listing or stat
+    /// (e.g. macOS `getattrlistbulk`), avoiding a redundant `fstat` in downstream searchers.
+    known_size: ?u64 = null,
 };
 
 pub const Host = struct {
@@ -131,12 +148,15 @@ pub const Job = struct {
     allocator: std.mem.Allocator,
     /// When non-null, this job visits only these filenames without listing the directory. Names are freed by this job.
     files: ?[][]u8 = null,
+    /// Optional 1:1 known file sizes corresponding to `files`. Freed by this job when non-null.
+    file_sizes: ?[]?u64 = null,
 
     pub fn destroy(self: *Job, io: std.Io) void {
         if (self.files) |names| {
             for (names) |name| self.allocator.free(name);
             self.allocator.free(names);
         }
+        if (self.file_sizes) |sizes| self.allocator.free(sizes);
         if (self.dir) |d| d.close(io);
         self.allocator.free(self.rel);
         self.allocator.destroy(self);
@@ -156,7 +176,7 @@ pub const Session = struct {
     globs_prepared: bool = false,
     types_prepared: bool = false,
     ignore_prepared: bool = false,
-    entries_visited: std.atomic.Value(u64) = .init(0),
+    entries_visited: AtomicU64 = .init(0),
 
     pub fn init(gpa: std.mem.Allocator) Session {
         return .{
@@ -286,7 +306,7 @@ pub fn createRoot(host: *Host, root_path: []const u8) !*Job {
     var ancestors: ?*const AncestorNode = null;
     if (host.config.follow_symlinks) {
         if (root_id) |id| {
-            if (id.dev != 0 or id.ino != 0) {
+            if (!id.isZero()) {
                 ancestors = try allocAncestor(host, null, id);
             }
         }
@@ -332,11 +352,8 @@ fn openJobDir(host: *Host, job: *const Job) !std.Io.Dir {
     if (job.rel.len == 0) return openRoot(host.io, job.root, follow);
     if (job.root.len == 0) return openRoot(host.io, job.rel, follow);
     var stack_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (job.root.len + 1 + job.rel.len <= stack_path.len) {
-        @memcpy(stack_path[0..job.root.len], job.root);
-        stack_path[job.root.len] = '/';
-        @memcpy(stack_path[job.root.len + 1 ..][0..job.rel.len], job.rel);
-        return openRoot(host.io, stack_path[0 .. job.root.len + 1 + job.rel.len], follow);
+    if (joinRootRel(&stack_path, job.root, job.rel)) |joined| {
+        return openRoot(host.io, joined, follow);
     }
     const heap_path = try displayPath(host.allocator, job.root, job.rel);
     defer host.allocator.free(heap_path);
@@ -367,14 +384,15 @@ pub fn process(host: *Host, job: *Job) void {
             return;
         });
         defer if (job.dir == null) dir.close(host.io);
-        for (names) |name| {
+        for (names, 0..) |name, idx| {
             if (host.stop.load(.acquire)) return;
             var rel_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const rel = joinRel(&rel_buf, job.rel, name) catch {
                 report(host, job, name, error.NameTooLong);
                 continue;
             };
-            visitCheckedFile(host, job, dir, name, rel, null);
+            const ks: ?u64 = if (job.file_sizes) |sizes| sizes[idx] else null;
+            visitCheckedFile(host, job, dir, name, rel, ks);
         }
         return;
     }
@@ -398,7 +416,7 @@ pub fn process(host: *Host, job: *Job) void {
                     if (id.dev != job.dev) return;
                     job.dev = id.dev;
                 }
-                if (host.config.follow_symlinks and (id.dev != 0 or id.ino != 0)) {
+                if (host.config.follow_symlinks and !id.isZero()) {
                     if (hasAncestor(job.ancestors, id)) {
                         report(host, job, "", error.SymLinkLoop);
                         return;
@@ -407,10 +425,6 @@ pub fn process(host: *Host, job: *Job) void {
                 }
             } else |_| {}
         }
-        job.ignore = loadRules(host, dir, job.ignore, job.rel.len) catch |err| {
-            report(host, job, "", err);
-            return;
-        };
     }
 
     if (host.config.sort_by != .none) {
@@ -420,31 +434,205 @@ pub fn process(host: *Host, job: *Job) void {
     }
 }
 
-fn processUnsorted(host: *Host, job: *Job, dir: std.Io.Dir, dir_ctx: *DirContext) void {
+const IgnorePresence = struct {
+    has_git: bool = false,
+    has_gitignore: bool = false,
+    has_ignore: bool = false,
+    has_rgignore: bool = false,
+
+    inline fn observe(self: *IgnorePresence, name: []const u8) void {
+        if (name.len < 4 or name[0] != '.') return;
+        if (comptime builtin.os.tag.isDarwin() or builtin.os.tag == .windows) {
+            if (name.len == 4 and std.ascii.eqlIgnoreCase(name, ".git")) {
+                self.has_git = true;
+            } else if (name.len == 7 and std.ascii.eqlIgnoreCase(name, ".ignore")) {
+                self.has_ignore = true;
+            } else if (name.len == 9 and std.ascii.eqlIgnoreCase(name, ".rgignore")) {
+                self.has_rgignore = true;
+            } else if (name.len == 10 and std.ascii.eqlIgnoreCase(name, ".gitignore")) {
+                self.has_gitignore = true;
+            }
+        } else {
+            if (name.len == 4 and std.mem.eql(u8, name, ".git")) {
+                self.has_git = true;
+            } else if (name.len == 7 and std.mem.eql(u8, name, ".ignore")) {
+                self.has_ignore = true;
+            } else if (name.len == 9 and std.mem.eql(u8, name, ".rgignore")) {
+                self.has_rgignore = true;
+            } else if (name.len == 10 and std.mem.eql(u8, name, ".gitignore")) {
+                self.has_gitignore = true;
+            }
+        }
+    }
+
+    inline fn anyRelevant(self: IgnorePresence, sw: ignore.LayerSwitch, prefix: usize) bool {
+        return (sw.exclude and prefix == 0 and self.has_git) or
+            (sw.vcs and self.has_gitignore) or
+            (sw.dot and (self.has_ignore or self.has_rgignore));
+    }
+};
+
+const BufferedEntry = struct {
+    offset: usize,
+    len: usize,
+    kind: std.Io.File.Kind,
+    size: ?u64 = null,
+};
+
+const EntryStore = struct {
+    allocator: std.mem.Allocator,
+    stack_names: [4096]u8 = undefined,
+    stack_names_len: usize = 0,
+    heap_names: std.ArrayList(u8) = .empty,
+    use_heap_names: bool = false,
+
+    stack_entries: [128]BufferedEntry = undefined,
+    stack_entries_len: usize = 0,
+    heap_entries: std.ArrayList(BufferedEntry) = .empty,
+    use_heap_entries: bool = false,
+
+    fn deinit(self: *EntryStore) void {
+        self.heap_names.deinit(self.allocator);
+        self.heap_entries.deinit(self.allocator);
+    }
+
+    fn append(self: *EntryStore, name: []const u8, kind: std.Io.File.Kind, size: ?u64) error{OutOfMemory}!void {
+        const offset: usize = if (!self.use_heap_names) blk: {
+            if (self.stack_names_len + name.len <= self.stack_names.len) {
+                const off = self.stack_names_len;
+                @memcpy(self.stack_names[off..][0..name.len], name);
+                self.stack_names_len += name.len;
+                break :blk off;
+            }
+            try self.heap_names.ensureTotalCapacity(self.allocator, @max(self.stack_names_len + name.len, 8192));
+            self.heap_names.appendSliceAssumeCapacity(self.stack_names[0..self.stack_names_len]);
+            self.use_heap_names = true;
+            const off = self.heap_names.items.len;
+            try self.heap_names.appendSlice(self.allocator, name);
+            break :blk off;
+        } else blk: {
+            const off = self.heap_names.items.len;
+            try self.heap_names.appendSlice(self.allocator, name);
+            break :blk off;
+        };
+
+        const item = BufferedEntry{
+            .offset = offset,
+            .len = name.len,
+            .kind = kind,
+            .size = size,
+        };
+        if (!self.use_heap_entries) {
+            if (self.stack_entries_len < self.stack_entries.len) {
+                self.stack_entries[self.stack_entries_len] = item;
+                self.stack_entries_len += 1;
+                return;
+            }
+            try self.heap_entries.ensureTotalCapacity(self.allocator, 256);
+            self.heap_entries.appendSliceAssumeCapacity(self.stack_entries[0..self.stack_entries_len]);
+            self.use_heap_entries = true;
+        }
+        try self.heap_entries.append(self.allocator, item);
+    }
+
+    fn namesSlice(self: *const EntryStore) []const u8 {
+        return if (self.use_heap_names) self.heap_names.items else self.stack_names[0..self.stack_names_len];
+    }
+
+    fn entriesSlice(self: *const EntryStore) []const BufferedEntry {
+        return if (self.use_heap_entries) self.heap_entries.items else self.stack_entries[0..self.stack_entries_len];
+    }
+};
+
+noinline fn drainUnsortedEntries(
+    host: *Host,
+    job: *Job,
+    dir: std.Io.Dir,
+    store: *EntryStore,
+    presence: *IgnorePresence,
+) bool {
     const scratch = host.allocator.alignedAlloc(
         u8,
         std.mem.Alignment.fromByteUnits(@alignOf(usize)),
         list_dir.buffer_len,
     ) catch |err| {
         report(host, job, "", err);
-        return;
+        return false;
     };
     defer host.allocator.free(scratch);
 
     var lister = list_dir.Lister.init(dir, scratch);
-    var entries: [64]std.Io.Dir.Entry = undefined;
-    var batch: FileBatch = .{};
+    var entries: [64]list_dir.RichEntry = undefined;
     while (!host.stop.load(.acquire)) {
-        const n = lister.fill(host.io, &entries) catch |err| {
+        const n = lister.fillRich(host.io, &entries) catch |err| {
             report(host, job, "", err);
-            return;
+            return false;
         };
         if (n == 0) break;
         for (entries[0..n]) |entry| {
-            if (host.stop.load(.acquire)) break;
-            handleEntry(host, job, dir, dir_ctx, entry.name, entry.kind, &batch);
-            if (batch.len == file_batch) flushFiles(host, job, dir, &batch);
+            if (entry.name.len == 0) continue;
+            presence.observe(entry.name);
+            store.append(entry.name, entry.kind, entry.size) catch |err| {
+                report(host, job, entry.name, err);
+                return false;
+            };
         }
+    }
+    return true;
+}
+
+fn processUnsorted(host: *Host, job: *Job, dir: std.Io.Dir, dir_ctx: *DirContext) void {
+    if (!host.config.read_ignore) {
+        const scratch = host.allocator.alignedAlloc(
+            u8,
+            std.mem.Alignment.fromByteUnits(@alignOf(usize)),
+            list_dir.buffer_len,
+        ) catch |err| {
+            report(host, job, "", err);
+            return;
+        };
+        defer host.allocator.free(scratch);
+
+        var lister = list_dir.Lister.init(dir, scratch);
+        var entries: [64]list_dir.RichEntry = undefined;
+        var batch: FileBatch = .{};
+        while (!host.stop.load(.acquire)) {
+            const n = lister.fillRich(host.io, &entries) catch |err| {
+                report(host, job, "", err);
+                return;
+            };
+            if (n == 0) break;
+            for (entries[0..n]) |entry| {
+                if (host.stop.load(.acquire)) break;
+                handleEntry(host, job, dir, dir_ctx, entry.name, entry.kind, entry.size, &batch);
+                if (batch.len == file_batch) flushFiles(host, job, dir, &batch);
+            }
+        }
+        flushFiles(host, job, dir, &batch);
+        return;
+    }
+
+    var store = EntryStore{ .allocator = host.allocator };
+    defer store.deinit();
+    var presence = IgnorePresence{};
+
+    if (!drainUnsortedEntries(host, job, dir, &store, &presence)) return;
+    if (host.stop.load(.acquire)) return;
+
+    if (presence.anyRelevant(host.config.ignore_switches, job.rel.len)) {
+        job.ignore = loadRulesFiltered(host, dir, job.ignore, job.rel.len, presence) catch |err| {
+            report(host, job, "", err);
+            return;
+        };
+    }
+
+    const names = store.namesSlice();
+    var batch: FileBatch = .{};
+    for (store.entriesSlice()) |e| {
+        if (host.stop.load(.acquire)) break;
+        const name = names[e.offset..][0..e.len];
+        handleEntry(host, job, dir, dir_ctx, name, e.kind, e.size, &batch);
+        if (batch.len == file_batch) flushFiles(host, job, dir, &batch);
     }
     flushFiles(host, job, dir, &batch);
 }
@@ -453,6 +641,7 @@ const SortedEntry = struct {
     offset: usize,
     len: usize,
     kind: std.Io.File.Kind,
+    size: ?u64 = null,
 };
 
 const SortedEntryCtx = struct {
@@ -473,6 +662,7 @@ noinline fn drainSortedEntries(
     dir: std.Io.Dir,
     names_buf: *std.ArrayList(u8),
     sorted_entries: *std.ArrayList(SortedEntry),
+    presence: *IgnorePresence,
 ) bool {
     const scratch = host.allocator.alignedAlloc(
         u8,
@@ -485,15 +675,16 @@ noinline fn drainSortedEntries(
     defer host.allocator.free(scratch);
 
     var lister = list_dir.Lister.init(dir, scratch);
-    var entries: [64]std.Io.Dir.Entry = undefined;
+    var entries: [64]list_dir.RichEntry = undefined;
     while (!host.stop.load(.acquire)) {
-        const n = lister.fill(host.io, &entries) catch |err| {
+        const n = lister.fillRich(host.io, &entries) catch |err| {
             report(host, job, "", err);
             return false;
         };
         if (n == 0) break;
         for (entries[0..n]) |entry| {
             if (entry.name.len == 0) continue;
+            presence.observe(entry.name);
             const offset = names_buf.items.len;
             names_buf.appendSlice(host.allocator, entry.name) catch |err| {
                 report(host, job, entry.name, err);
@@ -503,6 +694,7 @@ noinline fn drainSortedEntries(
                 .offset = offset,
                 .len = entry.name.len,
                 .kind = entry.kind,
+                .size = entry.size,
             }) catch |err| {
                 report(host, job, entry.name, err);
                 return false;
@@ -517,9 +709,17 @@ fn processSorted(host: *Host, job: *Job, dir: std.Io.Dir, dir_ctx: *DirContext) 
     defer names_buf.deinit(host.allocator);
     var sorted_entries: std.ArrayList(SortedEntry) = .empty;
     defer sorted_entries.deinit(host.allocator);
+    var presence = IgnorePresence{};
 
-    if (!drainSortedEntries(host, job, dir, &names_buf, &sorted_entries)) return;
+    if (!drainSortedEntries(host, job, dir, &names_buf, &sorted_entries, &presence)) return;
     if (host.stop.load(.acquire)) return;
+
+    if (host.config.read_ignore and presence.anyRelevant(host.config.ignore_switches, job.rel.len)) {
+        job.ignore = loadRulesFiltered(host, dir, job.ignore, job.rel.len, presence) catch |err| {
+            report(host, job, "", err);
+            return;
+        };
+    }
 
     std.mem.sortUnstable(
         SortedEntry,
@@ -534,7 +734,7 @@ fn processSorted(host: *Host, job: *Job, dir: std.Io.Dir, dir_ctx: *DirContext) 
     for (sorted_entries.items) |se| {
         if (host.stop.load(.acquire)) break;
         const name = names_buf.items[se.offset..][0..se.len];
-        if (handleSortedEntry(host, job, dir, dir_ctx, name, se.kind)) |child_job| {
+        if (handleSortedEntry(host, job, dir, dir_ctx, name, se.kind, se.size)) |child_job| {
             process(host, child_job);
         }
     }
@@ -544,20 +744,21 @@ const file_batch = 16;
 
 const FileBatch = struct {
     names: [file_batch][]const u8 = undefined,
+    sizes: [file_batch]?u64 = undefined,
     storage: [4096]u8 = undefined,
     used: usize = 0,
     len: usize = 0,
     /// Total files already dispatched from this directory, used to adapt batch granularity.
     dispatched: usize = 0,
 
-    fn push(self: *FileBatch, host: *Host, job: *Job, dir: std.Io.Dir, name: []const u8) void {
+    fn push(self: *FileBatch, host: *Host, job: *Job, dir: std.Io.Dir, name: []const u8, known_size: ?u64) void {
         if (name.len > self.storage.len) {
             var rel_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const rel = joinRel(&rel_buf, job.rel, name) catch {
                 report(host, job, name, error.NameTooLong);
                 return;
             };
-            visitCheckedFile(host, job, dir, name, rel, null);
+            visitCheckedFile(host, job, dir, name, rel, known_size);
             return;
         }
         if (self.used + name.len > self.storage.len or self.len == file_batch) {
@@ -567,26 +768,33 @@ const FileBatch = struct {
         @memcpy(slice, name);
         self.used += name.len;
         self.names[self.len] = slice;
+        self.sizes[self.len] = known_size;
         self.len += 1;
     }
 };
 
-fn dispatchFileSlice(host: *Host, job: *Job, dir: std.Io.Dir, names: []const []const u8) void {
-    const child = createFileJob(host, job, names) catch {
-        for (names) |name| {
+fn dispatchFileSlice(
+    host: *Host,
+    job: *Job,
+    dir: std.Io.Dir,
+    names: []const []const u8,
+    sizes: []const ?u64,
+) void {
+    const child = createFileJob(host, job, names, sizes) catch {
+        for (names, 0..) |name, idx| {
             var rel_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const rel = joinRel(&rel_buf, job.rel, name) catch continue;
-            visitCheckedFile(host, job, dir, name, rel, null);
+            visitCheckedFile(host, job, dir, name, rel, sizes[idx]);
         }
         return;
     };
     host.push(host.push_ctx, child) catch |err| {
         child.destroy(host.io);
         report(host, job, "", err);
-        for (names) |name| {
+        for (names, 0..) |name, idx| {
             var rel_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const rel = joinRel(&rel_buf, job.rel, name) catch continue;
-            visitCheckedFile(host, job, dir, name, rel, null);
+            visitCheckedFile(host, job, dir, name, rel, sizes[idx]);
         }
     };
 }
@@ -605,18 +813,19 @@ fn flushFiles(host: *Host, job: *Job, dir: std.Io.Dir, batch: *FileBatch) void {
             idx += 1;
             batch.dispatched += 1;
         }) {
-            const single = [_][]const u8{batch.names[idx]};
-            dispatchFileSlice(host, job, dir, &single);
+            const single_name = [_][]const u8{batch.names[idx]};
+            const single_size = [_]?u64{batch.sizes[idx]};
+            dispatchFileSlice(host, job, dir, &single_name, &single_size);
         }
         while (idx < count) {
             const end = @min(idx + 8, count);
-            dispatchFileSlice(host, job, dir, batch.names[idx..end]);
+            dispatchFileSlice(host, job, dir, batch.names[idx..end], batch.sizes[idx..end]);
             batch.dispatched += end - idx;
             idx = end;
         }
     } else {
         batch.dispatched += count;
-        dispatchFileSlice(host, job, dir, batch.names[0..count]);
+        dispatchFileSlice(host, job, dir, batch.names[0..count], batch.sizes[0..count]);
     }
 }
 
@@ -634,7 +843,7 @@ fn dispatchOrVisitFile(
             host.config.threads > 1 and
             (host.idle == null or host.idle.?.load(.acquire) > 0);
         if (should_batch) {
-            b.push(host, job, dir, name);
+            b.push(host, job, dir, name, known_size);
             return;
         }
     }
@@ -648,6 +857,7 @@ fn handleEntry(
     dir_ctx: *DirContext,
     name: []const u8,
     kind: std.Io.File.Kind,
+    known_size: ?u64,
     batch: *FileBatch,
 ) void {
     if (name.len == 0) return;
@@ -671,7 +881,12 @@ fn handleEntry(
             if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return;
             if (!allowFile(host, rel)) return;
             if (!allowType(host, name)) return;
-            dispatchOrVisitFile(host, job, dir, name, rel, null, batch);
+            if (host.config.max_filesize) |limit| {
+                if (known_size) |sz| {
+                    if (sz > limit) return;
+                }
+            }
+            dispatchOrVisitFile(host, job, dir, name, rel, known_size, batch);
         },
         .sym_link => {
             if (!host.config.follow_symlinks) return;
@@ -737,6 +952,7 @@ noinline fn handleSortedEntry(
     dir_ctx: *DirContext,
     name: []const u8,
     kind: std.Io.File.Kind,
+    known_size: ?u64,
 ) ?*Job {
     if (name.len == 0) return null;
     if (host.config.skip_git and std.mem.eql(u8, name, ".git")) return null;
@@ -759,7 +975,7 @@ noinline fn handleSortedEntry(
             if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return null;
             if (!allowFile(host, rel)) return null;
             if (!allowType(host, name)) return null;
-            visitCheckedFile(host, job, dir, name, rel, null);
+            visitCheckedFile(host, job, dir, name, rel, known_size);
             return null;
         },
         .sym_link => {
@@ -852,9 +1068,10 @@ fn visitCheckedFile(
     rel: []const u8,
     known_size: ?u64,
 ) void {
+    var effective_known_size: ?u64 = known_size;
     var size: u64 = known_size orelse 0;
     if (host.config.max_filesize) |limit| {
-        if (known_size == null) {
+        if (effective_known_size == null) {
             const stat = dir.statFile(
                 host.io,
                 name,
@@ -864,6 +1081,7 @@ fn visitCheckedFile(
                 return;
             };
             size = stat.size;
+            if (stat.kind == .file) effective_known_size = stat.size;
         }
         if (size > limit) return;
     }
@@ -882,12 +1100,9 @@ fn visitCheckedFile(
         job.root
     else if (job.root.len == 0)
         rel
-    else if (job.root.len + 1 + rel.len <= stack_path.len) blk: {
-        @memcpy(stack_path[0..job.root.len], job.root);
-        stack_path[job.root.len] = '/';
-        @memcpy(stack_path[job.root.len + 1 ..][0..rel.len], rel);
-        break :blk stack_path[0 .. job.root.len + 1 + rel.len];
-    } else blk: {
+    else if (joinRootRel(&stack_path, job.root, rel)) |joined|
+        joined
+    else blk: {
         heap_path = displayPath(host.allocator, job.root, rel) catch |err| {
             report(host, job, name, err);
             return;
@@ -899,6 +1114,7 @@ fn visitCheckedFile(
         .dir = dir,
         .name = name,
         .size = size,
+        .known_size = effective_known_size,
     }) catch |err| {
         report(host, job, name, err);
         return;
@@ -906,13 +1122,15 @@ fn visitCheckedFile(
     if (control == .stop) host.stop.store(true, .release);
 }
 
-fn createFileJob(host: *Host, parent: *Job, names: []const []const u8) !*Job {
+fn createFileJob(host: *Host, parent: *Job, names: []const []const u8, sizes: []const ?u64) !*Job {
     const job = try host.allocator.create(Job);
     errdefer host.allocator.destroy(job);
     const rel_copy = try host.allocator.dupe(u8, parent.rel);
     errdefer host.allocator.free(rel_copy);
     const owned = try host.allocator.alloc([]u8, names.len);
     errdefer host.allocator.free(owned);
+    const owned_sizes = try host.allocator.dupe(?u64, sizes);
+    errdefer host.allocator.free(owned_sizes);
     var filled: usize = 0;
     errdefer for (owned[0..filled]) |item| host.allocator.free(item);
     for (names) |name| {
@@ -929,6 +1147,7 @@ fn createFileJob(host: *Host, parent: *Job, names: []const []const u8) !*Job {
         .ancestors = parent.ancestors,
         .allocator = host.allocator,
         .files = owned,
+        .file_sizes = owned_sizes,
     };
     return job;
 }
@@ -973,12 +1192,13 @@ fn createJobWithDev(
     errdefer host.allocator.destroy(job);
     const rel_copy = try host.allocator.dupe(u8, rel);
     errdefer host.allocator.free(rel_copy);
-    const rules = try loadRules(host, dir, parent, rel_copy.len);
+    // Ignore rules for `dir` are loaded lazily in `process()` after listing directory entries
+    // so absent `.gitignore`/`.ignore`/`.rgignore` files never trigger negative `openat` syscalls.
     job.* = .{
         .dir = dir,
         .root = root,
         .rel = rel_copy,
-        .ignore = rules,
+        .ignore = parent,
         .depth = depth,
         .dev = dev,
         .ancestors = ancestors,
@@ -987,24 +1207,25 @@ fn createJobWithDev(
     return job;
 }
 
-fn loadRules(
+fn loadRulesFiltered(
     host: *Host,
     dir: std.Io.Dir,
     parent: *const ignore.Set,
     prefix: usize,
+    presence: IgnorePresence,
 ) !*const ignore.Set {
     if (!host.config.read_ignore) return parent;
     var sw = host.config.ignore_switches;
     if (host.config.max_glob_rules) |r| sw.max_rules = r;
     if (host.config.max_glob_rule_len) |l| sw.max_rule_len = l;
     if (host.config.max_glob_brace_depth) |b| sw.max_brace_depth = b;
-    const git_excl = if (sw.exclude and prefix == 0) readOptional(host, dir, ".git/info/exclude") else null;
+    const git_excl = if (sw.exclude and prefix == 0 and presence.has_git) readOptional(host, dir, ".git/info/exclude") else null;
     defer if (git_excl) |bytes| host.allocator.free(bytes);
-    const git = if (sw.vcs) readOptional(host, dir, ".gitignore") else null;
+    const git = if (sw.vcs and presence.has_gitignore) readOptional(host, dir, ".gitignore") else null;
     defer if (git) |bytes| host.allocator.free(bytes);
-    const local = if (sw.dot) readOptional(host, dir, ".ignore") else null;
+    const local = if (sw.dot and presence.has_ignore) readOptional(host, dir, ".ignore") else null;
     defer if (local) |bytes| host.allocator.free(bytes);
-    const rg = if (sw.dot) readOptional(host, dir, ".rgignore") else null;
+    const rg = if (sw.dot and presence.has_rgignore) readOptional(host, dir, ".rgignore") else null;
     defer if (rg) |bytes| host.allocator.free(bytes);
 
     const has_any = (git_excl != null and git_excl.?.len > 0) or
@@ -1084,16 +1305,64 @@ fn joinRel(buf: []u8, parent: []const u8, name: []const u8) error{NameTooLong}![
     return buf[0 .. n + name.len];
 }
 
+inline fn isPathSep(c: u8) bool {
+    return c == '/' or (builtin.os.tag == .windows and c == '\\');
+}
+
+inline fn rootHasTrailingSep(root: []const u8) bool {
+    return root.len > 0 and (root[root.len - 1] == '/' or root[root.len - 1] == '\\');
+}
+
+fn joinRootRel(buf: []u8, root: []const u8, rel: []const u8) ?[]const u8 {
+    const has_sep = rootHasTrailingSep(root);
+    const sep_len: usize = if (has_sep) 0 else 1;
+    const total = root.len + sep_len + rel.len;
+    if (total > buf.len) return null;
+    @memcpy(buf[0..root.len], root);
+    var pos: usize = root.len;
+    if (!has_sep) {
+        buf[pos] = if (comptime builtin.os.tag == .windows) '\\' else '/';
+        pos += 1;
+    }
+    @memcpy(buf[pos..][0..rel.len], rel);
+    if (comptime builtin.os.tag == .windows) {
+        for (buf[pos .. pos + rel.len]) |*c| {
+            if (c.* == '/') c.* = '\\';
+        }
+    }
+    return buf[0..total];
+}
+
 fn displayPath(allocator: std.mem.Allocator, root: []const u8, rel: []const u8) ![]u8 {
     if (rel.len == 0) return allocator.dupe(u8, root);
     if (root.len == 0) return allocator.dupe(u8, rel);
-    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, rel });
+    const has_sep = rootHasTrailingSep(root);
+    const sep_len: usize = if (has_sep) 0 else 1;
+    const out = try allocator.alloc(u8, root.len + sep_len + rel.len);
+    @memcpy(out[0..root.len], root);
+    var pos: usize = root.len;
+    if (!has_sep) {
+        out[pos] = if (comptime builtin.os.tag == .windows) '\\' else '/';
+        pos += 1;
+    }
+    @memcpy(out[pos..][0..rel.len], rel);
+    if (comptime builtin.os.tag == .windows) {
+        for (out[pos .. pos + rel.len]) |*c| {
+            if (c.* == '/') c.* = '\\';
+        }
+    }
+    return out;
 }
 
 fn trimSlash(path: []const u8) []const u8 {
     if (path.len <= 1) return path;
     const trimmed = std.mem.trimEnd(u8, path, "/\\");
-    return if (trimmed.len == 0) path[0..1] else trimmed;
+    if (trimmed.len == 0) return path[0..1];
+    // Preserve Windows drive root (e.g. `C:\` or `C:/`) instead of trimming to `C:`.
+    if (trimmed.len == 2 and trimmed[1] == ':' and path.len >= 3) {
+        return path[0..3];
+    }
+    return trimmed;
 }
 
 fn report(host: *Host, job: *Job, name: []const u8, err: anyerror) void {
@@ -1169,7 +1438,7 @@ test "traversal skips gitignore, hidden files, and .git" {
     while (stack.pop()) |item| process(&host, item);
 
     try std.testing.expectEqual(@as(usize, 1), found.items.len);
-    try std.testing.expect(std.mem.endsWith(u8, found.items[0], "/keep.txt"));
+    try std.testing.expect(sawBase(found.items, "keep.txt"));
 }
 
 fn countWalkError(ctx: *anyopaque, path: []const u8, err: anyerror) void {
@@ -1236,7 +1505,7 @@ test "symbolic links are not traversed and cannot escape search root" {
     var matched = std.mem.zeroes([expected.len]bool);
     for (found.items) |path| {
         try std.testing.expect(std.mem.startsWith(u8, path, root));
-        try std.testing.expect(path.len > root.len and path[root.len] == '/');
+        try std.testing.expect(path.len > root.len and isPathSep(path[root.len]));
         const rel = path[root.len + 1 ..];
         var ok = false;
         for (expected, 0..) |want, i| {
@@ -1264,7 +1533,7 @@ fn sawBase(found: []const []const u8, base: []const u8) bool {
     for (found) |path| {
         if (path.len < base.len) continue;
         if (!std.mem.endsWith(u8, path, base)) continue;
-        if (path.len == base.len or path[path.len - base.len - 1] == '/') return true;
+        if (path.len == base.len or isPathSep(path[path.len - base.len - 1])) return true;
     }
     return false;
 }
@@ -1706,4 +1975,44 @@ test "inline_files visits leaves inline without pushing file jobs while fanning 
     try std.testing.expect(sawBase(found.items, "a.rs"));
     try std.testing.expect(sawBase(found.items, "c.rs"));
     try std.testing.expect(!sawBase(found.items, "b.py"));
+}
+
+test "trimSlash preserves Windows drive roots and POSIX root; large directory spills EntryStore with ignore rules" {
+    try std.testing.expectEqualStrings("/", trimSlash("/"));
+    try std.testing.expectEqualStrings("/", trimSlash("///"));
+    try std.testing.expectEqualStrings("C:\\", trimSlash("C:\\"));
+    try std.testing.expectEqualStrings("C:\\", trimSlash("C:\\\\"));
+    try std.testing.expectEqualStrings("C:/", trimSlash("C:/"));
+    try std.testing.expectEqualStrings("C:\\repo", trimSlash("C:\\repo\\"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    // Create > 140 files so EntryStore spills from stack to heap, plus .gitignore & .ignore.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.log\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ignore", .data = "!keep_005.log\n" });
+    var i: usize = 0;
+    while (i < 140) : (i += 1) {
+        var name_buf: [32]u8 = undefined;
+        const name = if (i % 2 == 0)
+            try std.fmt.bufPrint(&name_buf, "file_{d:0>3}.txt", .{i})
+        else if (i == 5)
+            "keep_005.log"
+        else
+            try std.fmt.bufPrint(&name_buf, "drop_{d:0>3}.log", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    }
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    var found: std.ArrayList([]u8) = .empty;
+    defer freeFound(&found);
+    try collectWalk(path_buf[0..path_len], .{}, &found);
+
+    // 70 .txt files + 1 negated keep_005.log = 71 files total.
+    try std.testing.expectEqual(@as(usize, 71), found.items.len);
+    try std.testing.expect(sawBase(found.items, "keep_005.log"));
+    try std.testing.expect(!sawBase(found.items, "drop_001.log"));
+    try std.testing.expect(!sawBase(found.items, "drop_139.log"));
 }

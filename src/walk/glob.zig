@@ -1,6 +1,7 @@
 //! Byte-level glob matching. `*` and `?` do not cross `/`, and `**` crosses directories only as a complete path component.
 //! Character classes support ranges and `!` / `^` negation. Paths are compared byte-by-byte without assuming UTF-8.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub const rule_count_hard_cap: usize = 1024;
@@ -472,6 +473,14 @@ fn classMatch(spec: []const u8, byte: u8, case_insensitive: bool) bool {
 }
 
 pub fn basename(path: []const u8) []const u8 {
+    if (comptime builtin.os.tag == .windows) {
+        var i = path.len;
+        while (i > 0) {
+            i -= 1;
+            if (path[i] == '/' or path[i] == '\\') return path[i + 1 ..];
+        }
+        return path;
+    }
     const slash = std.mem.findScalarLast(u8, path, '/') orelse return path;
     return path[slash + 1 ..];
 }

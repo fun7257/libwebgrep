@@ -539,16 +539,6 @@ const CompiledMatcher = union(enum) {
     }
 };
 
-const FileRa = struct {
-    file: std.Io.File,
-    io: std.Io,
-
-    fn readAt(ctx: ?*anyopaque, offset: u64, dest: []u8) anyerror!usize {
-        const self: *FileRa = @ptrCast(@alignCast(ctx.?));
-        return self.file.readPositional(self.io, &.{dest}, offset);
-    }
-};
-
 const StderrLogger = struct {
     io: std.Io,
     mu: std.Io.Mutex = .init,
@@ -566,6 +556,7 @@ const StderrLogger = struct {
 
 const AncestorIgnores = struct {
     abs_target: []u8 = &.{},
+    norm_target: []u8 = &.{},
     file_bufs: std.ArrayList([]u8) = .empty,
     scoped: std.ArrayList(internal.walker.ScopedIgnore) = .empty,
 
@@ -573,9 +564,30 @@ const AncestorIgnores = struct {
         self.scoped.deinit(gpa);
         for (self.file_bufs.items) |buf| gpa.free(buf);
         self.file_bufs.deinit(gpa);
+        if (self.norm_target.len != 0) gpa.free(self.norm_target);
         if (self.abs_target.len != 0) gpa.free(self.abs_target);
     }
 };
+
+inline fn isAnyPathSep(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+fn findLastPathSep(path: []const u8) ?usize {
+    var i = path.len;
+    while (i > 0) {
+        i -= 1;
+        if (isAnyPathSep(path[i])) return i;
+    }
+    return null;
+}
+
+fn hasAnyPathSep(path: []const u8) bool {
+    for (path) |c| {
+        if (isAnyPathSep(c)) return true;
+    }
+    return false;
+}
 
 fn appendScopedFile(
     gpa: std.mem.Allocator,
@@ -607,6 +619,16 @@ fn discoverAncestorIgnores(gpa: std.mem.Allocator, io: std.Io, target_path: []co
     result.abs_target = try gpa.dupe(u8, abs_buf[0..abs_len]);
     const abs_target = result.abs_target;
 
+    // Normalize `\` -> `/` in a parallel slice so `ScopedIgnore.repo_prefix` always uses
+    // POSIX `/` separators expected by gitignore matching on Windows.
+    const norm_target: []const u8 = if (std.mem.findScalar(u8, abs_target, '\\') != null) blk: {
+        result.norm_target = try gpa.dupe(u8, abs_target);
+        for (result.norm_target) |*c| {
+            if (c.* == '\\') c.* = '/';
+        }
+        break :blk result.norm_target;
+    } else abs_target;
+
     const target_is_git_root = if (target_dir.statFile(io, ".git", .{})) |_| true else |_| false;
 
     const Ancestor = struct {
@@ -616,13 +638,26 @@ fn discoverAncestorIgnores(gpa: std.mem.Allocator, io: std.Io, target_path: []co
     var ancestors: std.ArrayList(Ancestor) = .empty;
     defer ancestors.deinit(gpa);
 
+    const is_unc = abs_target.len >= 2 and isAnyPathSep(abs_target[0]) and isAnyPathSep(abs_target[1]);
     var found_git = false;
     var git_root_has_dir = false;
     var cur_end: usize = abs_target.len;
     while (cur_end > 1) {
-        const slash = std.mem.findScalarLast(u8, abs_target[0..cur_end], '/') orelse break;
-        const anc_path = if (slash == 0) abs_target[0..1] else abs_target[0..slash];
-        const rel_subpath = abs_target[slash + 1 ..];
+        const slash = findLastPathSep(abs_target[0..cur_end]) orelse break;
+        if (is_unc and (slash < 2 or !hasAnyPathSep(abs_target[2..slash]))) break;
+        const is_drive_root = (slash == 2 and abs_target[1] == ':');
+        const anc_path = if (slash == 0)
+            abs_target[0..1]
+        else if (is_drive_root)
+            abs_target[0 .. slash + 1]
+        else
+            abs_target[0..slash];
+        const rel_subpath = norm_target[slash + 1 ..];
+        if (rel_subpath.len == 0) {
+            if (slash == 0 or is_drive_root) break;
+            cur_end = slash;
+            continue;
+        }
         try ancestors.append(gpa, .{
             .anc_path = anc_path,
             .rel_subpath = rel_subpath,
@@ -638,7 +673,7 @@ fn discoverAncestorIgnores(gpa: std.mem.Allocator, io: std.Io, target_path: []co
                 } else |_| {}
             } else |_| {}
         }
-        if (slash == 0) break;
+        if (slash == 0 or is_drive_root) break;
         cur_end = slash;
     }
 
@@ -813,10 +848,11 @@ fn searchSingleFileWithSink(
                 if (cfg.byte_range == null and cfg.resume_from == 0) {
                     internal.platform.adviseSequentialFile(file);
                 }
-                var fra = FileRa{ .file = file, .io = io };
+                var fra = internal.platform.ParallelFileReader.init(io, file);
+                defer fra.deinit();
                 const ra = internal.probe.RandomAccess{
                     .ctx = &fra,
-                    .read_at = FileRa.readAt,
+                    .read_at = internal.platform.ParallelFileReader.readAtCallback,
                     .size = info.size,
                 };
                 return switch (cm.*) {
@@ -1505,7 +1541,7 @@ pub fn main(init: std.process.Init) !u8 {
                     writeStderr(io, "invalid integer for {s}: '{s}'", .{ arg, j_str });
                     return 2;
                 };
-                if (cli.threads == 0) cli.threads = 1;
+                if (cli.threads == 0) cli.threads = internal.platform.optimalSearchWorkers();
                 continue;
             } else if (std.mem.startsWith(u8, arg, "--threads=")) {
                 const v = arg["--threads=".len..];
@@ -1513,7 +1549,7 @@ pub fn main(init: std.process.Init) !u8 {
                     writeStderr(io, "invalid integer for --threads: '{s}'", .{v});
                     return 2;
                 };
-                if (cli.threads == 0) cli.threads = 1;
+                if (cli.threads == 0) cli.threads = internal.platform.optimalSearchWorkers();
                 continue;
             } else if (arg.len > 2 and arg[0] == '-' and arg[1] != '-') {
                 var i: usize = 1;
@@ -1680,7 +1716,7 @@ pub fn main(init: std.process.Init) !u8 {
                                 writeStderr(io, "invalid integer for -j: '{s}'", .{val});
                                 return 2;
                             };
-                            if (cli.threads == 0) cli.threads = 1;
+                            if (cli.threads == 0) cli.threads = internal.platform.optimalSearchWorkers();
                             break;
                         },
                         else => {

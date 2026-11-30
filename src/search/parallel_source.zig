@@ -25,6 +25,7 @@ const decompress = @import("../codec/decompress.zig");
 const encoding = @import("../codec/encoding.zig");
 const matcher_mod = @import("../matcher.zig");
 const memchr = @import("../finder/memchr.zig");
+const platform = @import("../io/platform.zig");
 const probe_mod = @import("../probe.zig");
 const regex_mod = @import("../regex.zig");
 const sink_mod = @import("../sink.zig");
@@ -84,10 +85,7 @@ pub const ParallelOptions = struct {
 /// Resolves the effective scanner count (including the calling thread) for `opts` and `config`.
 pub fn resolveWorkers(opts: ParallelOptions, config: SearchConfig) u32 {
     if (builtin.single_threaded) return 1;
-    const requested: u32 = opts.workers orelse config.max_concurrency orelse blk: {
-        const n = std.Thread.getCpuCount() catch 1;
-        break :blk @intCast(@min(n, @as(usize, max_workers_hard_cap)));
-    };
+    const requested: u32 = opts.workers orelse config.max_concurrency orelse platform.optimalSearchWorkers();
     return @max(1, @min(requested, max_workers_hard_cap));
 }
 
@@ -522,12 +520,13 @@ fn Run(comptime B: type, comptime MT: type) type {
         next_chunk: usize = 0,
         consumed: usize = 0,
         abort: std.atomic.Value(bool) = .init(false),
-        total_read: std.atomic.Value(u64) = .init(0),
+        total_read: platform.AtomicU64 = .init(0),
         span_tmp: std.ArrayList(Span) = .empty,
 
         // ---------------- scheduling ----------------
 
         fn workerMain(self: *Self) std.Io.Cancelable!void {
+            platform.setSearchThreadQos();
             var w = Worker.init(self.allocator);
             defer w.deinit(self.allocator);
             while (self.claim()) |k| {

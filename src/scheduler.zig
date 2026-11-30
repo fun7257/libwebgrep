@@ -13,6 +13,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const platform = @import("io/platform.zig");
 const deque_mod = @import("walk/deque.zig");
 
 /// Hard cap on worker concurrency to prevent unbounded resource exhaustion.
@@ -318,6 +319,7 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
         }
 
         fn workerMain(state: *State, index: u32) std.Io.Cancelable!void {
+            platform.setSearchThreadQos();
             const handle = Handle{
                 .state = state,
                 .worker_index = index,
@@ -500,8 +502,8 @@ const TreeTask = struct {
 const TreeSumContext = struct {
     max_depth: u32,
     branch_factor: u32,
-    leaf_sum: std.atomic.Value(u64) = .init(0),
-    nodes_visited: std.atomic.Value(u64) = .init(0),
+    leaf_sum: platform.AtomicU64 = .init(0),
+    nodes_visited: platform.AtomicU64 = .init(0),
     worker_mask: std.atomic.Value(u32) = .init(0),
 
     pub fn run(self: *TreeSumContext, task: TreeTask, handle: *Scheduler(TreeTask, TreeSumContext).Handle) !void {

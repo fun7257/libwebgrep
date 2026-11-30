@@ -1149,10 +1149,10 @@ pub fn drive(
     const cap0 = @max(initial, 1);
     const slack: usize = if (cap0 >= 4096 and hold_limit >= 4096) align_slack else 0;
     const raw_cap0 = cap0 + slack;
-    const stream_slot: ?*[]u8 = if (config.scratch_pool) |sp|
-        &sp.stream_buf
-    else if (config.scratch) |slot|
+    const stream_slot: ?*[]u8 = if (config.scratch) |slot|
         slot
+    else if (config.scratch_pool) |sp|
+        &sp.stream_buf
     else
         null;
     var buf_storage: []u8 = undefined;

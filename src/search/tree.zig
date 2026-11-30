@@ -985,9 +985,9 @@ fn ParallelTreeContext(comptime SinkType: type, comptime MatcherPtrType: type) t
             if (file_cfg.buffer_size == config_mod.SearchConfig.default_buffer_size and self.worker_count > 1) {
                 file_cfg.buffer_size = config_mod.SearchConfig.optimalBufferSize(self.worker_count);
             }
-            if (file_cfg.scratch_pool == null) {
-                file_cfg.scratch_pool = &self.scratches[handle.worker_index];
-            }
+            file_cfg.scratch = null;
+            file_cfg.scratch_pool = &self.scratches[handle.worker_index];
+            defer self.scratches[handle.worker_index].reset();
             if (self.config.search.time_budget_ns) |budget_ns| {
                 const now_ns = state_mod.readClock(self.config.search);
                 const elapsed_ns: u64 = if (now_ns > self.started_ns) @intCast(now_ns - self.started_ns) else 0;
@@ -1453,6 +1453,7 @@ const DecompIoReader = struct {
     decomp: *pull_mod.StreamDecompressor,
     io_buf: [16384]u8 = undefined,
     limit_hit: bool = false,
+    oom_hit: bool = false,
     corrupt: bool = false,
 
     const vtable: std.Io.Reader.VTable = .{
@@ -1468,6 +1469,10 @@ const DecompIoReader = struct {
         const max_len = limit.minInt(dest.len);
         if (max_len == 0) return 0;
         const n = self.decomp.read(dest[0..max_len]) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.oom_hit = true;
+                return error.ReadFailed;
+            },
             error.DecompressLimit => {
                 self.limit_hit = true;
                 return error.ReadFailed;
@@ -1762,6 +1767,7 @@ pub fn searchTarStream(
         const maybe_file = it.next() catch |err| switch (err) {
             error.PaxNullInValue, error.PaxNullInKeyword => return error.PathTraversal,
             else => {
+                if (comp_mode != .none and decomp_io.oom_hit) return error.OutOfMemory;
                 if (comp_mode != .none and decomp_io.limit_hit) return error.ArchiveLimit;
                 return error.CorruptArchive;
             },
@@ -1871,6 +1877,7 @@ pub fn searchTarStream(
         );
 
         if (comp_mode != .none) {
+            if (decomp_io.oom_hit) return error.OutOfMemory;
             if (decomp_io.limit_hit) return error.ArchiveLimit;
             if (decomp_io.corrupt) return error.CorruptArchive;
         }
@@ -2401,6 +2408,104 @@ test "v0.7.0: searchTarStream constant-memory streaming across .tar, .tar.gz, .t
             searchTarStream(CollectSink, alloc, std.testing.io, &sink, &r, &finder, .{}),
         );
     }
+}
+
+test "searchTree: parallel workers never share caller scratch or scratch_pool" {
+    const alloc = std.testing.allocator;
+    const file_count = 16;
+
+    var file_nodes: [file_count]source_mod.Node = undefined;
+    var node_ptrs: [file_count]*const source_mod.Node = undefined;
+    var names: [file_count][16]u8 = undefined;
+
+    for (0..file_count) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "f_{d:0>2}.txt", .{i});
+        file_nodes[i] = .{
+            .name = name,
+            .kind = .file,
+            .bytes = "prefix\nPARALLEL_SCRATCH_NEEDLE line\nsuffix\n",
+        };
+        node_ptrs[i] = &file_nodes[i];
+    }
+    const root_node = source_mod.Node{
+        .name = "",
+        .kind = .directory,
+        .children = &node_ptrs,
+    };
+    var mem = source_mod.Memory{ .root = &root_node };
+
+    const finder = try @import("../finder/finder.zig").Finder.init("PARALLEL_SCRATCH_NEEDLE", .{});
+
+    // Poisoned caller scratch_pool (uses failing_allocator: any concurrent allocation would error/fail)
+    // and caller scratch slice pointer (must remain completely untouched).
+    var caller_pool = config_mod.Scratch.init(std.testing.failing_allocator);
+    defer caller_pool.deinit();
+    var caller_scratch: []u8 = &.{};
+
+    var count_sink = struct {
+        matches: usize = 0,
+        pub fn event(self: *@This(), ev: sink_mod.Event) bool {
+            if (ev == .match) self.matches += 1;
+            return true;
+        }
+    }{};
+
+    const sum = try searchTree(
+        @TypeOf(count_sink),
+        alloc,
+        std.testing.io,
+        &count_sink,
+        mem.source(),
+        "",
+        &finder,
+        .{
+            .max_concurrency = 4,
+            .search = .{
+                .scratch = &caller_scratch,
+                .scratch_pool = &caller_pool,
+            },
+        },
+    );
+
+    try std.testing.expectEqual(@as(u64, file_count), sum.matched_lines);
+    try std.testing.expectEqual(@as(usize, file_count), count_sink.matches);
+    try std.testing.expectEqual(@as(usize, 0), caller_scratch.len);
+    try std.testing.expectEqual(@as(usize, 0), caller_pool.stream_buf.len);
+}
+
+test "searchTarStream: preserves error.OutOfMemory from decompressor instead of CorruptArchive" {
+    const base_alloc = std.testing.allocator;
+    const tar_bytes = try archive_mod.buildTestTarAlloc(base_alloc, &.{
+        .{ .path = "a.txt", .data = "hello STREAM_OOM_TOKEN\n" },
+    });
+    defer base_alloc.free(tar_bytes);
+
+    const txz = try compressXzStoredAlloc(base_alloc, tar_bytes);
+    defer base_alloc.free(txz);
+
+    const tlz4 = try decompress_mod.lz4.compressLz4StoredAlloc(base_alloc, tar_bytes);
+    defer base_alloc.free(tlz4);
+
+    const finder = try @import("../finder/finder.zig").Finder.init("STREAM_OOM_TOKEN", .{});
+
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, data: []const u8, f: *const @import("../finder/finder.zig").Finder) !void {
+            var r = std.Io.Reader.fixed(data);
+            var sink = struct {
+                hits: usize = 0,
+                pub fn event(self: *@This(), ev: sink_mod.Event) bool {
+                    if (ev == .match) self.hits += 1;
+                    return true;
+                }
+            }{};
+            const sum = try searchTarStream(@TypeOf(sink), alloc, std.testing.io, &sink, &r, f, .{});
+            try std.testing.expectEqual(@as(u64, 1), sum.matched_lines);
+            try std.testing.expectEqual(@as(usize, 1), sink.hits);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{ txz, &finder });
+    try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{ tlz4, &finder });
 }
 
 

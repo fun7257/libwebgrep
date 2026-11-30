@@ -273,14 +273,24 @@ pub const Lz4Decompressor = struct {
 
     fn ensureBuffers(self: *Lz4Decompressor, block_max: usize, need_dict: bool) Error!void {
         if (self.comp_buf.len < block_max) {
-            if (self.comp_buf.len > 0) self.allocator.free(self.comp_buf);
+            if (self.comp_buf.len > 0) {
+                self.allocator.free(self.comp_buf);
+                self.comp_buf = &.{};
+            }
             self.comp_buf = self.allocator.alloc(u8, block_max) catch return error.OutOfMemory;
         }
         if (self.out_buf.len < block_max) {
-            if (self.out_buf.len > 0) self.allocator.free(self.out_buf);
+            if (self.out_buf.len > 0) {
+                self.allocator.free(self.out_buf);
+                self.out_buf = &.{};
+            }
             self.out_buf = self.allocator.alloc(u8, block_max) catch return error.OutOfMemory;
         }
         if (need_dict and self.dict_buf.len < 65536) {
+            if (self.dict_buf.len > 0) {
+                self.allocator.free(self.dict_buf);
+                self.dict_buf = &.{};
+            }
             self.dict_buf = self.allocator.alloc(u8, 65536) catch return error.OutOfMemory;
         }
     }
@@ -523,4 +533,57 @@ test "lz4: XXH32, stored frame, compressed block with overlap, and checksum vali
     var dep_out: [32]u8 = undefined;
     const dep_len = try decompressBlock(&dep_block, &dep_out, "000012");
     try std.testing.expectEqualStrings("121212121", dep_out[0..dep_len]);
+}
+
+test "lz4: multi-frame growing block_max OOM does not double-free" {
+    const base_alloc = std.testing.allocator;
+    const p1 = "frame-one-64k\n";
+    const p2 = "frame-two-256k\n";
+
+    // Frame 1: BD=0x40 (64 KiB block_max)
+    const f1 = try compressLz4StoredAlloc(base_alloc, p1);
+    defer base_alloc.free(f1);
+
+    // Frame 2: BD=0x50 (256 KiB block_max) forces ensureBuffers to free+realloc comp_buf and out_buf.
+    var f2 = std.ArrayList(u8).empty;
+    defer f2.deinit(base_alloc);
+    var magic_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &magic_b, lz4_frame_magic, .little);
+    try f2.appendSlice(base_alloc, &magic_b);
+    const hdr2 = [2]u8{ 0x64, 0x50 };
+    const hc2: u8 = @truncate(std.hash.XxHash32.hash(0, &hdr2) >> 8);
+    try f2.appendSlice(base_alloc, &hdr2);
+    try f2.append(base_alloc, hc2);
+    var bsz: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bsz, @as(u32, @intCast(p2.len)) | 0x80000000, .little);
+    try f2.appendSlice(base_alloc, &bsz);
+    try f2.appendSlice(base_alloc, p2);
+    try f2.appendSlice(base_alloc, &[_]u8{ 0, 0, 0, 0 });
+    var csum2: [4]u8 = undefined;
+    std.mem.writeInt(u32, &csum2, XxHash32.hash(0, p2), .little);
+    try f2.appendSlice(base_alloc, &csum2);
+
+    const combined = try base_alloc.alloc(u8, f1.len + f2.items.len);
+    defer base_alloc.free(combined);
+    @memcpy(combined[0..f1.len], f1);
+    @memcpy(combined[f1.len..], f2.items);
+
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, data: []const u8) !void {
+            var r = std.Io.Reader.fixed(data);
+            var dec = Lz4Decompressor.init(alloc, &r);
+            defer dec.deinit();
+
+            var out: [128]u8 = undefined;
+            var total: usize = 0;
+            while (true) {
+                const n = try dec.read(out[total..]);
+                if (n == 0) break;
+                total += n;
+            }
+            try std.testing.expectEqualStrings(p1 ++ p2, out[0..total]);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{combined});
 }

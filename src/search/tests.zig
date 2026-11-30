@@ -8268,6 +8268,157 @@ test "search-codec: CRLF end-anchor fast path, whole-line -x -F SIMD fast path, 
     }
 }
 
+test "pipeline and reverse: scratch takes precedence over scratch_pool without allocator mismatch" {
+    const alloc = testing.allocator;
+
+    // Two strictly isolated allocators backed by distinct disjoint buffers; any cross-allocator
+    // realloc/free would immediately fail ownership checks or corrupt/leak.
+    const DisjointAlloc = struct {
+        parent: std.mem.Allocator,
+        tag_allocs: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            std.debug.assert(self.tag_allocs.count() == 0);
+            self.tag_allocs.deinit(self.parent);
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.tag_allocs.put(self.parent, @intFromPtr(ptr), len) catch {
+                self.parent.rawFree(ptr[0..len], alignment, ret_addr);
+                return null;
+            };
+            return ptr;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(self.tag_allocs.contains(@intFromPtr(memory.ptr)));
+            if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.tag_allocs.put(self.parent, @intFromPtr(memory.ptr), new_len) catch unreachable;
+            return true;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(self.tag_allocs.contains(@intFromPtr(memory.ptr)));
+            const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            _ = self.tag_allocs.remove(@intFromPtr(memory.ptr));
+            self.tag_allocs.put(self.parent, @intFromPtr(ptr), new_len) catch unreachable;
+            return ptr;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const removed = self.tag_allocs.remove(@intFromPtr(memory.ptr));
+            std.debug.assert(removed);
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var stream_owner = DisjointAlloc{ .parent = alloc };
+    defer stream_owner.deinit();
+    var pool_owner = DisjointAlloc{ .parent = alloc };
+    defer pool_owner.deinit();
+
+    var pool = searcher.Scratch.init(pool_owner.allocator());
+    defer pool.deinit();
+
+    var ext_scratch: []u8 = &.{};
+    defer if (ext_scratch.len != 0) stream_owner.allocator().free(ext_scratch);
+
+    const doc = "alpha\nNEEDLE_ONE\nbeta\nNEEDLE_TWO\ngamma\n";
+    var finder = try Finder.init("NEEDLE_", .{});
+
+    // 1. Forward pipeline (`searchReader` -> `pipeline.drive`)
+    {
+        var r = std.Io.Reader.fixed(doc);
+        var bag = Bag{};
+        defer bag.deinit();
+        const res = try searchReader(Bag, stream_owner.allocator(), &bag, &r, "fwd", &finder, .{
+            .scratch = &ext_scratch,
+            .scratch_pool = &pool,
+            .buffer_size = 64,
+        });
+        try testing.expectEqual(@as(u64, 2), res.matched_lines);
+        try testing.expect(ext_scratch.len > 0);
+        try testing.expectEqual(@as(usize, 0), pool.stream_buf.len);
+    }
+
+    // 2. Reverse RandomAccess pipeline (`searchReverseSource`)
+    {
+        const MemRA = struct {
+            data: []const u8,
+            fn readAt(ctx: ?*anyopaque, off: u64, dst: []u8) anyerror!usize {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                if (off >= self.data.len) return 0;
+                const start: usize = @intCast(off);
+                const n = @min(dst.len, self.data.len - start);
+                @memcpy(dst[0..n], self.data[start .. start + n]);
+                return n;
+            }
+        };
+        var mra = MemRA{ .data = doc };
+        const ra = searcher.RandomAccess{
+            .ctx = &mra,
+            .read_at = MemRA.readAt,
+            .size = doc.len,
+        };
+        var bag = Bag{};
+        defer bag.deinit();
+        const res = try @import("reverse.zig").searchReverseAt(Bag, stream_owner.allocator(), &bag, ra, "rev", &finder, .{
+            .scratch = &ext_scratch,
+            .scratch_pool = &pool,
+            .buffer_size = 64,
+        });
+        try testing.expectEqual(@as(u64, 2), res.matched_lines);
+        try testing.expect(ext_scratch.len > 0);
+        try testing.expectEqual(@as(usize, 0), pool.stream_buf.len);
+    }
+}
+
+test "Scratch.reset trims buffers above high-water mark and keeps normal buffers warm" {
+    const alloc = testing.allocator;
+    var s = searcher.Scratch.init(alloc);
+    defer s.deinit();
+
+    s.stream_buf = try alloc.alloc(u8, 64 * 1024);
+    s.text_buf = try alloc.alloc(u8, 4096);
+    const warm_stream_ptr = s.stream_buf.ptr;
+    const warm_text_ptr = s.text_buf.ptr;
+
+    const over_bytes = searcher.Scratch.reset_high_water_bytes + 64;
+    s.replace_buf = try alloc.alloc(u8, over_bytes);
+    s.decode_buf = try alloc.alloc(u8, over_bytes);
+    s.span_buf = try alloc.alloc(Span, (searcher.Scratch.reset_high_water_bytes / @sizeOf(Span)) + 1);
+
+    s.reset();
+
+    // Warm buffers <= 4 MiB remain retained at the same address for zero-alloc steady state.
+    try testing.expectEqual(warm_stream_ptr, s.stream_buf.ptr);
+    try testing.expectEqual(@as(usize, 64 * 1024), s.stream_buf.len);
+    try testing.expectEqual(warm_text_ptr, s.text_buf.ptr);
+    try testing.expectEqual(@as(usize, 4096), s.text_buf.len);
+
+    // Oversized buffers > 4 MiB are freed and reset to empty.
+    try testing.expectEqual(@as(usize, 0), s.replace_buf.len);
+    try testing.expectEqual(@as(usize, 0), s.decode_buf.len);
+    try testing.expectEqual(@as(usize, 0), s.span_buf.len);
+}
+
 const libwebgrep_case_sensitive = @import("../matcher.zig").CaseMode.sensitive;
 const libwebgrep_case_insensitive = @import("../matcher.zig").CaseMode.insensitive;
 

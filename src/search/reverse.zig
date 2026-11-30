@@ -1160,10 +1160,10 @@ pub fn searchReverseAt(
     const hold_limit = if (is_ml and ml_win > 0) state_mod.multilineHoldLimit(config, ml_win) else cfg_mod.lineHoldLimit(config);
     const buf_cap0 = @max(step_sz +| ml_win +| align_cap, 512);
 
-    const stream_slot: ?*[]u8 = if (config.scratch_pool) |sp|
-        &sp.stream_buf
-    else if (config.scratch) |slot|
+    const stream_slot: ?*[]u8 = if (config.scratch) |slot|
         slot
+    else if (config.scratch_pool) |sp|
+        &sp.stream_buf
     else
         null;
 

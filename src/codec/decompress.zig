@@ -174,9 +174,12 @@ pub fn decompressSlice(
             );
         },
         .xz => {
-            var dec = std.compress.xz.Decompress.init(&in_reader, allocator, &.{}) catch return error.CorruptStream;
+            var dec = std.compress.xz.Decompress.init(&in_reader, allocator, &.{}) catch |err| {
+                if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory;
+                return error.CorruptStream;
+            };
             defer allocator.free(dec.reader.buffer);
-            try pumpDecompress(
+            pumpDecompress(
                 allocator,
                 &dec.reader,
                 &in_reader,
@@ -186,7 +189,14 @@ pub fn decompressSlice(
                 max_decompressed_bytes,
                 ratio_cap,
                 offset_map,
-            );
+            ) catch |err| {
+                if (err == error.CorruptStream) {
+                    if (dec.err) |inner_err| {
+                        if (inner_err == error.OutOfMemory) return error.OutOfMemory;
+                    }
+                }
+                return err;
+            };
         },
         .zlib => {
             var window: [std.compress.flate.max_window_len]u8 = undefined;
@@ -1788,6 +1798,68 @@ test "FastGzipStream: RFC 1952 CRC32, ISIZE, and FHCRC integrity validation" {
         with_hdr.items[hcrc_off] ^= 0x80;
         try std.testing.expectError(error.CorruptStream, runStream(alloc, with_hdr.items));
     }
+}
+
+test "decompressSlice: xz OutOfMemory is preserved instead of CorruptStream" {
+    const base_alloc = std.testing.allocator;
+    const payload = "xz oom preservation check payload\n";
+
+    // Build a valid single-block uncompressed LZMA2 XZ stream.
+    var xz_buf = std.ArrayList(u8).empty;
+    defer xz_buf.deinit(base_alloc);
+
+    try xz_buf.appendSlice(base_alloc, &.{ 0xFD, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x00 });
+    var crc_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_b, crc32_hw.Crc32.hash(&.{ 0x00, 0x00 }), .little);
+    try xz_buf.appendSlice(base_alloc, &crc_b);
+
+    const block_hdr = [_]u8{ 0x02, 0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00 };
+    try xz_buf.appendSlice(base_alloc, &block_hdr);
+    std.mem.writeInt(u32, &crc_b, crc32_hw.Crc32.hash(&block_hdr), .little);
+    try xz_buf.appendSlice(base_alloc, &crc_b);
+
+    const enc_len: u16 = @intCast(payload.len - 1);
+    try xz_buf.append(base_alloc, 0x01);
+    try xz_buf.append(base_alloc, @intCast(enc_len >> 8));
+    try xz_buf.append(base_alloc, @intCast(enc_len & 0xFF));
+    try xz_buf.appendSlice(base_alloc, payload);
+    try xz_buf.append(base_alloc, 0x00);
+    const packed_len: usize = 3 + payload.len + 1;
+    const blk_pad: usize = (4 - (packed_len % 4)) % 4;
+    try xz_buf.appendNTimes(base_alloc, 0, blk_pad);
+
+    const idx_start = xz_buf.items.len;
+    try xz_buf.append(base_alloc, 0x00);
+    try xz_buf.append(base_alloc, 1); // record_count = 1
+    try xz_buf.append(base_alloc, @intCast(12 + packed_len)); // unpadded_size (< 128)
+    try xz_buf.append(base_alloc, @intCast(payload.len)); // uncompressed_size (< 128)
+    const idx_pad = (4 - ((xz_buf.items.len - idx_start) % 4)) % 4;
+    try xz_buf.appendNTimes(base_alloc, 0, idx_pad);
+    std.mem.writeInt(u32, &crc_b, crc32_hw.Crc32.hash(xz_buf.items[idx_start..]), .little);
+    try xz_buf.appendSlice(base_alloc, &crc_b);
+    const idx_total_len: u32 = @intCast(xz_buf.items.len - idx_start);
+
+    var ftr_body: [6]u8 = undefined;
+    std.mem.writeInt(u32, ftr_body[0..4], (idx_total_len / 4) - 1, .little);
+    ftr_body[4] = 0x00;
+    ftr_body[5] = 0x00;
+    std.mem.writeInt(u32, &crc_b, crc32_hw.Crc32.hash(&ftr_body), .little);
+    try xz_buf.appendSlice(base_alloc, &crc_b);
+    try xz_buf.appendSlice(base_alloc, &ftr_body);
+    try xz_buf.appendSlice(base_alloc, "YZ");
+
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, data: []const u8) !void {
+            var dec_bytes: u64 = 0;
+            var om = OffsetMap{};
+            defer om.deinit(alloc);
+            const out = (try decompressSlice(alloc, data, .xz, 0, null, null, &dec_bytes, &om)) orelse return error.TestUnexpectedResult;
+            defer alloc.free(out);
+            try std.testing.expectEqualStrings(payload, out);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{xz_buf.items});
 }
 
 test {

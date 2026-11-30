@@ -269,7 +269,10 @@ pub const Bzip2Decompressor = struct {
         const level: usize = b3 - '0';
         const new_bs = level * 100_000;
         if (self.tt.len < new_bs) {
-            if (self.tt.len > 0) self.allocator.free(self.tt);
+            if (self.tt.len > 0) {
+                self.allocator.free(self.tt);
+                self.tt = &.{};
+            }
             self.tt = self.allocator.alloc(u32, new_bs) catch return error.OutOfMemory;
         }
         self.block_size = new_bs;
@@ -566,4 +569,42 @@ test "bzip2: decodes reference Python bz2 stream with RLE2 runs and multi-stream
         }
         try std.testing.expectEqualStrings(expected ++ expected, out[0..total]);
     }
+}
+
+test "bzip2: multi-stream growing block size OOM does not double-free" {
+    const rep = "AAAAAABBBBBB";
+    const expected = "hello bzip2 world! " ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ "\nline two\n";
+    const bz2_lvl9 = [_]u8{
+        0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0xe6, 0x98, 0x03, 0x29, 0x00, 0x00,
+        0x2e, 0x5d, 0x80, 0x10, 0x10, 0x60, 0x00, 0x10, 0x00, 0x30, 0x00, 0x16, 0x65, 0xd4, 0x90, 0x20,
+        0x00, 0x54, 0x50, 0x34, 0xd0, 0xc9, 0x89, 0x81, 0x29, 0x4f, 0xd2, 0x8f, 0x48, 0xf5, 0x1b, 0x49,
+        0xa6, 0x90, 0x04, 0x01, 0x4f, 0x0a, 0x79, 0x9c, 0x58, 0x06, 0xb3, 0x34, 0xf4, 0x03, 0x20, 0x15,
+        0x62, 0xae, 0xfa, 0xcb, 0xdf, 0x7c, 0xe9, 0x6c, 0x9b, 0xb1, 0x68, 0x91, 0x77, 0x24, 0x53, 0x85,
+        0x09, 0x0e, 0x69, 0x80, 0x32, 0x90,
+    };
+    var bz2_lvl1 = bz2_lvl9;
+    bz2_lvl1[3] = '1'; // BZh1 (100k tt) followed by BZh9 (900k tt) forces tt free+realloc in openNextStream.
+
+    var combined: [bz2_lvl9.len * 2]u8 = undefined;
+    @memcpy(combined[0..bz2_lvl1.len], &bz2_lvl1);
+    @memcpy(combined[bz2_lvl1.len..], &bz2_lvl9);
+
+    const Runner = struct {
+        fn run(alloc: std.mem.Allocator, data: []const u8) !void {
+            var r = std.Io.Reader.fixed(data);
+            var dec = Bzip2Decompressor.init(alloc, &r);
+            defer dec.deinit();
+
+            var out: [512]u8 = undefined;
+            var total: usize = 0;
+            while (true) {
+                const n = try dec.read(out[total..]);
+                if (n == 0) break;
+                total += n;
+            }
+            try std.testing.expectEqualStrings(expected ++ expected, out[0..total]);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{&combined});
 }

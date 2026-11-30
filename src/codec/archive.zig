@@ -77,7 +77,7 @@ pub const ArchiveTree = struct {
 
         if (archive_bytes.len > 0) {
             var state = UnpackState{};
-            try unpackArchiveSlice(arena_alloc, archive_bytes, root_temp, options, &state);
+            try unpackArchiveSlice(arena_alloc, allocator, archive_bytes, root_temp, options, &state);
         } else if (options.format == .zip) {
             return error.CorruptArchive;
         }
@@ -166,6 +166,7 @@ const UnpackState = struct {
 
 fn unpackArchiveSlice(
     arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     archive_bytes: []const u8,
     root_temp: *TempNode,
     options: ArchiveOptions,
@@ -173,11 +174,11 @@ fn unpackArchiveSlice(
 ) ArchiveError!void {
     const fmt = try detectFormat(archive_bytes, if (state.depth == 0) options.format else .auto);
     switch (fmt) {
-        .tar => try unpackTar(arena_alloc, archive_bytes, root_temp, options, state),
+        .tar => try unpackTar(arena_alloc, scratch_alloc, archive_bytes, root_temp, options, state),
         .tar_gz, .tar_zst, .tar_xz, .tar_bz2, .tar_lz4 => {
             var dec_bytes: u64 = 0;
             var offset_map = decompress_mod.OffsetMap{};
-            defer offset_map.deinit(arena_alloc);
+            defer offset_map.deinit(scratch_alloc);
 
             const comp_mode: decompress_mod.Compression = switch (fmt) {
                 .tar_gz => .gzip,
@@ -189,7 +190,7 @@ fn unpackArchiveSlice(
             };
 
             const decompressed = decompress_mod.decompressSlice(
-                arena_alloc,
+                scratch_alloc,
                 archive_bytes,
                 comp_mode,
                 state.total_uncompressed,
@@ -204,9 +205,10 @@ fn unpackArchiveSlice(
             };
 
             const tar_slice = decompressed orelse return error.CorruptArchive;
-            try unpackTar(arena_alloc, tar_slice, root_temp, options, state);
+            defer scratch_alloc.free(tar_slice);
+            try unpackTar(arena_alloc, scratch_alloc, tar_slice, root_temp, options, state);
         },
-        .zip => try unpackZip(arena_alloc, archive_bytes, root_temp, options, state),
+        .zip => try unpackZip(arena_alloc, scratch_alloc, archive_bytes, root_temp, options, state),
         .auto => unreachable,
     }
 }
@@ -221,9 +223,11 @@ fn hasNestedArchiveExt(path: []const u8) bool {
 
 fn maybeInsertOrExpandNested(
     arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     root: *TempNode,
     clean: []const u8,
     payload: []const u8,
+    payload_in_arena: bool,
     mtime_val: ?i64,
     options: ArchiveOptions,
     state: *UnpackState,
@@ -234,9 +238,10 @@ fn maybeInsertOrExpandNested(
             const nested_root = try ensureDirPath(arena_alloc, root, nested_dir_name, mtime_val);
             state.depth += 1;
             defer state.depth -= 1;
-            unpackArchiveSlice(arena_alloc, payload, nested_root, options, state) catch |err| switch (err) {
+            unpackArchiveSlice(arena_alloc, scratch_alloc, payload, nested_root, options, state) catch |err| switch (err) {
                 error.CorruptArchive, error.UnsupportedFormat => {
-                    try insertFile(arena_alloc, root, clean, payload, mtime_val);
+                    const owned = if (payload_in_arena or payload.len == 0) payload else try arena_alloc.dupe(u8, payload);
+                    try insertFile(arena_alloc, root, clean, owned, mtime_val);
                     return;
                 },
                 else => return err,
@@ -244,7 +249,8 @@ fn maybeInsertOrExpandNested(
             return;
         } else |_| {}
     }
-    try insertFile(arena_alloc, root, clean, payload, mtime_val);
+    const owned = if (payload_in_arena or payload.len == 0) payload else try arena_alloc.dupe(u8, payload);
+    try insertFile(arena_alloc, root, clean, owned, mtime_val);
 }
 
 fn looksLikeTar(bytes: []const u8) bool {
@@ -487,6 +493,7 @@ fn parseZipExtendedTimestampMtime(extra: []const u8) ?i64 {
 
 fn unpackTar(
     arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     tar_bytes: []const u8,
     root: *TempNode,
     options: ArchiveOptions,
@@ -498,9 +505,12 @@ fn unpackTar(
     // Pre-scan raw 512-byte header blocks for null-byte injection inside the nominal filename
     // or invalid checksums before handing off to std.tar.Iterator.
     var reader = std.Io.Reader.fixed(tar_bytes);
-    const file_name_buf = try arena_alloc.alloc(u8, 4096);
-    const link_name_buf = try arena_alloc.alloc(u8, 4096);
-    var diag = std.tar.Diagnostics{ .allocator = arena_alloc };
+    const file_name_buf = try scratch_alloc.alloc(u8, 4096);
+    defer scratch_alloc.free(file_name_buf);
+    const link_name_buf = try scratch_alloc.alloc(u8, 4096);
+    defer scratch_alloc.free(link_name_buf);
+    var diag = std.tar.Diagnostics{ .allocator = scratch_alloc };
+    defer diag.deinit();
 
     var it = std.tar.Iterator.init(&reader, .{
         .file_name_buffer = file_name_buf,
@@ -554,10 +564,19 @@ fn unpackTar(
                 _ = try ensureDirPath(arena_alloc, root, clean, mtime_val);
             },
             .file => {
-                const payload = try arena_alloc.alloc(u8, @intCast(file.size));
-                reader.readSliceAll(payload) catch return error.CorruptArchive;
-                it.unread_file_bytes = 0;
-                try maybeInsertOrExpandNested(arena_alloc, root, clean, payload, mtime_val, options, state);
+                const may_expand_nested = state.depth < options.max_archive_depth and file.size > 0 and hasNestedArchiveExt(clean);
+                if (may_expand_nested) {
+                    const tmp = try scratch_alloc.alloc(u8, @intCast(file.size));
+                    defer scratch_alloc.free(tmp);
+                    reader.readSliceAll(tmp) catch return error.CorruptArchive;
+                    it.unread_file_bytes = 0;
+                    try maybeInsertOrExpandNested(arena_alloc, scratch_alloc, root, clean, tmp, false, mtime_val, options, state);
+                } else {
+                    const payload = try arena_alloc.alloc(u8, @intCast(file.size));
+                    reader.readSliceAll(payload) catch return error.CorruptArchive;
+                    it.unread_file_bytes = 0;
+                    try maybeInsertOrExpandNested(arena_alloc, scratch_alloc, root, clean, payload, true, mtime_val, options, state);
+                }
             },
             .sym_link => unreachable,
         }
@@ -608,6 +627,7 @@ fn parseZip64ExtraField(
 
 fn unpackZip(
     arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     zip_bytes: []const u8,
     root: *TempNode,
     options: ArchiveOptions,
@@ -663,6 +683,10 @@ fn unpackZip(
     if (cd_end > eocd or cd_end > zip_bytes.len) return error.CorruptArchive;
 
     var cd_pos: usize = cd_offset_usize;
+
+    // Reusable ephemeral Zstd decompression window across all method-93 entries in this ZIP.
+    var zstd_win_buf: ?[]u8 = null;
+    defer if (zstd_win_buf) |b| scratch_alloc.free(b);
 
     var idx: u64 = 0;
     while (idx < total_entries) : (idx += 1) {
@@ -756,19 +780,20 @@ fn unpackZip(
 
         const comp_slice = zip_bytes[data_start..data_end];
 
-        const payload: []u8 = switch (method) {
+        var scratch_out = std.ArrayList(u8).empty;
+        defer scratch_out.deinit(scratch_alloc);
+
+        const payload: []const u8 = switch (method) {
             0 => blk: {
                 if (comp_size != uncomp_size) return error.CorruptArchive;
                 state.total_uncompressed = projected_total;
-                const out = try arena_alloc.dupe(u8, comp_slice);
-                break :blk out;
+                break :blk comp_slice;
             },
             8 => blk: {
                 var in_reader = std.Io.Reader.fixed(comp_slice);
                 var dec_win: [std.compress.flate.max_window_len]u8 = undefined;
                 var decompressor = std.compress.flate.Decompress.init(&in_reader, .raw, &dec_win);
 
-                var out_list = std.ArrayList(u8).empty;
                 var chunk: [16384]u8 = undefined;
                 var entry_dec: u64 = 0;
                 const raw_base: u64 = @max(1, comp_size);
@@ -788,18 +813,17 @@ fn unpackZip(
                         if (entry_dec > max_allowed) return error.ArchiveLimit;
                     }
 
-                    try out_list.appendSlice(arena_alloc, chunk[0..n]);
+                    try scratch_out.appendSlice(scratch_alloc, chunk[0..n]);
                 }
 
                 if (entry_dec != uncomp_size) return error.CorruptArchive;
-                break :blk try out_list.toOwnedSlice(arena_alloc);
+                break :blk scratch_out.items;
             },
             12 => blk: {
                 var in_reader = std.Io.Reader.fixed(comp_slice);
-                var decompressor = decompress_mod.bzip2.Bzip2Decompressor.init(arena_alloc, &in_reader);
+                var decompressor = decompress_mod.bzip2.Bzip2Decompressor.init(scratch_alloc, &in_reader);
                 defer decompressor.deinit();
 
-                var out_list = std.ArrayList(u8).empty;
                 var chunk: [16384]u8 = undefined;
                 var entry_dec: u64 = 0;
                 const raw_base: u64 = @max(1, comp_size);
@@ -822,18 +846,21 @@ fn unpackZip(
                         if (entry_dec > max_allowed) return error.ArchiveLimit;
                     }
 
-                    try out_list.appendSlice(arena_alloc, chunk[0..n]);
+                    try scratch_out.appendSlice(scratch_alloc, chunk[0..n]);
                 }
 
                 if (entry_dec != uncomp_size) return error.CorruptArchive;
-                break :blk try out_list.toOwnedSlice(arena_alloc);
+                break :blk scratch_out.items;
             },
             93 => blk: {
                 var in_reader = std.Io.Reader.fixed(comp_slice);
-                const win_buf = try arena_alloc.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+                const win_buf = if (zstd_win_buf) |b| b else blk_win: {
+                    const b = try scratch_alloc.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+                    zstd_win_buf = b;
+                    break :blk_win b;
+                };
                 var decompressor = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{});
 
-                var out_list = std.ArrayList(u8).empty;
                 var chunk: [16384]u8 = undefined;
                 var entry_dec: u64 = 0;
                 const raw_base: u64 = @max(1, comp_size);
@@ -853,11 +880,11 @@ fn unpackZip(
                         if (entry_dec > max_allowed) return error.ArchiveLimit;
                     }
 
-                    try out_list.appendSlice(arena_alloc, chunk[0..n]);
+                    try scratch_out.appendSlice(scratch_alloc, chunk[0..n]);
                 }
 
                 if (entry_dec != uncomp_size) return error.CorruptArchive;
-                break :blk try out_list.toOwnedSlice(arena_alloc);
+                break :blk scratch_out.items;
             },
             else => return error.UnsupportedFormat,
         };
@@ -865,7 +892,7 @@ fn unpackZip(
         const actual_crc32 = crc32_hw.Crc32.hash(payload);
         if (actual_crc32 != expected_crc32) return error.CorruptArchive;
 
-        try maybeInsertOrExpandNested(arena_alloc, root, clean, payload, mtime_val, options, state);
+        try maybeInsertOrExpandNested(arena_alloc, scratch_alloc, root, clean, payload, false, mtime_val, options, state);
     }
 }
 
@@ -1314,6 +1341,225 @@ test "ArchiveTree v0.8: tar.lz4, ZIP64, ZIP Zstd method 93, and nested archives"
         const n = try src.read(std.Io.failing, h, &out);
         try std.testing.expectEqualStrings(plain, out[0..n]);
     }
+}
+
+test "archive: multi-entry Zstd/Bzip2 ZIP and compressed tar keep retained arena bounded" {
+    const TrackingAllocator = struct {
+        parent: std.mem.Allocator,
+        live_bytes: usize = 0,
+        peak_bytes: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live_bytes += len;
+            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            return ptr;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            if (new_len >= memory.len) {
+                self.live_bytes += new_len - memory.len;
+                if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            } else {
+                self.live_bytes -= memory.len - new_len;
+            }
+            return true;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            if (new_len >= memory.len) {
+                self.live_bytes += new_len - memory.len;
+                if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            } else {
+                self.live_bytes -= memory.len - new_len;
+            }
+            return ptr;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live_bytes -= memory.len;
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+
+    // 1. Multi-entry ZIP containing 6 Zstd (method 93) entries + 2 Bzip2 (method 12) entries.
+    {
+        const rep = "AAAAAABBBBBB";
+        const bz2_plain = "hello bzip2 world! " ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ rep ++ "\nline two\n";
+        const bz2_comp = [_]u8{
+            0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0xe6, 0x98, 0x03, 0x29, 0x00, 0x00,
+            0x2e, 0x5d, 0x80, 0x10, 0x10, 0x60, 0x00, 0x10, 0x00, 0x30, 0x00, 0x16, 0x65, 0xd4, 0x90, 0x20,
+            0x00, 0x54, 0x50, 0x34, 0xd0, 0xc9, 0x89, 0x81, 0x29, 0x4f, 0xd2, 0x8f, 0x48, 0xf5, 0x1b, 0x49,
+            0xa6, 0x90, 0x04, 0x01, 0x4f, 0x0a, 0x79, 0x9c, 0x58, 0x06, 0xb3, 0x34, 0xf4, 0x03, 0x20, 0x15,
+            0x62, 0xae, 0xfa, 0xcb, 0xdf, 0x7c, 0xe9, 0x6c, 0x9b, 0xb1, 0x68, 0x91, 0x77, 0x24, 0x53, 0x85,
+            0x09, 0x0e, 0x69, 0x80, 0x32, 0x90,
+        };
+        const zst_plain = "small zstd zip entry payload for arena bloat test\n";
+        const zst_comp = try decompress_mod.compressZstdRawAlloc(alloc, zst_plain);
+        defer alloc.free(zst_comp);
+
+        const EntrySpec = struct { name: []const u8, method: u16, plain: []const u8, comp: []const u8 };
+        const specs = [_]EntrySpec{
+            .{ .name = "z0.txt", .method = 93, .plain = zst_plain, .comp = zst_comp },
+            .{ .name = "z1.txt", .method = 93, .plain = zst_plain, .comp = zst_comp },
+            .{ .name = "z2.txt", .method = 93, .plain = zst_plain, .comp = zst_comp },
+            .{ .name = "b0.txt", .method = 12, .plain = bz2_plain, .comp = &bz2_comp },
+            .{ .name = "z3.txt", .method = 93, .plain = zst_plain, .comp = zst_comp },
+            .{ .name = "z4.txt", .method = 93, .plain = zst_plain, .comp = zst_comp },
+            .{ .name = "b1.txt", .method = 12, .plain = bz2_plain, .comp = &bz2_comp },
+            .{ .name = "z5.txt", .method = 93, .plain = zst_plain, .comp = zst_comp },
+        };
+
+        var zip_buf = std.ArrayList(u8).empty;
+        defer zip_buf.deinit(alloc);
+        var offsets: [specs.len]u32 = undefined;
+
+        for (specs, 0..) |s, i| {
+            offsets[i] = @intCast(zip_buf.items.len);
+            const crc = crc32_hw.Crc32.hash(s.plain);
+            var lfh: [30]u8 = @splat(0);
+            lfh[0..4].* = std.zip.local_file_header_sig;
+            std.mem.writeInt(u16, lfh[4..6], 45, .little);
+            std.mem.writeInt(u16, lfh[8..10], s.method, .little);
+            std.mem.writeInt(u32, lfh[14..18], crc, .little);
+            std.mem.writeInt(u32, lfh[18..22], @intCast(s.comp.len), .little);
+            std.mem.writeInt(u32, lfh[22..26], @intCast(s.plain.len), .little);
+            std.mem.writeInt(u16, lfh[26..28], @intCast(s.name.len), .little);
+            try zip_buf.appendSlice(alloc, &lfh);
+            try zip_buf.appendSlice(alloc, s.name);
+            try zip_buf.appendSlice(alloc, s.comp);
+        }
+
+        const cd_off: u32 = @intCast(zip_buf.items.len);
+        for (specs, 0..) |s, i| {
+            const crc = crc32_hw.Crc32.hash(s.plain);
+            var cdh: [46]u8 = @splat(0);
+            cdh[0..4].* = std.zip.central_file_header_sig;
+            std.mem.writeInt(u16, cdh[4..6], 45, .little);
+            std.mem.writeInt(u16, cdh[6..8], 45, .little);
+            std.mem.writeInt(u16, cdh[10..12], s.method, .little);
+            std.mem.writeInt(u32, cdh[16..20], crc, .little);
+            std.mem.writeInt(u32, cdh[20..24], @intCast(s.comp.len), .little);
+            std.mem.writeInt(u32, cdh[24..28], @intCast(s.plain.len), .little);
+            std.mem.writeInt(u16, cdh[28..30], @intCast(s.name.len), .little);
+            std.mem.writeInt(u32, cdh[42..46], offsets[i], .little);
+            try zip_buf.appendSlice(alloc, &cdh);
+            try zip_buf.appendSlice(alloc, s.name);
+        }
+        const cd_size: u32 = @as(u32, @intCast(zip_buf.items.len)) - cd_off;
+
+        var eocd: [22]u8 = @splat(0);
+        eocd[0..4].* = std.zip.end_record_sig;
+        std.mem.writeInt(u16, eocd[8..10], specs.len, .little);
+        std.mem.writeInt(u16, eocd[10..12], specs.len, .little);
+        std.mem.writeInt(u32, eocd[12..16], cd_size, .little);
+        std.mem.writeInt(u32, eocd[16..20], cd_off, .little);
+        try zip_buf.appendSlice(alloc, &eocd);
+
+        var tracker = TrackingAllocator{ .parent = alloc };
+        var tree = try ArchiveTree.initFromSlice(tracker.allocator(), zip_buf.items, .{});
+        defer {
+            tree.deinit();
+            std.testing.expectEqual(@as(usize, 0), tracker.live_bytes) catch unreachable;
+        }
+
+        // Retained memory must hold only the small unpacked payloads & nodes, never the 8.125 MiB Zstd
+        // windows or 3.6 MiB Bzip2 tables; peak must reflect a single reused Zstd window (< 16 MiB).
+        try std.testing.expect(tracker.live_bytes < 128 * 1024);
+        try std.testing.expect(tracker.peak_bytes < 16 * 1024 * 1024);
+
+        const src = tree.source();
+        var out: [256]u8 = undefined;
+        for (specs) |s| {
+            const h = try src.open(std.Io.failing, s.name);
+            defer src.close(std.Io.failing, h);
+            const n = try src.read(std.Io.failing, h, &out);
+            try std.testing.expectEqualStrings(s.plain, out[0..n]);
+        }
+    }
+
+    // 2. Compressed .tar.gz frees the temporary decompressed tar_slice instead of retaining it in Arena.
+    {
+        const big_skipped = try alloc.alloc(u8, 128 * 1024);
+        defer alloc.free(big_skipped);
+        @memset(big_skipped, 'X');
+
+        const raw_tar = try buildTestTarAlloc(alloc, &.{
+            .{ .path = "skip_big.bin", .data = big_skipped },
+            .{ .path = "keep.txt", .data = "kept-needle\n" },
+        });
+        defer alloc.free(raw_tar);
+        const tgz = try decompress_mod.compressGzipStoredAlloc(alloc, raw_tar);
+        defer alloc.free(tgz);
+
+        const KeepOnly = struct {
+            fn allow(_: ?*anyopaque, meta: ArchiveEntryMeta) bool {
+                return std.mem.eql(u8, meta.path, "keep.txt");
+            }
+        };
+
+        var tracker = TrackingAllocator{ .parent = alloc };
+        var tree = try ArchiveTree.initFromSlice(tracker.allocator(), tgz, .{
+            .entry_filter = KeepOnly.allow,
+        });
+        defer {
+            tree.deinit();
+            std.testing.expectEqual(@as(usize, 0), tracker.live_bytes) catch unreachable;
+        }
+
+        // If tar_slice (130+ KiB) had remained pinned in the Arena, live_bytes would exceed 128 KiB.
+        try std.testing.expect(tracker.live_bytes < 32 * 1024);
+    }
+}
+
+test "archive: OOM injection via checkAllAllocationFailures on tar.gz, zip, and nested archive" {
+    const alloc = std.testing.allocator;
+    const raw_tar = try buildTestTarAlloc(alloc, &.{
+        .{ .path = "inner/log.txt", .data = "archive-oom-target\n" },
+    });
+    defer alloc.free(raw_tar);
+    const tgz = try decompress_mod.compressGzipStoredAlloc(alloc, raw_tar);
+    defer alloc.free(tgz);
+    const outer_zip = try buildTestZipAlloc(alloc, &.{
+        .{ .path = "plain.txt", .data = "hello-zip\n", .zip_method = .store },
+        .{ .path = "deflated.txt", .data = "deflated-zip-line\n", .zip_method = .deflate },
+        .{ .path = "nested.tar.gz", .data = tgz, .zip_method = .store },
+    });
+    defer alloc.free(outer_zip);
+
+    const Runner = struct {
+        fn runTgz(a: std.mem.Allocator, data: []const u8) !void {
+            var tree = try ArchiveTree.initFromSlice(a, data, .{});
+            defer tree.deinit();
+        }
+        fn runNestedZip(a: std.mem.Allocator, data: []const u8) !void {
+            var tree = try ArchiveTree.initFromSlice(a, data, .{ .max_archive_depth = 1 });
+            defer tree.deinit();
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(alloc, Runner.runTgz, .{tgz});
+    try std.testing.checkAllAllocationFailures(alloc, Runner.runNestedZip, .{outer_zip});
 }
 
 test {

@@ -188,7 +188,12 @@ pub const PullEvent = struct {
         if (self.source_id.len != 0) allocator.free(self.source_id);
         if (self.bytes.len != 0) allocator.free(self.bytes);
         if (self.replaced) |r| if (r.len != 0) allocator.free(r);
-        if (self.spans.len != 0) allocator.free(self.spans);
+        if (self.spans.len != 0) {
+            for (self.spans) |sp| {
+                if (sp.replacement) |rep| if (rep.len != 0) allocator.free(rep);
+            }
+            allocator.free(self.spans);
+        }
     }
 };
 
@@ -535,6 +540,9 @@ pub const StreamDecompressor = struct {
             .xz => {
                 n = self.xz_dec.?.reader.readSliceShort(slice_dest) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (self.xz_dec.?.err) |inner_err| {
+                        if (inner_err == error.OutOfMemory) return error.OutOfMemory;
+                    }
                     return error.CorruptStream;
                 };
                 self.raw_consumed = self.prefixed.totalRead();
@@ -608,12 +616,14 @@ fn PullBridge(comptime M: type) type {
         pull: *ReaderPull(M),
 
         pub fn deliver(self: *@This(), ev: Event) bool {
-            const copied = copyPull(self.pull.allocator, ev) catch {
+            const copied = copyPull(self.pull.allocator, ev) catch |err| {
+                self.pull.deliver_err = err;
                 return false;
             };
-            self.pull.items.append(self.pull.allocator, copied) catch {
+            self.pull.items.append(self.pull.allocator, copied) catch |err| {
                 var doomed = copied;
                 doomed.deinit(self.pull.allocator);
+                self.pull.deliver_err = err;
                 return false;
             };
             return true;
@@ -663,7 +673,7 @@ fn PullBridge(comptime M: type) type {
 
 /// Streaming pull iterator over a `*std.Io.Reader`.
 /// Yields `begin`, `context`, `match`, `progress`, `heartbeat`, `end`, and `summary` events.
-/// Slices in returned `PullEvent` remain valid until `ReaderPull.deinit`.
+/// Slices in returned `PullEvent` remain valid until the next call to `next()` or `ReaderPull.deinit`.
 pub fn ReaderPull(comptime M: type) type {
     return struct {
         allocator: std.mem.Allocator,
@@ -688,6 +698,7 @@ pub fn ReaderPull(comptime M: type) type {
 
         items: std.ArrayList(PullEvent) = .empty,
         index: usize = 0,
+        deliver_err: ?error{OutOfMemory} = null,
         phase: Phase = .init,
         search_ended: bool = false,
         scanned_all: bool = false,
@@ -1108,6 +1119,12 @@ pub fn ReaderPull(comptime M: type) type {
             return true;
         }
 
+        fn clearConsumedItems(self: *Self) void {
+            for (self.items.items) |*item| item.deinit(self.allocator);
+            self.items.clearRetainingCapacity();
+            self.index = 0;
+        }
+
         pub fn next(self: *Self) !?PullEvent {
             self.state.offset_map = &self.offset_map;
             self.state.decompress_map = &self.decompress_map;
@@ -1117,10 +1134,16 @@ pub fn ReaderPull(comptime M: type) type {
                 self.state.capture_regex = &self.matcher;
             }
 
+            if (self.deliver_err) |err| return err;
+
             if (self.index < self.items.items.len) {
                 const ev = self.items.items[self.index];
                 self.index += 1;
                 return ev;
+            }
+
+            if (self.items.items.len != 0) {
+                self.clearConsumedItems();
             }
 
             if (self.phase == .init) {
@@ -1135,6 +1158,11 @@ pub fn ReaderPull(comptime M: type) type {
                 var bridge = PullBridge(M){ .pull = self };
                 if (self.config.continuation == null or !self.config.continuation.?.skip_begin) {
                     _ = bridge.deliver(.{ .begin = .{ .source_id = self.source_id } });
+                }
+                if (self.deliver_err) |err| {
+                    self.state.stopped = true;
+                    self.phase = .done;
+                    return err;
                 }
                 if (state_mod.rejectEmptyResults(&self.state, self.config) or state_mod.stopForBudget(&self.state, self.config)) {
                     self.state.abs_base = self.eff_start;
@@ -1154,6 +1182,10 @@ pub fn ReaderPull(comptime M: type) type {
                 } else {
                     self.phase = .reading;
                 }
+                if (self.deliver_err) |err| {
+                    self.phase = .done;
+                    return err;
+                }
                 if (self.index < self.items.items.len) {
                     const ev = self.items.items[self.index];
                     self.index += 1;
@@ -1163,7 +1195,16 @@ pub fn ReaderPull(comptime M: type) type {
 
             while (self.phase == .reading and self.index >= self.items.items.len) {
                 const cont = try self.step();
+                if (self.deliver_err) |err| {
+                    self.phase = .done;
+                    return err;
+                }
                 if (!cont) break;
+            }
+
+            if (self.deliver_err) |err| {
+                self.phase = .done;
+                return err;
             }
 
             if (self.index < self.items.items.len) {
@@ -1632,7 +1673,7 @@ pub fn ReaderPull(comptime M: type) type {
         }
 
         fn finishSearch(self: *Self) void {
-            if (self.search_ended) return;
+            if (self.search_ended or self.deliver_err != null) return;
             self.search_ended = true;
 
             const cursor = self.state.abs_base + @as(u64, self.state.pos);
@@ -1795,8 +1836,25 @@ pub fn copyPull(allocator: std.mem.Allocator, ev: Event) !PullEvent {
             errdefer if (replaced) |r| if (r.len != 0) allocator.free(r);
             if (line.replaced) |r| replaced = try allocator.dupe(u8, r);
             var spans: []Span = &.{};
-            errdefer if (spans.len != 0) allocator.free(spans);
-            if (line.matches.len != 0) spans = try allocator.dupe(Span, line.matches);
+            var spans_duped: usize = 0;
+            errdefer {
+                for (spans[0..spans_duped]) |sp| {
+                    if (sp.replacement) |rep| if (rep.len != 0) allocator.free(rep);
+                }
+                if (spans.len != 0) allocator.free(spans);
+            }
+            if (line.matches.len != 0) {
+                spans = try allocator.dupe(Span, line.matches);
+                for (spans) |*sp| {
+                    if (sp.replacement) |rep| {
+                        sp.replacement = if (rep.len != 0)
+                            try allocator.dupe(u8, rep)
+                        else
+                            "";
+                    }
+                    spans_duped += 1;
+                }
+            }
             return .{
                 .kind = if (ev == .match) .match else .context,
                 .source_id = id,
@@ -1918,5 +1976,123 @@ test "openReaderPull early break stops reading" {
     _ = try pull.next(); // begin
     const m1 = try pull.next(); // match 1
     try std.testing.expect(m1 != null);
+}
+
+test "pull: PullEvent.spans replacement deep-dupe avoids UAF and rolls back on OOM" {
+    const base_alloc = std.testing.allocator;
+    const doc =
+        "key=10 port=8080\n" ++
+        "host=999 timeout=30\n" ++
+        "retry=7 limit=42\n";
+    const expected_line_spans = [_][2][]const u8{
+        .{ "10:key", "8080:port" },
+        .{ "999:host", "30:timeout" },
+        .{ "7:retry", "42:limit" },
+    };
+
+    var re = try regex_mod.Regex.init(base_alloc, "([a-z]+)=([0-9]+)", .{});
+    defer re.deinit();
+
+    const Runner = struct {
+        fn runSourcePull(alloc: std.mem.Allocator, matcher: *const regex_mod.Regex) !void {
+            var pull = openSourcePull(alloc, matcher, "rep-slice", doc, .{
+                .replacement = "${2}:$1",
+            });
+            defer pull.deinit();
+
+            var line_idx: usize = 0;
+            while (try pull.next()) |ev| {
+                if (ev.kind == .match) {
+                    try std.testing.expectEqual(@as(usize, 2), ev.spans.len);
+                    try std.testing.expectEqualStrings(expected_line_spans[line_idx][0], ev.spans[0].replacement.?);
+                    try std.testing.expectEqualStrings(expected_line_spans[line_idx][1], ev.spans[1].replacement.?);
+                    line_idx += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 3), line_idx);
+        }
+
+        fn runReaderPull(alloc: std.mem.Allocator, matcher: *const regex_mod.Regex) !void {
+            var reader = std.Io.Reader.fixed(doc);
+            var pull = try openReaderPull(alloc, matcher, "rep-reader", &reader, .{
+                .replacement = "${2}:$1",
+                .buffer_size = 32,
+            });
+            defer pull.deinit();
+
+            var line_idx: usize = 0;
+            while (try pull.next()) |ev| {
+                if (ev.kind == .match) {
+                    try std.testing.expectEqual(@as(usize, 2), ev.spans.len);
+                    try std.testing.expectEqualStrings(expected_line_spans[line_idx][0], ev.spans[0].replacement.?);
+                    try std.testing.expectEqualStrings(expected_line_spans[line_idx][1], ev.spans[1].replacement.?);
+                    line_idx += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 3), line_idx);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(base_alloc, Runner.runSourcePull, .{&re});
+    try std.testing.checkAllAllocationFailures(base_alloc, Runner.runReaderPull, .{&re});
+}
+
+test "pull: ReaderPull evicts consumed batches in O(chunk) memory and propagates OOM" {
+    const base_alloc = std.testing.allocator;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(base_alloc);
+
+    const total_lines: usize = 160;
+    for (0..total_lines) |i| {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "entry_{d:0>4} HIT_TOKEN payload_padding_0123456789\n", .{i});
+        try doc.appendSlice(base_alloc, line);
+    }
+
+    var finder = try @import("../finder/finder.zig").Finder.init("HIT_TOKEN", .{});
+
+    // 1. Verify ReaderPull evicts consumed batches instead of accumulating O(total_matches) events.
+    {
+        var reader = std.Io.Reader.fixed(doc.items);
+        var pull = try openReaderPull(base_alloc, &finder, "batch-evict", &reader, .{
+            .buffer_size = 256,
+        });
+        defer pull.deinit();
+
+        var matches: usize = 0;
+        var max_batch_len: usize = 0;
+        while (try pull.next()) |ev| {
+            if (pull.items.items.len > max_batch_len) max_batch_len = pull.items.items.len;
+            if (ev.kind == .match) {
+                try std.testing.expectEqualStrings("batch-evict", ev.source_id);
+                try std.testing.expect(std.mem.find(u8, ev.bytes, "HIT_TOKEN") != null);
+                matches += 1;
+            }
+        }
+        try std.testing.expectEqual(total_lines, matches);
+        try std.testing.expect(max_batch_len < 32);
+        try std.testing.expectEqual(@as(usize, 0), pull.items.items.len);
+    }
+
+    // 2. Verify OOM during PullBridge.deliver propagates error.OutOfMemory instead of stopping silently.
+    {
+        const small_doc = "line1 HIT_TOKEN\nline2 HIT_TOKEN\nline3 HIT_TOKEN\n";
+        const Runner = struct {
+            fn run(alloc: std.mem.Allocator, data: []const u8, f: *const @import("../finder/finder.zig").Finder) !void {
+                var reader = std.Io.Reader.fixed(data);
+                var pull = try openReaderPull(alloc, f, "oom-bridge", &reader, .{
+                    .buffer_size = 32,
+                });
+                defer pull.deinit();
+
+                var hits: usize = 0;
+                while (try pull.next()) |ev| {
+                    if (ev.kind == .match) hits += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 3), hits);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{ small_doc, &finder });
+    }
 }
 

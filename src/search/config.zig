@@ -266,6 +266,10 @@ pub const RingSlot = struct {
 /// Reusable scratch buffer pool across multiple searches on the same worker thread.
 /// Retains allocated buffers across searches and frees them all in `deinit()`.
 pub const Scratch = struct {
+    /// Soft high-water byte threshold per buffer: `reset()` frees any buffer that grew
+    /// beyond this cap while keeping normal steady-state buffers warm for zero-alloc reuse.
+    pub const reset_high_water_bytes: usize = 4 * 1024 * 1024;
+
     allocator: std.mem.Allocator,
     stream_buf: []u8 = &.{},
     ring_storage: []u8 = &.{},
@@ -281,8 +285,23 @@ pub const Scratch = struct {
         return .{ .allocator = allocator };
     }
 
+    fn trimHighWater(self: *Scratch, comptime T: type, slice: *[]T) void {
+        if (slice.*.len != 0 and slice.*.len * @sizeOf(T) > reset_high_water_bytes) {
+            self.allocator.free(slice.*);
+            slice.* = &.{};
+        }
+    }
+
     pub fn reset(self: *Scratch) void {
-        _ = self;
+        self.trimHighWater(u8, &self.stream_buf);
+        self.trimHighWater(u8, &self.ring_storage);
+        self.trimHighWater(RingSlot, &self.ring_slots);
+        self.trimHighWater(u8, &self.long_hold);
+        self.trimHighWater(bool, &self.long_seen);
+        self.trimHighWater(u8, &self.text_buf);
+        self.trimHighWater(u8, &self.replace_buf);
+        self.trimHighWater(Span, &self.span_buf);
+        self.trimHighWater(u8, &self.decode_buf);
     }
 
     pub fn deinit(self: *Scratch) void {

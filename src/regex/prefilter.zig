@@ -2741,8 +2741,9 @@ fn tryExtractSetLeadingAltGroup(
         return false;
     }
 
+    try out_items.ensureUnusedCapacity(allocator, local.items.len);
     for (local.items) |s| {
-        try out_items.append(allocator, .{
+        out_items.appendAssumeCapacity(.{
             .bytes = s,
             .pat_id = pat_id,
             .kind = .prefix,

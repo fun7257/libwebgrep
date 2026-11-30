@@ -1449,7 +1449,8 @@ pub const Compiler = struct {
                 }
                 if (has_unicode_ranges) {
                     const owned_ranges = try sortAndMergeRanges(self.allocator, &unicode_list);
-                    errdefer self.allocator.free(owned_ranges);
+                    var owned_transferred = false;
+                    errdefer if (!owned_transferred) self.allocator.free(owned_ranges);
                     if (!negated and (!(self.ignore_case and self.unicode_case) or all_folds_expanded)) {
                         if (try self.emitUtf8ByteClass(set, has_byte_set, owned_ranges)) |exact_frag| {
                             self.allocator.free(owned_ranges);
@@ -1457,6 +1458,7 @@ pub const Compiler = struct {
                         }
                     }
                     const range_idx = try self.addUnicodeRangeList(owned_ranges, true);
+                    owned_transferred = true;
                     return self.emitUnicodeClassInst(range_idx, negated, set, has_byte_set);
                 }
                 if (negated) {
@@ -1490,8 +1492,10 @@ pub const Compiler = struct {
                         }
                         if (added_fold) {
                             const owned_ranges = try sortAndMergeRanges(self.allocator, &unicode_list);
-                            errdefer self.allocator.free(owned_ranges);
+                            var owned_transferred = false;
+                            errdefer if (!owned_transferred) self.allocator.free(owned_ranges);
                             const range_idx = try self.addUnicodeRangeList(owned_ranges, true);
+                            owned_transferred = true;
                             return self.emitUnicodeClassInst(range_idx, false, set, true);
                         }
                     }

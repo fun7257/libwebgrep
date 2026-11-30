@@ -1116,11 +1116,13 @@ fn initUnicodeFolded(
             try variant_flags.appendNTimes(allocator, true, added);
             try variant_ids.appendNTimes(allocator, orig_id, added);
         } else {
+            try variant_bytes.ensureUnusedCapacity(allocator, 1);
+            try variant_flags.ensureUnusedCapacity(allocator, 1);
+            try variant_ids.ensureUnusedCapacity(allocator, 1);
             const copy = try allocator.dupe(u8, pat);
-            errdefer allocator.free(copy);
-            try variant_bytes.append(allocator, copy);
-            try variant_flags.append(allocator, ig);
-            try variant_ids.append(allocator, orig_id);
+            variant_bytes.appendAssumeCapacity(copy);
+            variant_flags.appendAssumeCapacity(ig);
+            variant_ids.appendAssumeCapacity(orig_id);
         }
     }
 
@@ -2004,4 +2006,28 @@ fn fuzzMulti(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expect(got == null);
         }
     }
+}
+
+test "Multi.initUnicodeFolded mixed ASCII and Unicode OOM rollback" {
+    const oomInit = struct {
+        fn run(alloc: std.mem.Allocator, pats: []const []const u8, opts: matcher.FindOptions, probe: []const u8) !void {
+            var m = try Multi.init(alloc, pats, opts);
+            defer m.deinit();
+            try std.testing.expect(m.find(probe, 0, .leftmost_first) != null);
+        }
+    }.run;
+
+    const insensitive_pats: []const []const u8 = &.{ "foo", "δelta" };
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        oomInit,
+        .{ insensitive_pats, matcher.FindOptions{ .case = .insensitive, .unicode_case = true }, "xxΔELTAyy" },
+    );
+
+    const smart_pats: []const []const u8 = &.{ "Δelta", "σigma" };
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        oomInit,
+        .{ smart_pats, matcher.FindOptions{ .case = .smart, .unicode_case = true }, "xxΣIGMAyy" },
+    );
 }

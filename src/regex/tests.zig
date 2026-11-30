@@ -2460,3 +2460,64 @@ test "ByteContextPrefilter SIMD nibbleMask parity across 4x unroll, remainder, t
         }
     }
 }
+
+test "regex unicode class RegexTooLarge does not double-free or leak" {
+    const alloc = std.testing.allocator;
+
+    // 1. Non-negated Unicode class exceeding instruction budget after emitUtf8ByteClass falls back
+    //    to addUnicodeRangeList(owned_ranges, true) -> emitUnicodeClassInst(error.RegexTooLarge).
+    try std.testing.expectError(
+        error.RegexTooLarge,
+        Regex.init(alloc, "a{1,8188}[一-龥]", .{}),
+    );
+
+    // 2. Negated Unicode class skips emitUtf8ByteClass and transfers owned_ranges directly.
+    try std.testing.expectError(
+        error.RegexTooLarge,
+        Regex.init(alloc, "[^一-龥]", .{ .max_inst = 4 }),
+    );
+    try std.testing.expectError(
+        error.RegexTooLarge,
+        Regex.init(alloc, "a{1,8188}[^一-龥]", .{}),
+    );
+
+    // 3. Negated ASCII-after-invert class with Unicode case-folding (Kelvin 'K' / long s 'ſ').
+    try std.testing.expectError(
+        error.RegexTooLarge,
+        Regex.init(alloc, "(?i)[^\\W]", .{ .max_inst = 4 }),
+    );
+    try std.testing.expectError(
+        error.RegexTooLarge,
+        Regex.init(alloc, "a{1,8188}(?i)[^\\W]", .{}),
+    );
+
+    // 4. Exhaustive OOM injection across both Unicode class and negated-fold ownership transfers.
+    const oomCompile = struct {
+        fn run(a: std.mem.Allocator, pat: []const u8) !void {
+            var re = try Regex.init(a, pat, .{ .max_dfa_states = 0 });
+            defer re.deinit();
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(alloc, oomCompile, .{"[^一-龥]"});
+    try std.testing.checkAllAllocationFailures(alloc, oomCompile, .{"(?i)[^\\W]"});
+}
+
+test "RegexSet leading alternation group OOM rollback does not double-free or leak" {
+    const oomLeadingAlt = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var set = try RegexSet.init(alloc, &.{
+                "(foo|bar)[0-9]+",
+                "(baz|qux)[a-z]+",
+            }, .{ .max_dfa_states = 0 });
+            defer set.deinit();
+            if (set.prefilter == null or set.pf_next_mask.len == 0 or set.pf_has_next_mask.len == 0) {
+                return error.OutOfMemory;
+            }
+            try std.testing.expect(set.isMatch("xxbar42"));
+            try std.testing.expect(set.isMatch("yyquxabc"));
+            try std.testing.expect(!set.isMatch("zzz"));
+        }
+    }.run;
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, oomLeadingAlt, .{});
+}

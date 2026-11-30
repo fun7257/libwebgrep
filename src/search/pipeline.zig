@@ -1168,6 +1168,70 @@ pub fn drive(
     defer if (decompressed_stream) |ds| allocator.free(ds);
     var decompressed_pos: usize = 0;
     var decompressed_end: usize = 0;
+    var gzip_stream: ?decompress.FastGzipStream = null;
+    defer if (gzip_stream) |*gs| gs.deinit(allocator);
+
+    const GzipPullCtx = struct {
+        gs: *decompress.FastGzipStream,
+        alloc: std.mem.Allocator,
+        upstream: *Upstream,
+        state: *State,
+        config: SearchConfig,
+        offset_map: ?*decompress.OffsetMap,
+        err_kind: enum { none, limit, corrupt, read_err, oom } = .none,
+
+        fn readRaw(ctx: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (stopForBudget(self.state, self.config)) {
+                self.err_kind = .limit;
+                return error.ReadFailed;
+            }
+            var max_chunk = out.len;
+            if (scanRemaining(self.state, self.config)) |left| {
+                if (left == 0) {
+                    noteLimit(self.state, .max_bytes);
+                    self.err_kind = .limit;
+                    return error.ReadFailed;
+                }
+                if (max_chunk > left) max_chunk = @intCast(left);
+            }
+            return readUpstream(S, readFn, self.upstream, out[0..max_chunk]);
+        }
+
+        fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var raw_delta: u64 = 0;
+            const n = self.gs.read(
+                self.alloc,
+                readRaw,
+                self,
+                out,
+                &raw_delta,
+                &self.state.decompressed_bytes,
+                self.offset_map,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    self.err_kind = .oom;
+                    return error.OutOfMemory;
+                },
+                error.DecompressLimit => {
+                    self.err_kind = .limit;
+                    noteLimit(self.state, .decompressed_bytes);
+                    return error.ReadFailed;
+                },
+                error.CorruptStream => {
+                    self.err_kind = .corrupt;
+                    return error.ReadFailed;
+                },
+                error.ReadFailed => {
+                    if (self.err_kind == .none) self.err_kind = .read_err;
+                    return error.ReadFailed;
+                },
+            };
+            self.state.bytes_read += raw_delta;
+            return n;
+        }
+    };
 
     if (config.compression != .none) {
         var sniff_buf: [6]u8 = undefined;
@@ -1203,12 +1267,37 @@ pub fn drive(
                 return finishSink(S, sink, &state, config);
             }
         }
-        const is_raw_auto = config.compression == .auto and decompress.sniff(sniff_buf[0..sniff_len], true) == .raw;
-        if (is_raw_auto) {
+        const detected_comp: decompress.Detected = switch (config.compression) {
+            .auto => decompress.sniff(sniff_buf[0..sniff_len], true),
+            .gzip => .gzip,
+            .zstd => .zstd,
+            .xz => .xz,
+            .zlib => .zlib,
+            .deflate => .deflate,
+            .lz4 => .lz4,
+            .bzip2 => .bzip2,
+            .brotli => .brotli,
+            .none => .raw,
+        };
+        if (detected_comp == .raw or detected_comp == .need_more) {
             @memcpy(upstream.prefix[0..sniff_len], sniff_buf[0..sniff_len]);
             upstream.prefix_len = @intCast(sniff_len);
             upstream.prefix_pos = 0;
             state.bytes_read -= sniff_len;
+        } else if (detected_comp == .gzip) {
+            @memcpy(upstream.prefix[0..sniff_len], sniff_buf[0..sniff_len]);
+            upstream.prefix_len = @intCast(sniff_len);
+            upstream.prefix_pos = 0;
+            state.bytes_read -= sniff_len;
+            const max_dec = config.max_decompressed_bytes orelse config.max_source_bytes;
+            if (!sink_skips_offset_map) {
+                try decompress_map.record(allocator, 0, 0);
+            }
+            gzip_stream = try decompress.FastGzipStream.init(allocator, .{
+                .initial_decompressed = state.decompressed_bytes,
+                .max_decompressed_bytes = max_dec,
+                .max_compression_ratio = config.max_compression_ratio,
+            });
         } else {
             var raw_compressed = std.ArrayList(u8).empty;
             defer raw_compressed.deinit(allocator);
@@ -1303,7 +1392,7 @@ pub fn drive(
         }
     } else if (eff_start > 0) {
         const align_start = config.range_align_lines and config.continuation == null;
-        if (config.read_at != null or config.seek_input != null) {
+        if (gzip_stream == null and (config.read_at != null or config.seek_input != null)) {
             setDecoderRawMidStream(&decoder, config);
             const check_prev = align_start and eff_start > 0;
             const seek_target = if (check_prev) eff_start - 1 else eff_start;
@@ -1378,7 +1467,7 @@ pub fn drive(
                 _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
             }
             if (state.is_range_search) state.range_base_offset = state.abs_base;
-        } else if (upstream.raw_cursor == eff_start) {
+        } else if (gzip_stream == null and upstream.raw_cursor == eff_start) {
             setDecoderRawMidStream(&decoder, config);
             state.abs_base = eff_start;
             _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
@@ -1439,7 +1528,25 @@ pub fn drive(
                     }
                 }
                 var skip_read_bytes: u64 = 0;
-                const pulled_skip = decoder.pull(pool_alloc, struct {
+                const pulled_skip = if (gzip_stream) |*gs| blk: {
+                    var gctx = GzipPullCtx{
+                        .gs = gs,
+                        .alloc = allocator,
+                        .upstream = &upstream,
+                        .state = &state,
+                        .config = config,
+                        .offset_map = if (sink_skips_offset_map) null else &decompress_map,
+                    };
+                    break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf[0..max_skip], &skip_read_bytes) catch |err| {
+                        if (err == error.OutOfMemory or gctx.err_kind == .oom) return error.OutOfMemory;
+                        if (err == error.DecodeLimit) return error.DecodeLimit;
+                        if (gctx.err_kind == .limit) return finishSink(S, sink, &state, config);
+                        state.soft_error = .read_failed;
+                        logDetail(config, name, err);
+                        state.need_close = true;
+                        return finishSink(S, sink, &state, config);
+                    };
+                } else decoder.pull(pool_alloc, struct {
                     fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
                         return readUpstream(S, readFn, ctx, out);
                     }
@@ -1451,7 +1558,7 @@ pub fn drive(
                     state.need_close = true;
                     return finishSink(S, sink, &state, config);
                 };
-                if (!state.is_range_search) state.bytes_read += skip_read_bytes;
+                if (!state.is_range_search and gzip_stream == null) state.bytes_read += skip_read_bytes;
                 if (cur_decoded + pulled_skip.n >= eff_start) {
                     const cut: usize = @intCast(eff_start - cur_decoded);
                     if (cut > 0) prev_b = buf[cut - 1];
@@ -1495,7 +1602,25 @@ pub fn drive(
                     _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
                     if (stopForBudget(&state, config)) break;
                     var align_read: u64 = 0;
-                    const p_al = decoder.pull(pool_alloc, struct {
+                    const p_al = if (gzip_stream) |*gs| blk: {
+                        var gctx = GzipPullCtx{
+                            .gs = gs,
+                            .alloc = allocator,
+                            .upstream = &upstream,
+                            .state = &state,
+                            .config = config,
+                            .offset_map = if (sink_skips_offset_map) null else &decompress_map,
+                        };
+                        break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf, &align_read) catch |err| {
+                            if (err == error.OutOfMemory or gctx.err_kind == .oom) return error.OutOfMemory;
+                            if (err == error.DecodeLimit) return error.DecodeLimit;
+                            if (gctx.err_kind == .limit) return finishSink(S, sink, &state, config);
+                            state.soft_error = .read_failed;
+                            logDetail(config, name, err);
+                            state.need_close = true;
+                            return finishSink(S, sink, &state, config);
+                        };
+                    } else decoder.pull(pool_alloc, struct {
                         fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
                             return readUpstream(S, readFn, ctx, out);
                         }
@@ -1507,7 +1632,7 @@ pub fn drive(
                         state.need_close = true;
                         return finishSink(S, sink, &state, config);
                     };
-                    state.bytes_read += align_read;
+                    if (gzip_stream == null) state.bytes_read += align_read;
                     filled = p_al.n;
                     if (p_al.eof and filled == 0) {
                         range_eof = true;
@@ -1574,14 +1699,15 @@ pub fn drive(
                         state.abs_base = @intCast(clamped_t);
                         setDecoderRawMidStream(&decoder, config);
                         if (clamped_t >= decompressed_end) range_eof = true;
-                    } else if (config.read_at != null) {
+                    } else if (gzip_stream == null and config.read_at != null) {
                         state.line_number = null;
                         state.resume_line = 0;
                         setDecoderRawMidStream(&decoder, config);
                         upstream.raw_cursor = skip_target;
                         state.abs_base = skip_target;
                         _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
-                    } else if (config.seek_input) |seek_fn| {
+                    } else if (gzip_stream == null and config.seek_input != null) {
+                        const seek_fn = config.seek_input.?;
                         state.line_number = null;
                         state.resume_line = 0;
                         seek_fn(config.seek_ctx, skip_target) catch |err| {
@@ -1599,7 +1725,25 @@ pub fn drive(
                         _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
                         while (cur_off < skip_target and !stopForBudget(&state, config)) {
                             var sk_bytes: u64 = 0;
-                            const p_sk = decoder.pull(pool_alloc, struct {
+                            const p_sk = if (gzip_stream) |*gs| blk: {
+                                var gctx = GzipPullCtx{
+                                    .gs = gs,
+                                    .alloc = allocator,
+                                    .upstream = &upstream,
+                                    .state = &state,
+                                    .config = config,
+                                    .offset_map = if (sink_skips_offset_map) null else &decompress_map,
+                                };
+                                break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf, &sk_bytes) catch |err| {
+                                    if (err == error.OutOfMemory or gctx.err_kind == .oom) return error.OutOfMemory;
+                                    if (err == error.DecodeLimit) return error.DecodeLimit;
+                                    if (gctx.err_kind == .limit) break;
+                                    state.soft_error = .read_failed;
+                                    logDetail(config, name, err);
+                                    state.need_close = true;
+                                    break;
+                                };
+                            } else decoder.pull(pool_alloc, struct {
                                 fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
                                     return readUpstream(S, readFn, ctx, out);
                                 }
@@ -1611,7 +1755,7 @@ pub fn drive(
                                 state.need_close = true;
                                 break;
                             };
-                            if (!state.is_range_search) state.bytes_read += sk_bytes;
+                            if (!state.is_range_search and gzip_stream == null) state.bytes_read += sk_bytes;
                             if (cur_off + p_sk.n >= skip_target) {
                                 const cut: usize = @intCast(skip_target - cur_off);
                                 if (state.line_number) |ln| {
@@ -1710,15 +1854,35 @@ pub fn drive(
                 }
             }
             if (!range_eof) {
-                if (scanRemaining(&state, config)) |left| {
-                    if (left == 0) {
-                        noteLimit(&state, .max_bytes);
-                        break;
+                if (gzip_stream == null) {
+                    if (scanRemaining(&state, config)) |left| {
+                        if (left == 0) {
+                            noteLimit(&state, .max_bytes);
+                            break;
+                        }
+                        if (dest.len > left) dest = dest[0..left];
                     }
-                    if (dest.len > left) dest = dest[0..left];
                 }
                 var raw_read_sink: u64 = 0;
-                const pulled = if (decompressed_stream) |ds| blk: {
+                const pulled = if (gzip_stream) |*gs| blk: {
+                    var gctx = GzipPullCtx{
+                        .gs = gs,
+                        .alloc = allocator,
+                        .upstream = &upstream,
+                        .state = &state,
+                        .config = config,
+                        .offset_map = if (sink_skips_offset_map) null else &decompress_map,
+                    };
+                    break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), dest, &raw_read_sink) catch |err| {
+                        if (err == error.OutOfMemory or gctx.err_kind == .oom) return error.OutOfMemory;
+                        if (err == error.DecodeLimit) return error.DecodeLimit;
+                        if (gctx.err_kind == .limit) break;
+                        state.soft_error = .read_failed;
+                        logDetail(config, name, err);
+                        state.need_close = true;
+                        break;
+                    };
+                } else if (decompressed_stream) |ds| blk: {
                     const SliceCtx = struct {
                         data: []const u8,
                         pos: *usize,

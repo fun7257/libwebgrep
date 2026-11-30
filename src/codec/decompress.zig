@@ -114,35 +114,47 @@ pub fn decompressSlice(
 
     switch (format) {
         .gzip => {
-            var window: [std.compress.flate.max_window_len]u8 = undefined;
-            var local_decompressed: u64 = 0;
+            var gz = try FastGzipStream.init(allocator, .{
+                .initial_decompressed = initial_decompressed,
+                .max_decompressed_bytes = max_decompressed_bytes,
+                .max_compression_ratio = ratio_cap,
+            });
+            defer gz.deinit(allocator);
+            const SliceReadCtx = struct {
+                data: []const u8,
+                pos: usize = 0,
+                fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    const avail = self.data.len - self.pos;
+                    const n = @min(avail, out.len);
+                    if (n > 0) @memcpy(out[0..n], self.data[self.pos .. self.pos + n]);
+                    self.pos += n;
+                    return n;
+                }
+            };
+            var sctx = SliceReadCtx{ .data = compressed };
+            var raw_read_dummy: u64 = 0;
+            var chunk: [65536]u8 = undefined;
             while (true) {
-                var dec = std.compress.flate.Decompress.init(&in_reader, .gzip, &window);
-                try pumpDecompressAcc(
+                const n = gz.read(
                     allocator,
-                    &dec.reader,
-                    &in_reader,
-                    compressed.len,
-                    &out_list,
-                    &local_decompressed,
+                    SliceReadCtx.read,
+                    &sctx,
+                    &chunk,
+                    &raw_read_dummy,
                     &total_decompressed,
-                    max_decompressed_bytes,
-                    ratio_cap,
                     offset_map,
-                );
-                // RFC 1952 concatenated multi-member gzip: skip optional NUL trailer padding,
-                // then continue if another gzip member magic (0x1F 0x8B) starts.
-                while (in_reader.seek < in_reader.end and in_reader.buffer[in_reader.seek] == 0) {
-                    in_reader.seek += 1;
-                }
-                if (in_reader.seek + 2 <= in_reader.end and
-                    in_reader.buffer[in_reader.seek] == 0x1F and
-                    in_reader.buffer[in_reader.seek + 1] == 0x8B)
-                {
-                    continue;
-                }
-                break;
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DecompressLimit => return error.DecompressLimit,
+                    error.CorruptStream, error.ReadFailed => return error.CorruptStream,
+                };
+                if (n == 0) break;
+                try out_list.appendSlice(allocator, chunk[0..n]);
             }
+            const final_out: u64 = @intCast(out_list.items.len);
+            const final_raw: u64 = @min(gz.rawConsumed(), @as(u64, compressed.len));
+            try offset_map.record(allocator, final_out, final_raw);
         },
         .zstd => {
             const win_buf = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
@@ -259,6 +271,995 @@ pub fn decompressSlice(
     decompressed_out.* = total_decompressed;
     return try out_list.toOwnedSlice(allocator);
 }
+
+/// High-throughput, constant-memory O(1) streaming RFC 1951/1952 multi-member Gzip decompressor.
+/// Uses a 64-bit register bitbuffer, 10-bit/9-bit flat Huffman tables, and 16-byte SIMD LZ77 match copy,
+/// enforcing `max_decompressed_bytes` and `max_compression_ratio` bomb limits in real time.
+pub const FastGzipStream = struct {
+    pub const Options = struct {
+        initial_decompressed: u64 = 0,
+        max_decompressed_bytes: ?u64 = null,
+        max_compression_ratio: ?u64 = null,
+    };
+
+    pub const ReadStreamError = Error || error{ReadFailed};
+
+    const history_len: usize = 32 * 1024;
+    const chunk_target: usize = 256 * 1024;
+    const out_slack: usize = 512;
+    const out_buf_cap: usize = history_len + chunk_target + out_slack;
+    const in_buf_cap: usize = 64 * 1024;
+    const lit_root_bits: u4 = 10;
+    const dist_root_bits: u4 = 9;
+
+    // Packed Huffman entry (u32):
+    //   bits 0..7   : code_bits (for direct) or subtable shift bits (for subtable)
+    //   bits 8..11  : extra_bits (for len/dist) or 0
+    //   bits 12..13 : kind (0=literal, 1=eob, 2=len/dist, 3=subtable)
+    //   bits 14..31 : value (literal byte, base_len/base_dist, or subtable offset)
+    const Kind = enum(u2) {
+        literal = 0,
+        eob = 1,
+        len_or_dist = 2,
+        subtable = 3,
+    };
+
+    inline fn packEntry(kind: Kind, value: u32, extra: u4, bits: u8) u32 {
+        return (@as(u32, bits)) | (@as(u32, extra) << 8) | (@as(u32, @intFromEnum(kind)) << 12) | (value << 14);
+    }
+    inline fn entryBits(e: u32) u8 {
+        return @truncate(e);
+    }
+    inline fn entryExtra(e: u32) u4 {
+        return @truncate(e >> 8);
+    }
+    inline fn entryKind(e: u32) Kind {
+        return @enumFromInt(@as(u2, @truncate(e >> 12)));
+    }
+    inline fn entryValue(e: u32) u32 {
+        return e >> 14;
+    }
+
+    const len_base = [29]u16{
+        3,  4,  5,  6,  7,  8,  9,  10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    };
+    const len_extra = [29]u4{
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    };
+    const dist_base = [30]u16{
+        1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+        33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+        1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    };
+    const dist_extra = [30]u4{
+        0, 0, 0, 0, 1, 1, 2,  2,  3,  3,
+        4, 4, 5, 5, 6, 6, 7,  7,  8,  8,
+        9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    };
+    const cl_order = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+
+    const LitLenTable = struct {
+        primary: [1 << lit_root_bits]u32 = undefined,
+        sub: [1024]u32 = undefined,
+    };
+
+    const DistTable = struct {
+        primary: [1 << dist_root_bits]u32 = undefined,
+        sub: [640]u32 = undefined,
+    };
+
+    const fixed_lit_table: LitLenTable = blk: {
+        @setEvalBranchQuota(200_000);
+        var lens: [288]u4 = undefined;
+        for (0..144) |idx| lens[idx] = 8;
+        for (144..256) |idx| lens[idx] = 9;
+        for (256..280) |idx| lens[idx] = 7;
+        for (280..288) |idx| lens[idx] = 8;
+        var tbl: LitLenTable = .{};
+        buildLitLenTable(&tbl, &lens) catch unreachable;
+        break :blk tbl;
+    };
+
+    const fixed_dist_table: DistTable = blk: {
+        @setEvalBranchQuota(100_000);
+        var lens: [32]u4 = @splat(5);
+        var tbl: DistTable = .{};
+        buildDistTable(&tbl, &lens) catch unreachable;
+        break :blk tbl;
+    };
+
+    const Stage = enum {
+        gzip_header,
+        block_header,
+        stored_block,
+        huffman_block,
+        gzip_footer,
+        between_members,
+        done,
+    };
+
+    storage: []u8,
+    in_buf: []u8,
+    out_buf: []u8,
+    in_pos: usize = 0,
+    in_end: usize = 0,
+    in_eof: bool = false,
+    total_raw_read: u64 = 0,
+
+    bitbuf: u64 = 0,
+    bitcnt: u8 = 0,
+
+    out_pos: usize = 0,
+    out_read: usize = 0,
+    history_avail: usize = 0,
+
+    stage: Stage = .gzip_header,
+    final_block: bool = false,
+    use_fixed: bool = false,
+    stored_rem: u16 = 0,
+
+    member_decompressed: u64 = 0,
+    local_decompressed: u64 = 0,
+    total_decompressed: u64 = 0,
+    max_decompressed_bytes: ?u64 = null,
+    ratio_cap: u64 = default_max_compression_ratio,
+
+    dyn_lit: LitLenTable = .{},
+    dyn_dist: DistTable = .{},
+
+    pub fn init(allocator: std.mem.Allocator, opts: Options) error{OutOfMemory}!FastGzipStream {
+        const storage = try allocator.alloc(u8, in_buf_cap + out_buf_cap);
+        return .{
+            .storage = storage,
+            .in_buf = storage[0..in_buf_cap],
+            .out_buf = storage[in_buf_cap .. in_buf_cap + out_buf_cap],
+            .total_decompressed = opts.initial_decompressed,
+            .max_decompressed_bytes = opts.max_decompressed_bytes,
+            .ratio_cap = opts.max_compression_ratio orelse default_max_compression_ratio,
+        };
+    }
+
+    pub fn deinit(self: *FastGzipStream, allocator: std.mem.Allocator) void {
+        if (self.storage.len != 0) allocator.free(self.storage);
+        self.storage = &.{};
+        self.in_buf = &.{};
+        self.out_buf = &.{};
+    }
+
+    pub inline fn rawConsumed(self: *const FastGzipStream) u64 {
+        const buffered: u64 = @as(u64, self.in_end - self.in_pos) + @as(u64, self.bitcnt >> 3);
+        return self.total_raw_read -| buffered;
+    }
+
+    fn buildLitLenTable(tbl: *LitLenTable, lens: []const u4) error{CorruptStream}!void {
+        var count: [16]u16 = @splat(0);
+        var max_len: usize = 0;
+        for (lens) |l| {
+            if (l != 0) {
+                count[l] += 1;
+                if (l > max_len) max_len = l;
+            }
+        }
+        if (max_len == 0) return error.CorruptStream;
+
+        // Verify completeness (Kraft sum == 1 << max_len) and no oversubscription.
+        var left: i32 = 1;
+        for (1..16) |b| {
+            left <<= 1;
+            left -= @as(i32, count[b]);
+            if (left < 0) return error.CorruptStream;
+        }
+        if (left > 0 and (max_len > 1 or count[1] != 1)) return error.CorruptStream;
+
+        var next_code: [16]u16 = @splat(0);
+        var code: u32 = 0;
+        for (1..16) |b| {
+            code = (code + count[b - 1]) << 1;
+            next_code[b] = @intCast(code);
+        }
+
+        // Fill primary table with invalid sentinel (bits = 0).
+        @memset(&tbl.primary, 0);
+
+        // Pass 1: symbols with code length <= lit_root_bits; also track max subtable length per prefix.
+        var sub_max: [1 << lit_root_bits]u4 = @splat(0);
+        var sym_codes: [288]u16 = undefined;
+        for (lens, 0..) |l, sym| {
+            if (l == 0) continue;
+            const c = next_code[l];
+            next_code[l] += 1;
+            const rev: u16 = @bitReverse(c) >> @intCast(16 - @as(u5, l));
+            sym_codes[sym] = rev;
+            if (l <= lit_root_bits) {
+                const entry = makeLitLenEntry(sym, l);
+                const step: usize = @as(usize, 1) << l;
+                var idx: usize = rev;
+                while (idx < (1 << lit_root_bits)) : (idx += step) {
+                    tbl.primary[idx] = entry;
+                }
+            } else {
+                const pref: usize = rev & ((1 << lit_root_bits) - 1);
+                const sub_bits: u4 = l - lit_root_bits;
+                if (sub_bits > sub_max[pref]) sub_max[pref] = sub_bits;
+            }
+        }
+
+        // Allocate subtables.
+        var sub_used: usize = 0;
+        for (0..(1 << lit_root_bits)) |pref| {
+            const sb = sub_max[pref];
+            if (sb == 0) continue;
+            const sz: usize = @as(usize, 1) << sb;
+            if (sub_used + sz > tbl.sub.len) return error.CorruptStream;
+            @memset(tbl.sub[sub_used .. sub_used + sz], 0);
+            tbl.primary[pref] = packEntry(.subtable, @intCast(sub_used), sb, lit_root_bits);
+            sub_used += sz;
+        }
+
+        // Pass 2: fill subtables for symbols with code length > lit_root_bits.
+        for (lens, 0..) |l, sym| {
+            if (l <= lit_root_bits) continue;
+            const rev = sym_codes[sym];
+            const pref: usize = rev & ((1 << lit_root_bits) - 1);
+            const pe = tbl.primary[pref];
+            const sub_off: usize = entryValue(pe);
+            const sb: u4 = entryExtra(pe);
+            const sub_sz: usize = @as(usize, 1) << sb;
+            const sub_len: u4 = l - lit_root_bits;
+            const entry = makeLitLenEntry(sym, sub_len);
+            const step: usize = @as(usize, 1) << sub_len;
+            var idx: usize = rev >> lit_root_bits;
+            while (idx < sub_sz) : (idx += step) {
+                tbl.sub[sub_off + idx] = entry;
+            }
+        }
+    }
+
+    inline fn makeLitLenEntry(sym: usize, bits: u4) u32 {
+        if (sym < 256) {
+            return packEntry(.literal, @intCast(sym), 0, bits);
+        } else if (sym == 256) {
+            return packEntry(.eob, 0, 0, bits);
+        } else if (sym <= 285) {
+            const li = sym - 257;
+            return packEntry(.len_or_dist, len_base[li], len_extra[li], bits);
+        } else {
+            // Symbols 286..287 are invalid at decode time (bits = 0 sentinel).
+            return 0;
+        }
+    }
+
+    fn buildDistTable(tbl: *DistTable, lens: []const u4) error{CorruptStream}!void {
+        var count: [16]u16 = @splat(0);
+        var max_len: usize = 0;
+        var total_syms: u16 = 0;
+        for (lens) |l| {
+            if (l != 0) {
+                count[l] += 1;
+                total_syms += 1;
+                if (l > max_len) max_len = l;
+            }
+        }
+        @memset(&tbl.primary, 0);
+        // Empty distance table is legal in RFC 1951 (a block with only literals).
+        if (total_syms == 0) return;
+
+        var left: i32 = 1;
+        for (1..16) |b| {
+            left <<= 1;
+            left -= @as(i32, count[b]);
+            if (left < 0) return error.CorruptStream;
+        }
+        if (left > 0 and !(max_len == 1 and count[1] == 1)) return error.CorruptStream;
+
+        var next_code: [16]u16 = @splat(0);
+        var code: u32 = 0;
+        for (1..16) |b| {
+            code = (code + count[b - 1]) << 1;
+            next_code[b] = @intCast(code);
+        }
+
+        var sub_max: [1 << dist_root_bits]u4 = @splat(0);
+        var sym_codes: [32]u16 = undefined;
+        for (lens, 0..) |l, sym| {
+            if (l == 0) continue;
+            const c = next_code[l];
+            next_code[l] += 1;
+            const rev: u16 = @bitReverse(c) >> @intCast(16 - @as(u5, l));
+            sym_codes[sym] = rev;
+            if (l <= dist_root_bits) {
+                const entry: u32 = if (sym < 30)
+                    packEntry(.len_or_dist, dist_base[sym], dist_extra[sym], l)
+                else
+                    0;
+                const step: usize = @as(usize, 1) << l;
+                var idx: usize = rev;
+                while (idx < (1 << dist_root_bits)) : (idx += step) {
+                    tbl.primary[idx] = entry;
+                }
+            } else {
+                const pref: usize = rev & ((1 << dist_root_bits) - 1);
+                const sub_bits: u4 = l - dist_root_bits;
+                if (sub_bits > sub_max[pref]) sub_max[pref] = sub_bits;
+            }
+        }
+
+        var sub_used: usize = 0;
+        for (0..(1 << dist_root_bits)) |pref| {
+            const sb = sub_max[pref];
+            if (sb == 0) continue;
+            const sz: usize = @as(usize, 1) << sb;
+            if (sub_used + sz > tbl.sub.len) return error.CorruptStream;
+            @memset(tbl.sub[sub_used .. sub_used + sz], 0);
+            tbl.primary[pref] = packEntry(.subtable, @intCast(sub_used), sb, dist_root_bits);
+            sub_used += sz;
+        }
+
+        for (lens, 0..) |l, sym| {
+            if (l <= dist_root_bits) continue;
+            const rev = sym_codes[sym];
+            const pref: usize = rev & ((1 << dist_root_bits) - 1);
+            const pe = tbl.primary[pref];
+            const sub_off: usize = entryValue(pe);
+            const sb: u4 = entryExtra(pe);
+            const sub_sz: usize = @as(usize, 1) << sb;
+            const sub_len: u4 = l - dist_root_bits;
+            const entry: u32 = if (sym < 30)
+                packEntry(.len_or_dist, dist_base[sym], dist_extra[sym], sub_len)
+            else
+                0;
+            const step: usize = @as(usize, 1) << sub_len;
+            var idx: usize = rev >> dist_root_bits;
+            while (idx < sub_sz) : (idx += step) {
+                tbl.sub[sub_off + idx] = entry;
+            }
+        }
+    }
+
+    fn buildCodeLenTable(tbl: *[128]u16, lens: []const u4) error{CorruptStream}!void {
+        var count: [8]u16 = @splat(0);
+        var max_len: usize = 0;
+        for (lens) |l| {
+            if (l > 7) return error.CorruptStream;
+            if (l != 0) {
+                count[l] += 1;
+                if (l > max_len) max_len = l;
+            }
+        }
+        if (max_len == 0) return error.CorruptStream;
+        var left: i32 = 1;
+        for (1..8) |b| {
+            left <<= 1;
+            left -= @as(i32, count[b]);
+            if (left < 0) return error.CorruptStream;
+        }
+        if (left > 0 and !(max_len == 1 and count[1] == 1)) return error.CorruptStream;
+
+        var next_code: [8]u16 = @splat(0);
+        var code: u16 = 0;
+        for (1..8) |b| {
+            code = (code + count[b - 1]) << 1;
+            next_code[b] = code;
+        }
+        @memset(tbl, 0);
+        for (lens, 0..) |l, sym| {
+            if (l == 0) continue;
+            const c = next_code[l];
+            next_code[l] += 1;
+            const rev: u16 = @bitReverse(c) >> @intCast(16 - @as(u5, l));
+            const entry: u16 = (@as(u16, @intCast(sym)) << 4) | @as(u16, l);
+            const step: usize = @as(usize, 1) << @intCast(l);
+            var idx: usize = rev;
+            while (idx < 128) : (idx += step) {
+                tbl[idx] = entry;
+            }
+        }
+    }
+
+    fn refillInput(self: *FastGzipStream, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!void {
+        if (self.in_eof) return;
+        const rem = self.in_end - self.in_pos;
+        if (rem > 0 and self.in_pos > 0) {
+            @memmove(self.in_buf[0..rem], self.in_buf[self.in_pos..self.in_end]);
+        }
+        self.in_pos = 0;
+        self.in_end = rem;
+        while (self.in_end < self.in_buf.len) {
+            const n = readFn(read_ctx, self.in_buf[self.in_end..]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ReadFailed,
+            };
+            if (n == 0) {
+                self.in_eof = true;
+                break;
+            }
+            self.in_end += n;
+            self.total_raw_read += n;
+            raw_read_out.* += n;
+            if (self.in_end >= 4096) break;
+        }
+    }
+
+    inline fn ensureBytes(self: *FastGzipStream, need: usize, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!bool {
+        if (self.in_end - self.in_pos >= need) return true;
+        while (self.in_end - self.in_pos < need and !self.in_eof) {
+            try self.refillInput(readFn, read_ctx, raw_read_out);
+        }
+        return (self.in_end - self.in_pos) >= need;
+    }
+
+    inline fn fillBitsSafe(self: *FastGzipStream, need: u8, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!void {
+        if (self.bitcnt >= need) return;
+        if (self.in_end - self.in_pos < 8 and !self.in_eof) {
+            try self.refillInput(readFn, read_ctx, raw_read_out);
+        }
+        while (self.bitcnt <= 56 and self.in_pos < self.in_end) {
+            self.bitbuf |= @as(u64, self.in_buf[self.in_pos]) << @intCast(self.bitcnt);
+            self.in_pos += 1;
+            self.bitcnt += 8;
+        }
+    }
+
+    inline fn takeBitsSafe(self: *FastGzipStream, n: u5, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!u16 {
+        if (n == 0) return 0;
+        if (self.bitcnt < n) try self.fillBitsSafe(n, readFn, read_ctx, raw_read_out);
+        if (self.bitcnt < n) return error.CorruptStream;
+        const mask = (@as(u64, 1) << @intCast(n)) - 1;
+        const val: u16 = @intCast(self.bitbuf & mask);
+        self.bitbuf >>= @intCast(n);
+        self.bitcnt -= n;
+        return val;
+    }
+
+    inline fn alignToByte(self: *FastGzipStream) void {
+        const drop: u6 = @intCast(self.bitcnt & 7);
+        self.bitbuf >>= drop;
+        self.bitcnt -= drop;
+    }
+
+    fn readAlignedByte(self: *FastGzipStream, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!?u8 {
+        if (self.bitcnt >= 8) {
+            const b: u8 = @truncate(self.bitbuf);
+            self.bitbuf >>= 8;
+            self.bitcnt -= 8;
+            return b;
+        }
+        if (self.in_pos >= self.in_end) {
+            if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return null;
+        }
+        const b = self.in_buf[self.in_pos];
+        self.in_pos += 1;
+        return b;
+    }
+
+    fn readAlignedExact(self: *FastGzipStream, dest: []u8, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!bool {
+        var off: usize = 0;
+        while (off < dest.len and self.bitcnt >= 8) {
+            dest[off] = @truncate(self.bitbuf);
+            self.bitbuf >>= 8;
+            self.bitcnt -= 8;
+            off += 1;
+        }
+        while (off < dest.len) {
+            if (self.in_pos >= self.in_end) {
+                if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return false;
+            }
+            const take = @min(dest.len - off, self.in_end - self.in_pos);
+            @memcpy(dest[off .. off + take], self.in_buf[self.in_pos .. self.in_pos + take]);
+            self.in_pos += take;
+            off += take;
+        }
+        return true;
+    }
+
+    fn checkBombLimits(self: *FastGzipStream, produced: usize) Error!void {
+        if (produced == 0) return;
+        self.member_decompressed = std.math.add(u64, self.member_decompressed, produced) catch return error.DecompressLimit;
+        self.local_decompressed = std.math.add(u64, self.local_decompressed, produced) catch return error.DecompressLimit;
+        self.total_decompressed = std.math.add(u64, self.total_decompressed, produced) catch return error.DecompressLimit;
+        if (self.max_decompressed_bytes) |cap| {
+            if (self.total_decompressed > cap) {
+                @branchHint(.cold);
+                return error.DecompressLimit;
+            }
+        }
+        if (self.local_decompressed >= ratio_check_min_bytes) {
+            const raw_c = @max(@as(u64, 1), self.rawConsumed());
+            const max_allowed = std.math.mul(u64, raw_c, self.ratio_cap) catch std.math.maxInt(u64);
+            if (self.local_decompressed > max_allowed) {
+                @branchHint(.cold);
+                return error.DecompressLimit;
+            }
+        }
+    }
+
+    fn parseGzipHeader(self: *FastGzipStream, skip_magic: bool, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!void {
+        var hdr: [10]u8 = undefined;
+        if (skip_magic) {
+            hdr[0] = 0x1F;
+            hdr[1] = 0x8B;
+            if (!try self.readAlignedExact(hdr[2..10], readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+        } else {
+            if (!try self.readAlignedExact(&hdr, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+        }
+        if (hdr[0] != 0x1F or hdr[1] != 0x8B or hdr[2] != 0x08) return error.CorruptStream;
+        const flg = hdr[3];
+
+        if ((flg & 0x04) != 0) { // FEXTRA
+            var xl_buf: [2]u8 = undefined;
+            if (!try self.readAlignedExact(&xl_buf, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+            var xlen: usize = std.mem.readInt(u16, &xl_buf, .little);
+            while (xlen > 0) {
+                if (self.bitcnt >= 8) {
+                    self.bitbuf >>= 8;
+                    self.bitcnt -= 8;
+                    xlen -= 1;
+                    continue;
+                }
+                if (self.in_pos >= self.in_end) {
+                    if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+                }
+                const skip = @min(xlen, self.in_end - self.in_pos);
+                self.in_pos += skip;
+                xlen -= skip;
+            }
+        }
+        if ((flg & 0x08) != 0) { // FNAME
+            while (true) {
+                const b = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse return error.CorruptStream;
+                if (b == 0) break;
+            }
+        }
+        if ((flg & 0x10) != 0) { // FCOMMENT
+            while (true) {
+                const b = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse return error.CorruptStream;
+                if (b == 0) break;
+            }
+        }
+        if ((flg & 0x02) != 0) { // FHCRC
+            var hcrc: [2]u8 = undefined;
+            if (!try self.readAlignedExact(&hcrc, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+        }
+        self.member_decompressed = 0;
+        self.final_block = false;
+        self.stage = .block_header;
+    }
+
+    fn parseDynamicTables(self: *FastGzipStream, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!void {
+        const hlit: usize = @as(usize, try self.takeBitsSafe(5, readFn, read_ctx, raw_read_out)) + 257;
+        const hdist: usize = @as(usize, try self.takeBitsSafe(5, readFn, read_ctx, raw_read_out)) + 1;
+        const hclen: usize = @as(usize, try self.takeBitsSafe(4, readFn, read_ctx, raw_read_out)) + 4;
+        if (hlit > 286 or hdist > 30) return error.CorruptStream;
+
+        var cl_lens: [19]u4 = @splat(0);
+        for (0..hclen) |k| {
+            cl_lens[cl_order[k]] = @intCast(try self.takeBitsSafe(3, readFn, read_ctx, raw_read_out));
+        }
+        var cl_tbl: [128]u16 = undefined;
+        try buildCodeLenTable(&cl_tbl, &cl_lens);
+
+        const total_lens = hlit + hdist;
+        var all_lens: [286 + 30]u4 = @splat(0);
+        var idx: usize = 0;
+        while (idx < total_lens) {
+            if (self.bitcnt < 7) try self.fillBitsSafe(7, readFn, read_ctx, raw_read_out);
+            const e = cl_tbl[self.bitbuf & 0x7F];
+            const cb: u5 = @intCast(e & 0xF);
+            if (cb == 0 or cb > self.bitcnt) return error.CorruptStream;
+            const sym: u16 = e >> 4;
+            self.bitbuf >>= @intCast(cb);
+            self.bitcnt -= cb;
+
+            if (sym < 16) {
+                all_lens[idx] = @intCast(sym);
+                idx += 1;
+            } else if (sym == 16) {
+                if (idx == 0) return error.CorruptStream;
+                const rep = 3 + @as(usize, try self.takeBitsSafe(2, readFn, read_ctx, raw_read_out));
+                if (idx + rep > total_lens) return error.CorruptStream;
+                const prev = all_lens[idx - 1];
+                @memset(all_lens[idx .. idx + rep], prev);
+                idx += rep;
+            } else if (sym == 17) {
+                const rep = 3 + @as(usize, try self.takeBitsSafe(3, readFn, read_ctx, raw_read_out));
+                if (idx + rep > total_lens) return error.CorruptStream;
+                @memset(all_lens[idx .. idx + rep], 0);
+                idx += rep;
+            } else if (sym == 18) {
+                const rep = 11 + @as(usize, try self.takeBitsSafe(7, readFn, read_ctx, raw_read_out));
+                if (idx + rep > total_lens) return error.CorruptStream;
+                @memset(all_lens[idx .. idx + rep], 0);
+                idx += rep;
+            } else {
+                return error.CorruptStream;
+            }
+        }
+        if (all_lens[256] == 0) return error.CorruptStream;
+        try buildLitLenTable(&self.dyn_lit, all_lens[0..hlit]);
+        try buildDistTable(&self.dyn_dist, all_lens[hlit .. hlit + hdist]);
+    }
+
+    inline fn copyMatchFast(out_buf: []u8, out_pos: usize, dist: usize, length: usize) void {
+        const dst = out_buf.ptr + out_pos;
+        const src = dst - dist;
+        if (dist >= 16) {
+            const Vec = @Vector(16, u8);
+            var off: usize = 0;
+            while (off < length) : (off += 16) {
+                const v: Vec = src[off..][0..16].*;
+                dst[off..][0..16].* = v;
+            }
+        } else if (dist == 1) {
+            @memset(dst[0..length], src[0]);
+        } else if (dist >= 8) {
+            var off: usize = 0;
+            while (off < length) : (off += 8) {
+                const v = std.mem.readInt(u64, src[off..][0..8], .little);
+                std.mem.writeInt(u64, dst[off..][0..8], v, .little);
+            }
+        } else {
+            // Overlapping short distance (2..7): copy bytes sequentially.
+            for (0..length) |k| {
+                dst[k] = src[k];
+            }
+        }
+    }
+
+    fn decodeHuffmanFast(self: *FastGzipStream, lit_tbl: *const LitLenTable, dist_tbl: *const DistTable, out_limit: usize) error{CorruptStream}!bool {
+        const in_buf = self.in_buf;
+        const out_buf = self.out_buf;
+        var in_pos = self.in_pos;
+        const in_fast_limit = if (self.in_end >= 16) self.in_end - 16 else 0;
+        var out_pos = self.out_pos;
+        const out_fast_limit = if (out_limit >= 274) out_limit - 274 else 0;
+        var bitbuf = self.bitbuf;
+        var bitcnt = self.bitcnt;
+        var hist_avail = self.history_avail;
+
+        var hit_eob = false;
+        while (in_pos <= in_fast_limit and out_pos <= out_fast_limit) {
+            // Refill bitbuf to at least 56 bits with a single unaligned u64 load.
+            if (bitcnt < 48) {
+                const word = std.mem.readInt(u64, in_buf[in_pos..][0..8], .little);
+                bitbuf |= word << @intCast(bitcnt);
+                const adv: usize = @as(usize, 63 - bitcnt) >> 3;
+                in_pos += adv;
+                bitcnt += @intCast(adv << 3);
+            }
+
+            var e = lit_tbl.primary[bitbuf & ((1 << lit_root_bits) - 1)];
+            if (entryKind(e) == .subtable) {
+                @branchHint(.unlikely);
+                bitbuf >>= lit_root_bits;
+                bitcnt -= lit_root_bits;
+                const sb = entryExtra(e);
+                const sub_off = entryValue(e);
+                e = lit_tbl.sub[sub_off + (bitbuf & ((@as(u64, 1) << sb) - 1))];
+            }
+            const cb = entryBits(e);
+            if (cb == 0) {
+                @branchHint(.cold);
+                self.in_pos = in_pos;
+                self.out_pos = out_pos;
+                self.bitbuf = bitbuf;
+                self.bitcnt = bitcnt;
+                self.history_avail = hist_avail;
+                return error.CorruptStream;
+            }
+            bitbuf >>= @intCast(cb);
+            bitcnt -= cb;
+
+            switch (entryKind(e)) {
+                .literal => {
+                    out_buf[out_pos] = @truncate(entryValue(e));
+                    out_pos += 1;
+                    hist_avail += 1;
+                },
+                .eob => {
+                    hit_eob = true;
+                    break;
+                },
+                .len_or_dist => {
+                    const extra_l = entryExtra(e);
+                    const length: usize = entryValue(e) + @as(usize, @intCast(bitbuf & ((@as(u64, 1) << extra_l) - 1)));
+                    bitbuf >>= extra_l;
+                    bitcnt -= extra_l;
+
+                    var de = dist_tbl.primary[bitbuf & ((1 << dist_root_bits) - 1)];
+                    if (entryKind(de) == .subtable) {
+                        @branchHint(.unlikely);
+                        bitbuf >>= dist_root_bits;
+                        bitcnt -= dist_root_bits;
+                        const dsb = entryExtra(de);
+                        const dsub_off = entryValue(de);
+                        de = dist_tbl.sub[dsub_off + (bitbuf & ((@as(u64, 1) << dsb) - 1))];
+                    }
+                    const dcb = entryBits(de);
+                    if (dcb == 0) {
+                        @branchHint(.cold);
+                        self.in_pos = in_pos;
+                        self.out_pos = out_pos;
+                        self.bitbuf = bitbuf;
+                        self.bitcnt = bitcnt;
+                        self.history_avail = hist_avail;
+                        return error.CorruptStream;
+                    }
+                    bitbuf >>= @intCast(dcb);
+                    bitcnt -= dcb;
+
+                    const extra_d = entryExtra(de);
+                    const dist: usize = entryValue(de) + @as(usize, @intCast(bitbuf & ((@as(u64, 1) << extra_d) - 1)));
+                    bitbuf >>= extra_d;
+                    bitcnt -= extra_d;
+
+                    if (dist > hist_avail or dist > out_pos) {
+                        @branchHint(.cold);
+                        self.in_pos = in_pos;
+                        self.out_pos = out_pos;
+                        self.bitbuf = bitbuf;
+                        self.bitcnt = bitcnt;
+                        self.history_avail = hist_avail;
+                        return error.CorruptStream;
+                    }
+
+                    copyMatchFast(out_buf, out_pos, dist, length);
+                    out_pos += length;
+                    hist_avail += length;
+                },
+                .subtable => unreachable,
+            }
+        }
+
+        self.in_pos = in_pos;
+        self.out_pos = out_pos;
+        self.bitbuf = bitbuf;
+        self.bitcnt = bitcnt;
+        self.history_avail = @min(hist_avail, history_len);
+        return hit_eob;
+    }
+
+    fn decodeHuffmanSlow(
+        self: *FastGzipStream,
+        lit_tbl: *const LitLenTable,
+        dist_tbl: *const DistTable,
+        out_limit: usize,
+        readFn: *const fn (*anyopaque, []u8) anyerror!usize,
+        read_ctx: *anyopaque,
+        raw_read_out: *u64,
+    ) ReadStreamError!bool {
+        while (self.out_pos + 258 <= out_limit) {
+            if (self.bitcnt < 15) try self.fillBitsSafe(15, readFn, read_ctx, raw_read_out);
+            var e = lit_tbl.primary[self.bitbuf & ((1 << lit_root_bits) - 1)];
+            if (entryKind(e) == .subtable) {
+                if (self.bitcnt < lit_root_bits) return error.CorruptStream;
+                self.bitbuf >>= lit_root_bits;
+                self.bitcnt -= lit_root_bits;
+                const sb = entryExtra(e);
+                const sub_off = entryValue(e);
+                e = lit_tbl.sub[sub_off + (self.bitbuf & ((@as(u64, 1) << sb) - 1))];
+            }
+            const cb = entryBits(e);
+            if (cb == 0 or cb > self.bitcnt) return error.CorruptStream;
+            self.bitbuf >>= @intCast(cb);
+            self.bitcnt -= cb;
+
+            switch (entryKind(e)) {
+                .literal => {
+                    self.out_buf[self.out_pos] = @truncate(entryValue(e));
+                    self.out_pos += 1;
+                    self.history_avail = @min(self.history_avail + 1, history_len);
+                },
+                .eob => return true,
+                .len_or_dist => {
+                    const extra_l = entryExtra(e);
+                    const lex = try self.takeBitsSafe(extra_l, readFn, read_ctx, raw_read_out);
+                    const length: usize = entryValue(e) + @as(usize, lex);
+
+                    if (self.bitcnt < 15) try self.fillBitsSafe(15, readFn, read_ctx, raw_read_out);
+                    var de = dist_tbl.primary[self.bitbuf & ((1 << dist_root_bits) - 1)];
+                    if (entryKind(de) == .subtable) {
+                        if (self.bitcnt < dist_root_bits) return error.CorruptStream;
+                        self.bitbuf >>= dist_root_bits;
+                        self.bitcnt -= dist_root_bits;
+                        const dsb = entryExtra(de);
+                        const dsub_off = entryValue(de);
+                        de = dist_tbl.sub[dsub_off + (self.bitbuf & ((@as(u64, 1) << dsb) - 1))];
+                    }
+                    const dcb = entryBits(de);
+                    if (dcb == 0 or dcb > self.bitcnt) return error.CorruptStream;
+                    self.bitbuf >>= @intCast(dcb);
+                    self.bitcnt -= dcb;
+
+                    const extra_d = entryExtra(de);
+                    const dex = try self.takeBitsSafe(extra_d, readFn, read_ctx, raw_read_out);
+                    const dist: usize = entryValue(de) + @as(usize, dex);
+                    if (dist > self.history_avail or dist > self.out_pos) return error.CorruptStream;
+
+                    copyMatchFast(self.out_buf, self.out_pos, dist, length);
+                    self.out_pos += length;
+                    self.history_avail = @min(self.history_avail + length, history_len);
+                },
+                .subtable => unreachable,
+            }
+            if (self.in_end - self.in_pos >= 16) return false;
+        }
+        return false;
+    }
+
+    /// Reads up to `dest.len` decompressed bytes in constant O(window) memory.
+    /// Returns `0` on clean EOF. Enforces decompression bomb limits in real time.
+    pub fn read(
+        self: *FastGzipStream,
+        allocator: std.mem.Allocator,
+        readFn: *const fn (*anyopaque, []u8) anyerror!usize,
+        read_ctx: *anyopaque,
+        dest: []u8,
+        raw_read_out: *u64,
+        total_decompressed_out: *u64,
+        offset_map: ?*OffsetMap,
+    ) ReadStreamError!usize {
+        if (dest.len == 0) return 0;
+
+        while (self.out_read == self.out_pos) {
+            if (self.stage == .done) return 0;
+
+            // Slide window if needed to guarantee room for at least chunk_target bytes.
+            if (self.out_pos >= history_len + chunk_target - 512) {
+                const keep = @min(self.out_pos, history_len);
+                if (keep > 0) {
+                    @memcpy(self.out_buf[0..keep], self.out_buf[self.out_pos - keep .. self.out_pos]);
+                }
+                self.out_pos = keep;
+                self.out_read = keep;
+                self.history_avail = keep;
+            }
+
+            const out_before_chunk = self.out_pos;
+            const raw_before = self.rawConsumed();
+            const dec_before = self.local_decompressed;
+
+            // Target a bounded batch so bomb limits trigger promptly even on 10 GiB bombs.
+            const max_fill = @min(
+                self.out_buf.len - out_slack,
+                self.out_pos + @max(@min(dest.len, chunk_target), @as(usize, 16 * 1024)),
+            );
+
+            while (self.out_pos < max_fill and self.stage != .done) {
+                switch (self.stage) {
+                    .gzip_header => try self.parseGzipHeader(false, readFn, read_ctx, raw_read_out),
+                    .block_header => {
+                        const bfinal = try self.takeBitsSafe(1, readFn, read_ctx, raw_read_out);
+                        const btype = try self.takeBitsSafe(2, readFn, read_ctx, raw_read_out);
+                        self.final_block = (bfinal != 0);
+                        switch (btype) {
+                            0 => {
+                                self.alignToByte();
+                                var lh: [4]u8 = undefined;
+                                if (!try self.readAlignedExact(&lh, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+                                const len_val = std.mem.readInt(u16, lh[0..2], .little);
+                                const nlen_val = std.mem.readInt(u16, lh[2..4], .little);
+                                if (len_val != ~nlen_val) return error.CorruptStream;
+                                self.stored_rem = len_val;
+                                self.stage = .stored_block;
+                            },
+                            1 => {
+                                self.use_fixed = true;
+                                self.stage = .huffman_block;
+                            },
+                            2 => {
+                                try self.parseDynamicTables(readFn, read_ctx, raw_read_out);
+                                self.use_fixed = false;
+                                self.stage = .huffman_block;
+                            },
+                            else => return error.CorruptStream,
+                        }
+                    },
+                    .stored_block => {
+                        if (self.stored_rem == 0) {
+                            self.stage = if (self.final_block) .gzip_footer else .block_header;
+                            continue;
+                        }
+                        if (self.bitcnt >= 8) {
+                            const b: u8 = @truncate(self.bitbuf);
+                            self.bitbuf >>= 8;
+                            self.bitcnt -= 8;
+                            self.out_buf[self.out_pos] = b;
+                            self.out_pos += 1;
+                            self.history_avail = @min(self.history_avail + 1, history_len);
+                            self.stored_rem -= 1;
+                            if (self.stored_rem == 0) {
+                                self.stage = if (self.final_block) .gzip_footer else .block_header;
+                            }
+                            continue;
+                        }
+                        if (self.in_pos >= self.in_end) {
+                            if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+                        }
+                        const room = max_fill - self.out_pos;
+                        const avail = self.in_end - self.in_pos;
+                        const take = @min(@as(usize, self.stored_rem), @min(room, avail));
+                        @memcpy(self.out_buf[self.out_pos .. self.out_pos + take], self.in_buf[self.in_pos .. self.in_pos + take]);
+                        self.in_pos += take;
+                        self.out_pos += take;
+                        self.history_avail = @min(self.history_avail + take, history_len);
+                        self.stored_rem -= @intCast(take);
+                        if (self.stored_rem == 0) {
+                            self.stage = if (self.final_block) .gzip_footer else .block_header;
+                        }
+                    },
+                    .huffman_block => {
+                        const lit_tbl = if (self.use_fixed) &fixed_lit_table else &self.dyn_lit;
+                        const dist_tbl = if (self.use_fixed) &fixed_dist_table else &self.dyn_dist;
+                        if (self.in_end - self.in_pos < 16 and !self.in_eof) {
+                            try self.refillInput(readFn, read_ctx, raw_read_out);
+                        }
+                        const eob = if (self.in_end - self.in_pos >= 16 and self.out_pos + 274 <= max_fill)
+                            try self.decodeHuffmanFast(lit_tbl, dist_tbl, max_fill)
+                        else
+                            try self.decodeHuffmanSlow(lit_tbl, dist_tbl, max_fill, readFn, read_ctx, raw_read_out);
+                        if (eob) {
+                            self.stage = if (self.final_block) .gzip_footer else .block_header;
+                        } else if (self.out_pos + 274 > max_fill) {
+                            break;
+                        }
+                    },
+                    .gzip_footer => {
+                        self.alignToByte();
+                        var ftr: [8]u8 = undefined;
+                        if (!try self.readAlignedExact(&ftr, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
+                        const pending_produced = self.out_pos - out_before_chunk;
+                        self.stage = .between_members;
+                        // Flush current member's output before resetting member_decompressed for next member.
+                        if (pending_produced > 0) break;
+                    },
+                    .between_members => {
+                        // RFC 1952 concatenated multi-member gzip: skip optional NUL padding.
+                        var first_non_nul: ?u8 = null;
+                        while (true) {
+                            const b = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse break;
+                            if (b != 0) {
+                                first_non_nul = b;
+                                break;
+                            }
+                        }
+                        if (first_non_nul) |b0| {
+                            if (b0 == 0x1F) {
+                                const b1 = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse {
+                                    self.stage = .done;
+                                    break;
+                                };
+                                if (b1 == 0x8B) {
+                                    try self.parseGzipHeader(true, readFn, read_ctx, raw_read_out);
+                                    continue;
+                                }
+                            }
+                        }
+                        self.stage = .done;
+                        break;
+                    },
+                    .done => break,
+                }
+            }
+
+            const produced = self.out_pos - out_before_chunk;
+            if (produced > 0) {
+                if (offset_map) |om| {
+                    try om.record(allocator, dec_before, raw_before);
+                }
+                try self.checkBombLimits(produced);
+                total_decompressed_out.* = self.total_decompressed;
+            }
+        }
+
+        const avail = self.out_pos - self.out_read;
+        const take = @min(avail, dest.len);
+        @memcpy(dest[0..take], self.out_buf[self.out_read .. self.out_read + take]);
+        self.out_read += take;
+        return take;
+    }
+};
 
 /// Streaming RFC 1952 multi-member Gzip reader over a `std.Io.Reader.fixed` (or buffered) input,
 /// seamlessly transitioning across concatenated gzip members in constant O(window) memory.
@@ -594,6 +1595,75 @@ test "multi-member RFC 1952 gzip decompression in decompressSlice and MultiMembe
         try streamed.appendSlice(alloc, tmp[0..n]);
     }
     try std.testing.expectEqualStrings(expected, streamed.items);
+}
+
+test "FastGzipStream: streaming deflate window slide, dynamic/fixed blocks, and corrupt/limit enforcement" {
+    const alloc = std.testing.allocator;
+
+    // 1. Build a >600 KiB repetitive payload (exercising multiple 256 KiB output chunks + 32 KiB LZ77 history slides)
+    //    and compress it using std.compress.flate.Compress (dynamic/fixed Huffman LZ77 blocks, not stored).
+    var plain = std.ArrayList(u8).empty;
+    defer plain.deinit(alloc);
+    const cycle =
+        "2026-05-01T10:12:01.001Z INFO  [api] req=a1b2c3d4e5f6 latency=0012ms ok\n" ++
+        "2026-05-01T10:12:01.004Z ERROR [http] req=123456789abc latency=1205ms timeout\n";
+    for (0..4200) |_| {
+        try plain.appendSlice(alloc, cycle);
+    }
+
+    var comp_out = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+    defer comp_out.deinit();
+    var comp_buf: [65536]u8 = undefined;
+    var comp = try std.compress.flate.Compress.init(&comp_out.writer, &comp_buf, .gzip, .level_4);
+    try comp.writer.writeAll(plain.items);
+    try comp.finish();
+    const gz_bytes = comp_out.written();
+
+    // Stream through FastGzipStream with small 137-byte reads to exercise chunk boundaries + window slides.
+    var gs = try FastGzipStream.init(alloc, .{
+        .max_decompressed_bytes = plain.items.len + 1024,
+        .max_compression_ratio = 1000,
+    });
+    defer gs.deinit(alloc);
+
+    const ChunkCtx = struct {
+        data: []const u8,
+        pos: usize = 0,
+        fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const avail = self.data.len - self.pos;
+            const n = @min(avail, @min(out.len, @as(usize, 509)));
+            if (n > 0) @memcpy(out[0..n], self.data[self.pos .. self.pos + n]);
+            self.pos += n;
+            return n;
+        }
+    };
+    var cctx = ChunkCtx{ .data = gz_bytes };
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    var raw_read: u64 = 0;
+    var total_dec: u64 = 0;
+    var dst: [137]u8 = undefined;
+    while (true) {
+        const n = try gs.read(alloc, ChunkCtx.read, &cctx, &dst, &raw_read, &total_dec, null);
+        if (n == 0) break;
+        try out.appendSlice(alloc, dst[0..n]);
+    }
+    try std.testing.expectEqual(plain.items.len, out.items.len);
+    try std.testing.expectEqualSlices(u8, plain.items, out.items);
+    try std.testing.expectEqual(@as(u64, plain.items.len), total_dec);
+    try std.testing.expectEqual(@as(u64, gz_bytes.len), raw_read);
+
+    // 2. Corrupt header must return error.CorruptStream
+    var bad_gs = try FastGzipStream.init(alloc, .{});
+    defer bad_gs.deinit(alloc);
+    var bad_ctx = ChunkCtx{ .data = &[_]u8{ 0x1F, 0x8B, 0x09, 0x00, 0, 0, 0, 0, 0, 0 } };
+    var bad_raw: u64 = 0;
+    var bad_dec: u64 = 0;
+    try std.testing.expectError(
+        error.CorruptStream,
+        bad_gs.read(alloc, ChunkCtx.read, &bad_ctx, &dst, &bad_raw, &bad_dec, null),
+    );
 }
 
 test {

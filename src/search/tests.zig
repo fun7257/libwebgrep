@@ -8081,6 +8081,38 @@ test "scanFinderFast: matched_fast_line with/without line_numbers, CRLF, case-in
     }
 }
 
+test "search-codec: streaming gzip FastGzipStream parity" {
+    const alloc = testing.allocator;
+    const CountOnlySink = struct {};
+
+    // F01_gzip_z: streaming gzip searchReader parity across >512 KiB compressed stream
+    {
+        var plain = std.ArrayList(u8).empty;
+        defer plain.deinit(alloc);
+        const line_hit = "2026-05-01T10:12:01.004Z ERROR [http] req=123456789abc latency=1205ms timeout\n";
+        const line_miss = "2026-05-01T10:12:01.001Z INFO  [api] req=a1b2c3d4e5f6 latency=0012ms ok\n";
+        for (0..4000) |idx| {
+            try plain.appendSlice(alloc, if (idx % 4 == 0) line_hit else line_miss);
+        }
+        var comp_out = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+        defer comp_out.deinit();
+        var comp_buf: [65536]u8 = undefined;
+        var comp = try std.compress.flate.Compress.init(&comp_out.writer, &comp_buf, .gzip, .level_1);
+        try comp.writer.writeAll(plain.items);
+        try comp.finish();
+
+        var f_err = try Finder.init("ERROR [http]", .{});
+        var gz_reader = std.Io.Reader.fixed(comp_out.written());
+        var cs_gz = CountOnlySink{};
+        const r_gz = try searchReader(CountOnlySink, alloc, &cs_gz, &gz_reader, "stream-gz", &f_err, .{
+            .compression = .auto,
+            .max_compression_ratio = std.math.maxInt(u64),
+        });
+        try testing.expectEqual(Outcome.complete, r_gz.outcome);
+        try testing.expectEqual(@as(u64, 1000), r_gz.matched_lines);
+    }
+}
+
 test {
     _ = @import("challenger_test.zig");
 }

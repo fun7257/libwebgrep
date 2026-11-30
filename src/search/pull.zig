@@ -726,10 +726,7 @@ pub fn ReaderPull(comptime M: type) type {
             try cfg_mod.validateBudgets(config);
 
             const pool_alloc = if (config.scratch_pool) |sp| sp.allocator else (cfg_mod.effectiveAllocator(config) orelse allocator);
-            const stream_alloc = if (config.scratch == null and config.scratch_pool != null)
-                config.scratch_pool.?.allocator
-            else
-                allocator;
+            const stream_alloc = if (config.scratch_pool) |sp| sp.allocator else allocator;
 
             const initial = if (state_mod.effectiveMultiline(matcher, config))
                 @max(cfg_mod.bufferWindow(config), state_mod.effectiveMultilineWindow(matcher, config))
@@ -737,10 +734,10 @@ pub fn ReaderPull(comptime M: type) type {
                 cfg_mod.bufferWindow(config);
             const cap0 = @max(initial, 1);
 
-            const stream_slot: ?*[]u8 = if (config.scratch) |slot|
-                slot
-            else if (config.scratch_pool) |sp|
+            const stream_slot: ?*[]u8 = if (config.scratch_pool) |sp|
                 &sp.stream_buf
+            else if (config.scratch) |slot|
+                slot
             else
                 null;
 

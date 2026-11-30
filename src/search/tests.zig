@@ -8268,11 +8268,11 @@ test "search-codec: CRLF end-anchor fast path, whole-line -x -F SIMD fast path, 
     }
 }
 
-test "pipeline and reverse: scratch takes precedence over scratch_pool without allocator mismatch" {
+test "pipeline, reverse, and pull: scratch_pool takes precedence over scratch without allocator mismatch" {
     const alloc = testing.allocator;
 
-    // Two strictly isolated allocators backed by distinct disjoint buffers; any cross-allocator
-    // realloc/free would immediately fail ownership checks or corrupt/leak.
+    // Two strictly isolated allocators backed by distinct ownership maps; any cross-allocator
+    // realloc/free immediately fails assertions.
     const DisjointAlloc = struct {
         parent: std.mem.Allocator,
         tag_allocs: std.AutoHashMapUnmanaged(usize, usize) = .empty,
@@ -8354,11 +8354,11 @@ test "pipeline and reverse: scratch takes precedence over scratch_pool without a
             .buffer_size = 64,
         });
         try testing.expectEqual(@as(u64, 2), res.matched_lines);
-        try testing.expect(ext_scratch.len > 0);
-        try testing.expectEqual(@as(usize, 0), pool.stream_buf.len);
+        try testing.expect(pool.stream_buf.len > 0);
+        try testing.expectEqual(@as(usize, 0), ext_scratch.len);
     }
 
-    // 2. Reverse RandomAccess pipeline (`searchReverseSource`)
+    // 2. Reverse RandomAccess pipeline (`searchReverseAt`)
     {
         const MemRA = struct {
             data: []const u8,
@@ -8385,8 +8385,26 @@ test "pipeline and reverse: scratch takes precedence over scratch_pool without a
             .buffer_size = 64,
         });
         try testing.expectEqual(@as(u64, 2), res.matched_lines);
-        try testing.expect(ext_scratch.len > 0);
-        try testing.expectEqual(@as(usize, 0), pool.stream_buf.len);
+        try testing.expect(pool.stream_buf.len > 0);
+        try testing.expectEqual(@as(usize, 0), ext_scratch.len);
+    }
+
+    // 3. Streaming pull iterator (`openReaderPull`)
+    {
+        var r = std.Io.Reader.fixed(doc);
+        var pull = try searcher.openReaderPull(stream_owner.allocator(), &finder, "pull-prec", &r, .{
+            .scratch = &ext_scratch,
+            .scratch_pool = &pool,
+            .buffer_size = 64,
+        });
+        defer pull.deinit();
+        var matches: usize = 0;
+        while (try pull.next()) |ev| {
+            if (ev.kind == .match) matches += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), matches);
+        try testing.expect(pool.stream_buf.len > 0);
+        try testing.expectEqual(@as(usize, 0), ext_scratch.len);
     }
 }
 

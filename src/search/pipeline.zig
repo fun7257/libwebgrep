@@ -1029,10 +1029,7 @@ pub fn drive(
         return err;
     };
     const pool_alloc = if (config.scratch_pool) |sp| sp.allocator else (effectiveAllocator(config) orelse allocator);
-    const stream_alloc = if (config.scratch == null and config.scratch_pool != null)
-        config.scratch_pool.?.allocator
-    else
-        allocator;
+    const stream_alloc = if (config.scratch_pool) |sp| sp.allocator else allocator;
 
     var state = State{};
     const MChild = state_mod.MatcherType(@TypeOf(matcher));
@@ -1149,10 +1146,10 @@ pub fn drive(
     const cap0 = @max(initial, 1);
     const slack: usize = if (cap0 >= 4096 and hold_limit >= 4096) align_slack else 0;
     const raw_cap0 = cap0 + slack;
-    const stream_slot: ?*[]u8 = if (config.scratch) |slot|
-        slot
-    else if (config.scratch_pool) |sp|
+    const stream_slot: ?*[]u8 = if (config.scratch_pool) |sp|
         &sp.stream_buf
+    else if (config.scratch) |slot|
+        slot
     else
         null;
     var buf_storage: []u8 = undefined;

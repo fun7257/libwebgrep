@@ -1074,10 +1074,7 @@ pub fn searchReverseAt(
     state_mod.resetStats(matcher);
 
     const pool_alloc = if (config.scratch_pool) |sp| sp.allocator else (cfg_mod.effectiveAllocator(config) orelse allocator);
-    const stream_alloc = if (config.scratch == null and config.scratch_pool != null)
-        config.scratch_pool.?.allocator
-    else
-        allocator;
+    const stream_alloc = if (config.scratch_pool) |sp| sp.allocator else allocator;
 
     // Check if decompression or explicit non-UTF-8 encoding transcoding requires materialized input.
     // Default (`compression == .none` and `encoding == .auto` with no charset) stays strictly on
@@ -1160,10 +1157,10 @@ pub fn searchReverseAt(
     const hold_limit = if (is_ml and ml_win > 0) state_mod.multilineHoldLimit(config, ml_win) else cfg_mod.lineHoldLimit(config);
     const buf_cap0 = @max(step_sz +| ml_win +| align_cap, 512);
 
-    const stream_slot: ?*[]u8 = if (config.scratch) |slot|
-        slot
-    else if (config.scratch_pool) |sp|
+    const stream_slot: ?*[]u8 = if (config.scratch_pool) |sp|
         &sp.stream_buf
+    else if (config.scratch) |slot|
+        slot
     else
         null;
 

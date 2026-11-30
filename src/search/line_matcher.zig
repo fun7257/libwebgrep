@@ -11,6 +11,7 @@ const std = @import("std");
 const finder_mod = @import("../finder/finder.zig");
 const matcher_mod = @import("../matcher.zig");
 const memchr = @import("../finder/memchr.zig");
+const regex_mod = @import("../regex.zig");
 const unicode_fold = @import("../finder/unicode_fold.zig");
 const cfg_mod = @import("config.zig");
 const state_mod = @import("state.zig");
@@ -475,6 +476,515 @@ pub inline fn isFinderFastEligibleType(comptime S: type, comptime M: type) bool 
     return state_mod.MatcherType(M) == finder_mod.Finder and (isCountSinkType(S) or isFastLineSinkType(S));
 }
 
+pub inline fn isRegexEndAnchoredEligibleType(comptime S: type, comptime M: type) bool {
+    return state_mod.MatcherType(M) == regex_mod.Regex and (isCountSinkType(S) or isFastLineSinkType(S));
+}
+
+pub const RegexEndAnchoredPlan = struct {
+    start_line_anchored: bool = false,
+    min_any: u32 = 0,
+    suffix_buf: [32]u8 = undefined,
+    suffix_len: u8 = 0,
+    suffix_ignore_case: bool = false,
+};
+
+fn skipRegexJmpSave(insts: []const regex_mod.Inst, start_pc: u32) ?u32 {
+    var cur = start_pc;
+    var steps: usize = 0;
+    while (steps < insts.len + 1) : (steps += 1) {
+        if (cur >= insts.len) return null;
+        switch (insts[cur]) {
+            .jmp => |t| cur = t,
+            .save => |sv| cur = sv.out,
+            else => return cur,
+        }
+    }
+    return null;
+}
+
+fn isStdAnyContChain(insts: []const regex_mod.Inst, an: anytype) bool {
+    if (an.cont1 != 0) {
+        if (an.cont1 >= insts.len) return false;
+        switch (insts[an.cont1]) {
+            .any_cont => |ac| if (ac.out != an.out) return false,
+            else => return false,
+        }
+    }
+    if (an.cont2 != 0) {
+        if (an.cont2 >= insts.len) return false;
+        switch (insts[an.cont2]) {
+            .any_cont => |ac| if (ac.out != an.cont1) return false,
+            else => return false,
+        }
+    }
+    if (an.cont3 != 0) {
+        if (an.cont3 >= insts.len) return false;
+        switch (insts[an.cont3]) {
+            .any_cont => |ac| if (ac.out != an.cont2) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn countCodepointsAny(slice: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < slice.len) {
+        const b = slice[i];
+        if (b < 0x80) {
+            i += 1;
+        } else {
+            const slen = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            if (slen > 1 and i + slen <= slice.len and (std.unicode.utf8Decode(slice[i .. i + slen]) catch null) != null) {
+                i += slen;
+            } else {
+                i += 1;
+            }
+        }
+        count += 1;
+    }
+    return count;
+}
+
+pub fn detectRegexEndAnchoredPlan(
+    comptime S: type,
+    matcher: anytype,
+    state: *const State,
+    config: SearchConfig,
+) ?RegexEndAnchoredPlan {
+    if (comptime !isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) return null;
+    if (state.is_pure_empty or
+        state.long_active or
+        effectiveMultiline(matcher, config) or
+        config.invert or
+        config.whole_word or
+        config.whole_line or
+        config.null_data or
+        beforeCount(config) != 0 or
+        afterCount(config) != 0 or
+        state.after_left != 0 or
+        config.contains.len != 0 or
+        config.excludes.len != 0 or
+        config.contains_regexes.len != 0 or
+        config.excludes_regexes.len != 0 or
+        config.line_filter != null or
+        config.replacement != null or
+        config.max_count != null or
+        config.max_results != null or
+        config.exists or
+        config.files_without_match or
+        config.passthru or
+        config.stop_on_nonmatch or
+        config.max_output_bytes != null or
+        config.max_queued_event_bytes != null or
+        config.resume_from != 0 or
+        config.binary == .report or
+        (config.progress_interval != null and config.progress_interval.? != 0))
+    {
+        return null;
+    }
+
+    if (matcher.multiline or matcher.anchored_start or matcher.has_alt) return null;
+    if (!matcher.req_is_prefix or matcher.prefilter == null) return null;
+    if (matcher.req_literal_bytes.len == 0) return null;
+    if (matcher.ignore_case and matcher.unicode_case) return null;
+    for (matcher.req_literal_bytes) |b| {
+        if (b == 0 or b == '\n' or b == '\r') return null;
+    }
+
+    const insts = matcher.insts;
+    if (insts.len == 0) return null;
+
+    var plan = RegexEndAnchoredPlan{};
+    var cur = skipRegexJmpSave(insts, matcher.start_pc) orelse return null;
+
+    // Optional leading `^` (`.start_line`)
+    if (insts[cur] == .assert) {
+        const as = insts[cur].assert;
+        if (as.kind != .start_line) return null;
+        plan.start_line_anchored = true;
+        cur = skipRegexJmpSave(insts, as.out) orelse return null;
+    }
+
+    // Match required prefix literal bytes
+    for (matcher.req_literal_bytes) |expected| {
+        cur = skipRegexJmpSave(insts, cur) orelse return null;
+        switch (insts[cur]) {
+            .byte => |by| {
+                if (matcher.ignore_case) {
+                    if (std.ascii.toLower(by.b) != std.ascii.toLower(expected)) return null;
+                    if (!by.ignore_case and std.ascii.isAlphabetic(expected)) return null;
+                } else {
+                    if (by.ignore_case or by.b != expected) return null;
+                }
+                cur = by.out;
+            },
+            else => return null,
+        }
+    }
+
+    // Optional required `.` copies before `.*` (e.g. `.+`)
+    while (true) {
+        cur = skipRegexJmpSave(insts, cur) orelse return null;
+        switch (insts[cur]) {
+            .any => |an| {
+                if (an.allow_nl or !isStdAnyContChain(insts, an)) return null;
+                plan.min_any +|= 1;
+                cur = an.out;
+            },
+            else => break,
+        }
+    }
+
+    // Required unbounded `.*` or `.*?` loop (`allow_nl == false`)
+    cur = skipRegexJmpSave(insts, cur) orelse return null;
+    if (insts[cur] != .split) return null;
+    const sp = insts[cur].split;
+    const o1 = skipRegexJmpSave(insts, sp.out1) orelse return null;
+    const o2 = skipRegexJmpSave(insts, sp.out2) orelse return null;
+    var any_pc: u32 = 0;
+    var exit_pc: u32 = 0;
+    if (insts[o1] == .any) {
+        any_pc = o1;
+        exit_pc = o2;
+    } else if (insts[o2] == .any) {
+        any_pc = o2;
+        exit_pc = o1;
+    } else {
+        return null;
+    }
+    const an = insts[any_pc].any;
+    if (an.allow_nl or !isStdAnyContChain(insts, an)) return null;
+    const any_next = skipRegexJmpSave(insts, an.out) orelse return null;
+    if (any_next != cur) return null;
+    cur = exit_pc;
+
+    // Trailing literal suffix bytes (0..32 bytes, no '\r'/'\n'/'\0')
+    var suffix_ci_set = false;
+    while (true) {
+        cur = skipRegexJmpSave(insts, cur) orelse return null;
+        switch (insts[cur]) {
+            .byte => |by| {
+                if (by.b == 0 or by.b == '\n' or by.b == '\r') return null;
+                if (plan.suffix_len >= plan.suffix_buf.len) return null;
+                if (std.ascii.isAlphabetic(by.b)) {
+                    if (suffix_ci_set) {
+                        if (plan.suffix_ignore_case != by.ignore_case) return null;
+                    } else {
+                        plan.suffix_ignore_case = by.ignore_case;
+                        suffix_ci_set = true;
+                    }
+                }
+                plan.suffix_buf[plan.suffix_len] = by.b;
+                plan.suffix_len += 1;
+                cur = by.out;
+            },
+            else => break,
+        }
+    }
+
+    // Trailing `$` (`.end_line`) followed directly by `.match`
+    cur = skipRegexJmpSave(insts, cur) orelse return null;
+    if (insts[cur] != .assert or insts[cur].assert.kind != .end_line) return null;
+    cur = skipRegexJmpSave(insts, insts[cur].assert.out) orelse return null;
+    if (insts[cur] != .match) return null;
+
+    return plan;
+}
+
+pub fn scanRegexEndAnchoredFast(
+    comptime S: type,
+    comptime watch_nul: bool,
+    sink: *S,
+    matcher: anytype,
+    plan: RegexEndAnchoredPlan,
+    buf: []const u8,
+    state: *State,
+    config: SearchConfig,
+) SliceError!bool {
+    if (comptime !isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) unreachable;
+    const is_count = comptime isCountSinkType(S);
+    if (comptime is_count) {
+        return scanRegexEndAnchoredLoop(S, watch_nul, true, false, sink, matcher, plan, buf, state, config);
+    }
+    if (state.line_number != null) {
+        return scanRegexEndAnchoredLoop(S, watch_nul, false, true, sink, matcher, plan, buf, state, config);
+    }
+    return scanRegexEndAnchoredLoop(S, watch_nul, false, false, sink, matcher, plan, buf, state, config);
+}
+
+fn scanRegexEndAnchoredLoop(
+    comptime S: type,
+    comptime watch_nul: bool,
+    comptime is_count: bool,
+    comptime track_ln: bool,
+    sink: *S,
+    matcher: anytype,
+    plan: RegexEndAnchoredPlan,
+    buf: []const u8,
+    state: *State,
+    config: SearchConfig,
+) SliceError!bool {
+    const start_pos = state.pos;
+    if (start_pos >= buf.len) {
+        if (config.stop != null or config.cancel != null or state.deadline_armed) {
+            if (state_mod.flagIsSet(config)) {
+                state.stopped = true;
+                return false;
+            }
+            if (stopInMatch(state, config)) return false;
+        }
+        return !state.stopped;
+    }
+
+    const pf = &matcher.prefilter.?;
+    const suffix = plan.suffix_buf[0..plan.suffix_len];
+    const has_abort = config.stop != null or config.cancel != null or state.deadline_armed;
+    var pos = start_pos;
+    var matched_delta: u64 = 0;
+    var last_matched_end: usize = start_pos;
+    var aborted = false;
+    var ln: u64 = if (comptime track_ln) state.line_number.? else 0;
+    var counted_pos: usize = if (comptime track_ln) state.last_line_counted else 0;
+
+    while (pos < buf.len) {
+        if (has_abort) {
+            if (state_mod.flagIsSet(config)) {
+                state.stopped = true;
+                aborted = true;
+                break;
+            }
+            if (stopInMatch(state, config)) {
+                aborted = true;
+                break;
+            }
+        }
+
+        const hit: matcher_mod.Match = if (comptime watch_nul) blk: {
+            var nul_pos: ?usize = null;
+            if (pf.findWatched(buf, pos, &nul_pos)) |m| {
+                break :blk m;
+            }
+            if (nul_pos) |z| {
+                @branchHint(.cold);
+                return handleFinderFastNul(S, is_count, track_ln, sink, buf, pos, z, z, matched_delta, last_matched_end, ln, counted_pos, state, config);
+            }
+            break;
+        } else blk: {
+            break :blk pf.findReadOnly(buf, pos, .earliest) orelse break;
+        };
+
+        if (hit.start < pos or hit.start >= buf.len) break;
+
+        const nl: usize = if (comptime watch_nul) blk: {
+            const tail = memchr.findSepOrNul(memchr.native_width, buf, hit.end, '\n');
+            if (tail.is_nul) {
+                @branchHint(.cold);
+                const z = tail.pos orelse hit.end;
+                return handleFinderFastNul(S, is_count, track_ln, sink, buf, pos, hit.start, z, matched_delta, last_matched_end, ln, counted_pos, state, config);
+            }
+            break :blk tail.pos orelse buf.len;
+        } else blk: {
+            break :blk memchr.find(memchr.native_width, buf, hit.end, '\n') orelse buf.len;
+        };
+        const line_end: usize = if (nl < buf.len) nl + 1 else buf.len;
+
+        if (plan.start_line_anchored and hit.start > 0 and buf[hit.start - 1] != '\n') {
+            pos = line_end;
+            continue;
+        }
+
+        // Exact `.end_line` semantics: matches before `\r\n`, `\n`, or EOF.
+        const end_pos: usize = if (nl < buf.len and nl > hit.end and buf[nl - 1] == '\r') nl - 1 else nl;
+        var matched_ok = false;
+        if (end_pos >= hit.end + suffix.len) {
+            const suf_start = end_pos - suffix.len;
+            const suf_ok = if (suffix.len == 0)
+                true
+            else if (plan.suffix_ignore_case)
+                std.ascii.eqlIgnoreCase(buf[suf_start..end_pos], suffix)
+            else
+                std.mem.eql(u8, buf[suf_start..end_pos], suffix);
+            if (suf_ok) {
+                if (plan.min_any == 0) {
+                    matched_ok = true;
+                } else if (suf_start - hit.end >= plan.min_any) {
+                    matched_ok = countCodepointsAny(buf[hit.end..suf_start]) >= plan.min_any;
+                }
+            }
+        }
+
+        if (!matched_ok) {
+            pos = line_end;
+            continue;
+        }
+
+        if (comptime is_count) {
+            matched_delta += 1;
+            last_matched_end = line_end;
+            pos = line_end;
+        } else {
+            const ls = boundedLineStart(buf, pos, hit.start, config);
+            var ce = line_end;
+            if (ce > ls and buf[ce - 1] == '\n') ce -= 1;
+            if (config.strip_cr and ce > ls and buf[ce - 1] == '\r') ce -= 1;
+
+            if (config.max_line_len > 0 and ce - ls > config.max_line_len) {
+                @branchHint(.unlikely);
+                if (matched_delta > 0) {
+                    state.matched_lines += matched_delta;
+                    state.matches += matched_delta;
+                    state.limit_count += matched_delta;
+                    state.results_out += matched_delta;
+                    state.has_sunk = true;
+                    state.last_line_visited = last_matched_end;
+                    state.last_abs_end = state.abs_base + @as(u64, last_matched_end);
+                    state.remembered_until = @max(state.remembered_until, last_matched_end);
+                    matched_delta = 0;
+                }
+                if (comptime track_ln) {
+                    state.line_number = ln;
+                    state.last_line_counted = counted_pos;
+                }
+                state.limit_count += 1;
+                state.pos = line_end;
+                const known = BufMatch{ .start = hit.start, .end = end_pos, .pattern_id = null };
+                const keep = try sinkMatched(S, sink, matcher, buf, .{ .start = ls, .end = line_end }, known, state, config);
+                if (comptime track_ln) {
+                    ln = state.line_number orelse 0;
+                    counted_pos = state.last_line_counted;
+                }
+                if (!keep) return false;
+                if (state.pending_skip_to != null) {
+                    if (!applyInBufferSkip(buf, buf.len, state, config)) return false;
+                    pos = state.pos;
+                    if (comptime track_ln) {
+                        ln = state.line_number orelse 0;
+                        counted_pos = state.last_line_counted;
+                    }
+                    continue;
+                }
+                pos = line_end;
+                continue;
+            }
+
+            if (comptime track_ln) {
+                if (ls > counted_pos) {
+                    ln += memchr.count(memchr.native_width, buf, counted_pos, ls, '\n');
+                }
+                counted_pos = ls;
+            }
+
+            const bytes = buf[ls..ce];
+            const line_abs = state.abs_base + @as(u64, ls);
+            const ms = @min(hit.start, ce);
+            const me = @max(ms, @min(end_pos, ce));
+            const fast_line = cfg_mod.Line{
+                .bytes = bytes,
+                .text = bytes,
+                .raw = bytes,
+                .replaced = null,
+                .offset = line_abs,
+                .raw_offset = line_abs,
+                .number = if (comptime track_ln) ln else null,
+                .match = .{
+                    .start = ms - ls,
+                    .end = me - ls,
+                    .pattern_id = null,
+                },
+                .matches = &.{},
+                .column = null,
+                .u16_column = null,
+                .binary_status = state.binary_status,
+                .truncated = false,
+                .line_len = ce - ls,
+                .window_start = 0,
+            };
+            const action = state_mod.callSinkAction(S, "matched", sink, .{fast_line});
+            matched_delta += 1;
+            last_matched_end = line_end;
+            if (comptime track_ln) {
+                if (line_end > ls and buf[line_end - 1] == '\n') ln += 1;
+                counted_pos = line_end;
+            }
+            if (action != .cont) {
+                @branchHint(.unlikely);
+                const line_end_abs = state.abs_base + @as(u64, line_end);
+                state.matched_lines += matched_delta;
+                state.matches += matched_delta;
+                state.limit_count += matched_delta;
+                state.results_out += matched_delta;
+                state.has_sunk = true;
+                state.last_line_visited = line_end;
+                state.last_abs_end = line_end_abs;
+                state.remembered_until = @max(state.remembered_until, line_end);
+                state.pos = line_end;
+                matched_delta = 0;
+                if (comptime track_ln) {
+                    state.line_number = ln;
+                    state.last_line_counted = counted_pos;
+                }
+                switch (action) {
+                    .cont => unreachable,
+                    .skip_to => |target| {
+                        if (target > line_end_abs) {
+                            state.after_left = 0;
+                            state.ring.clear();
+                            state.pending_skip_to = target;
+                            if (!applyInBufferSkip(buf, buf.len, state, config)) return false;
+                            pos = state.pos;
+                            if (comptime track_ln) {
+                                ln = state.line_number orelse 0;
+                                counted_pos = state.last_line_counted;
+                            }
+                            continue;
+                        }
+                    },
+                    .pause => {
+                        state.paused = true;
+                        state.resume_at = line_end_abs;
+                        state.resume_line = if (comptime track_ln) ln else 0;
+                        state.stopped = true;
+                        return false;
+                    },
+                    .stop => {
+                        state.stopped = true;
+                        return false;
+                    },
+                }
+            }
+            pos = line_end;
+        }
+    }
+
+    if (matched_delta > 0) {
+        state.matched_lines += matched_delta;
+        state.matches += matched_delta;
+        state.limit_count += matched_delta;
+        state.results_out += matched_delta;
+        state.has_sunk = true;
+        state.last_line_visited = last_matched_end;
+        state.last_abs_end = state.abs_base + @as(u64, last_matched_end);
+        state.remembered_until = @max(state.remembered_until, last_matched_end);
+        if (comptime is_count) {
+            if (state.line_number != null) state_mod.countLines(buf, last_matched_end, state, config);
+        }
+    }
+    if (comptime track_ln) {
+        state.line_number = ln;
+        state.last_line_counted = counted_pos;
+    }
+    const scan_end = if (aborted) pos else buf.len;
+    state.pos = scan_end;
+    if (!aborted and has_abort) {
+        if (state_mod.flagIsSet(config) or stopInMatch(state, config)) {
+            state.stopped = true;
+        }
+    }
+    return !state.stopped;
+}
+
 pub fn canUseFinderFast(
     comptime S: type,
     matcher: anytype,
@@ -866,6 +1376,22 @@ pub fn matchBufferWithLimit(
                 if (!applyInBufferSkip(buf, effective_limit, state, config)) return false;
             }
             return scanFinderFast(S, false, sink, matcher, buf, state, config);
+        }
+    }
+    if (comptime isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) {
+        if (limit >= buf.len) {
+            if (detectRegexEndAnchoredPlan(S, matcher, state, config)) |plan| {
+                if (state.stopped) return false;
+                if (state_mod.flagIsSet(config)) {
+                    state.stopped = true;
+                    return false;
+                }
+                if (stopInMatch(state, config)) return false;
+                if (state.pending_skip_to != null) {
+                    if (!applyInBufferSkip(buf, effective_limit, state, config)) return false;
+                }
+                return scanRegexEndAnchoredFast(S, false, sink, matcher, plan, buf, state, config);
+            }
         }
     }
     if (config.invert and canBulkInvertCount(S, matcher, state, config, limit, buf.len)) {

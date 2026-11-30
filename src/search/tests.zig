@@ -8081,11 +8081,65 @@ test "scanFinderFast: matched_fast_line with/without line_numbers, CRLF, case-in
     }
 }
 
-test "search-codec: streaming gzip FastGzipStream parity" {
+test "search-codec: CRLF end-anchor fast path and streaming gzip" {
     const alloc = testing.allocator;
+    const Regex = regex_mod.Regex;
     const CountOnlySink = struct {};
 
-    // F01_gzip_z: streaming gzip searchReader parity across >512 KiB compressed stream
+    // 1. R06_crlf: `ERROR \[http\].*ms$` fast path parity across CRLF, LF, EOF, lone CR, ^ anchor, .+ min_any, and binary NUL
+    {
+        var re = try Regex.init(alloc, "ERROR \\[http\\].*ms$", .{ .unicode_classes = false, .unicode_word_boundary = false });
+        defer re.deinit();
+
+        const doc =
+            "2026-05-01 INFO  [api] latency=0012ms\r\n" ++
+            "2026-05-01 ERROR [http] req=123 latency=1205ms\r\n" ++
+            "2026-05-01 ERROR [http] req=456 latency=1205s\r\n" ++
+            "2026-05-01 ERROR [http] req=789 latency=99ms\n" ++
+            "2026-05-01 ERROR [http] lone_cr_eof ms\r";
+
+        inline for (.{ true, false }) |strip_cr| {
+            inline for (.{ BinaryPolicy.quit, BinaryPolicy.none }) |bin_pol| {
+                var cs_slice = CountOnlySink{};
+                const r_slice = try searchSlice(CountOnlySink, &cs_slice, doc, "crlf-slice", &re, .{
+                    .strip_cr = strip_cr,
+                    .binary = bin_pol,
+                });
+                var reader = std.Io.Reader.fixed(doc);
+                var cs_stream = CountOnlySink{};
+                const r_stream = try searchReader(CountOnlySink, alloc, &cs_stream, &reader, "crlf-stream", &re, .{
+                    .strip_cr = strip_cr,
+                    .binary = bin_pol,
+                    .buffer_size = 64,
+                });
+                var ref_rec = Rec{};
+                defer ref_rec.deinit(alloc);
+                const r_ref = try searchSlice(Rec, &ref_rec, doc, "crlf-ref", &re, .{
+                    .strip_cr = strip_cr,
+                    .binary = bin_pol,
+                    .line_numbers = true,
+                });
+                try testing.expectEqual(@as(u64, 2), r_ref.matched_lines);
+                try testing.expectEqual(r_ref.matched_lines, r_slice.matched_lines);
+                try testing.expectEqual(r_ref.matched_lines, r_stream.matched_lines);
+            }
+        }
+
+        // Binary NUL quit must stop before the NUL line and match reference exactly
+        const doc_nul =
+            "ERROR [http] hit1 10ms\r\n" ++
+            "ERROR [http] nul\x00 20ms\r\n" ++
+            "ERROR [http] after 30ms\r\n";
+        var cs_nul = CountOnlySink{};
+        const r_nul = try searchSlice(CountOnlySink, &cs_nul, doc_nul, "crlf-nul", &re, .{
+            .strip_cr = true,
+            .binary = .quit,
+        });
+        try testing.expectEqual(Outcome.binary_quit, r_nul.outcome);
+        try testing.expectEqual(@as(u64, 1), r_nul.matched_lines);
+    }
+
+    // 4. F01_gzip_z: streaming gzip searchReader parity across >512 KiB compressed stream
     {
         var plain = std.ArrayList(u8).empty;
         defer plain.deinit(alloc);

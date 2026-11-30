@@ -530,6 +530,25 @@ pub fn searchPrepared(
             return finishSink(S, sink, &state, config);
         }
     }
+    if (comptime line_matcher_mod.isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) {
+        if (line_matcher_mod.detectRegexEndAnchoredPlan(S, matcher, &state, config)) |plan| {
+            const keep = if (watchesBinary(config))
+                try line_matcher_mod.scanRegexEndAnchoredFast(S, true, sink, matcher, plan, view, &state, config)
+            else
+                try line_matcher_mod.scanRegexEndAnchoredFast(S, false, sink, matcher, plan, view, &state, config);
+            if (!keep) {
+                if (state.pending_skip_to != null) {
+                    state.pending_skip_to = null;
+                } else {
+                    state.stopped = true;
+                }
+            }
+            const consumed_f = state.nul_offset == null and (!state.stopped or state.pos >= view.len) and !state.output_blocked;
+            if (consumed_f and !state.hit_byte_cap and state.soft_error == null) state.scanned_all = true;
+            if (state.hit_byte_cap) noteLimit(&state, .max_bytes);
+            return finishSink(S, sink, &state, config);
+        }
+    }
 
     var switched_to_prepass = false;
     if (watchesBinary(config) and config.binary == .quit and canFuse(matcher, config, &state)) {
@@ -2069,6 +2088,49 @@ pub fn drive(
                     checked_incomplete_nul = filled - search_end;
                 } else {
                     checked_incomplete_nul = 0;
+                }
+            }
+        }
+        if (!finder_fast_handled) {
+            if (comptime line_matcher_mod.isRegexEndAnchoredEligibleType(S, @TypeOf(matcher))) {
+                if (watchesBinary(config)) {
+                    if (line_matcher_mod.detectRegexEndAnchoredPlan(S, matcher, &state, config)) |plan| {
+                        finder_fast_handled = true;
+                        search_end = if (eof) filled else lastComplete(buf[0..filled], config);
+                        view_end = search_end;
+                        skip_match = true;
+                        if (search_end > state.pos) {
+                            if (!try line_matcher_mod.scanRegexEndAnchoredFast(S, true, sink, matcher, plan, buf[0..search_end], &state, config)) {
+                                if (state.pending_skip_to != null and !state.paused) {
+                                    checked_incomplete_nul = 0;
+                                    continue;
+                                }
+                                if (state.nul_offset != null) {
+                                    filled = state.pos;
+                                } else if (eof and state.pos >= view_end and !state.output_blocked and !state.paused) {
+                                    state.scanned_all = true;
+                                }
+                                state.stopped = true;
+                                break;
+                            }
+                        }
+                        if (!eof and search_end < filled) {
+                            const tail_from = @max(search_end, checked_incomplete_nul);
+                            if (tail_from < filled) {
+                                if (memchr.find(width, buf[0..filled], tail_from, 0)) |nul_idx| {
+                                    noteBinary(&state, config, state.abs_base + @as(u64, nul_idx));
+                                    _ = callOpt(S, "binary", sink, .{state.nul_offset.?});
+                                    filled = search_end;
+                                    state.pos = search_end;
+                                    state.stopped = true;
+                                    break;
+                                }
+                            }
+                            checked_incomplete_nul = filled - search_end;
+                        } else {
+                            checked_incomplete_nul = 0;
+                        }
+                    }
                 }
             }
         }

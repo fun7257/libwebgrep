@@ -80,6 +80,7 @@ pub fn EngineFor(comptime kind: IsaKind) type {
         min_tail_len: usize,
         max_offset: usize,
         fingerprint: u8,
+        fp0_fast_ok: bool,
         group: Group,
         bucket_pats: [num_buckets]u32,
         pat_offsets: [max_patterns]u32,
@@ -152,6 +153,15 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                     }
                 }
             }
+            var fp0_ascii_pass: u32 = 0;
+            var fp0_rank_sum: u32 = 0;
+            for (0..256) |b| {
+                if ((group.lo[0][b & 0x0f] & group.hi[0][b >> 4]) != 0) {
+                    fp0_rank_sum += frequency.default_rank[b];
+                    if (b >= 0x20 and b <= 0x7E) fp0_ascii_pass += 1;
+                }
+            }
+            const fp0_fast_ok = fingerprint >= 2 and (fp0_ascii_pass == 0 or fp0_rank_sum <= 100);
             return .{
                 .patterns = patterns,
                 .ignore_case = ignore_case,
@@ -159,6 +169,7 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                 .min_tail_len = min_tail_len,
                 .max_offset = max_offset,
                 .fingerprint = fingerprint,
+                .fp0_fast_ok = fp0_fast_ok,
                 .group = group,
                 .bucket_pats = bucket_pats,
                 .pat_offsets = pat_offsets,
@@ -253,6 +264,11 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                 inline 1...max_fp => |fp| self.findFp(fp, void, haystack, start, mode, false, &unused, {}),
                 else => unreachable,
             };
+        }
+
+        pub fn findEnd(self: *const Self, haystack: []const u8, start: usize, mode: matcher.MatchMode) ?usize {
+            const hit = self.find(haystack, start, mode) orelse return null;
+            return hit.end;
         }
 
         pub fn findWatchingNul(
@@ -490,6 +506,8 @@ pub fn EngineFor(comptime kind: IsaKind) type {
             const stride = lanes * 4;
             const fast_extra: usize = fp - 1;
             const zero: Vec = @splat(0);
+            const lo_mask: Vec = @splat(0x0f);
+            const hi_shift: Vec = @splat(@as(u8, 4));
             var pos = pos_ref.*;
             var nul_checked = nul_checked_ref.*;
             var local_best = best.*;
@@ -500,67 +518,162 @@ pub fn EngineFor(comptime kind: IsaKind) type {
             }
 
             // Phase 1: fast inner loop while no candidate match has been accepted yet (`local_best == null`).
-            // Eliminates per-128B stack reload of `best.*` and `nul_checked_ref.*`.
             if (local_best == null) {
-                while (pos + stride + fast_extra <= haystack.len) {
-                    var accs: [4]Vec = undefined;
-                    var min_b: Vec = @splat(1);
-                    inline for (0..4) |w| {
-                        const at = pos + w * lanes;
-                        const b0: Vec = haystack[at..][0..lanes].*;
-                        var acc = nibbleVec(isa, Vec, lo_tab[0], hi_tab[0], b0);
-                        if (comptime fp > 1) {
-                            const b1: Vec = haystack[at + 1 ..][0..lanes].*;
-                            acc &= nibbleVec(isa, Vec, lo_tab[1], hi_tab[1], b1);
-                        }
-                        if (comptime inline_fp3) {
-                            const b2: Vec = haystack[at + 2 ..][0..lanes].*;
-                            acc &= nibbleVec(isa, Vec, lo_tab[2], hi_tab[2], b2);
-                        }
-                        accs[w] = acc;
-                        if (watch_nul) {
-                            min_b = if (w == 0) b0 else @min(min_b, b0);
-                        }
-                    }
-                    const combined = (accs[0] | accs[1]) | (accs[2] | accs[3]);
-                    const nul_mask: Vec = if (watch_nul)
-                        @select(u8, min_b == zero, @as(Vec, @splat(0xFF)), zero)
-                    else
-                        zero;
-                    const check_v = if (watch_nul) combined | nul_mask else combined;
-                    if (@reduce(.Or, check_v) == 0) {
-                        @branchHint(.likely);
-                        pos += stride;
-                        if (watch_nul) nul_checked = pos;
-                        continue;
-                    }
-                    const block_has_nul = watch_nul and @reduce(.Or, nul_mask) != 0;
-                    if (watch_nul and !block_has_nul) {
-                        nul_checked = pos + stride;
-                    }
-                    inline for (0..4) |w| {
-                        const at = pos + w * lanes;
-                        if (local_best != null and self.done(Verifier, local_best, at, mode)) return .done;
-                        if (@reduce(.Or, accs[w]) != 0) {
-                            const acc = if (comptime inline_fp3)
-                                accs[w]
-                            else
-                                evalRefine(fp, accs[w], haystack, at, lo_tab, hi_tab);
-                            if (@reduce(.Or, acc) != 0) {
-                                const vec_status = self.scanVec(Verifier, haystack, at, start, mode, &local_best, aborted_at, acc, verifier);
-                                if (vec_status != .cont) return vec_status;
+                // Sub-phase 1A (fp >= 2): probe fp0 only (2 tbl/16B). On rare/absent fp0 bytes this runs at
+                // ~2x throughput; if fp0 fires repeatedly (>= 4 blocks), switch to the eager shift-based loop.
+                if (comptime fp >= 2) {
+                    if (self.fp0_fast_ok) {
+                    var fp0_hits: u32 = 0;
+                    while (pos + stride + fast_extra <= haystack.len) {
+                        var r0s: [4]Vec = undefined;
+                        var min_b: Vec = @splat(1);
+                        inline for (0..4) |w| {
+                            const at = pos + w * lanes;
+                            const b0: Vec = haystack[at..][0..lanes].*;
+                            const lo_idx = b0 & lo_mask;
+                            const hi_idx = b0 >> hi_shift;
+                            r0s[w] = isa.lookup(lo_tab[0], lo_idx) & isa.lookup(hi_tab[0], hi_idx);
+                            if (watch_nul) {
+                                min_b = if (w == 0) b0 else @min(min_b, b0);
                             }
                         }
-                    }
-                    if (watch_nul and local_best == null and block_has_nul) {
-                        if (memchr.find(lanes, haystack[0 .. pos + stride], nul_checked, 0)) |nul_at| {
-                            nul_out.* = nul_at;
-                            return .found_nul;
+                        const combined0 = (r0s[0] | r0s[1]) | (r0s[2] | r0s[3]);
+                        const nul_mask: Vec = if (watch_nul)
+                            @select(u8, min_b == zero, @as(Vec, @splat(0xFF)), zero)
+                        else
+                            zero;
+                        const check_v = if (watch_nul) combined0 | nul_mask else combined0;
+                        if (@reduce(.Or, check_v) == 0) {
+                            @branchHint(.likely);
+                            pos += stride;
+                            if (watch_nul) nul_checked = pos;
+                            continue;
                         }
-                        nul_checked = pos + stride;
+                        const block_has_nul = watch_nul and @reduce(.Or, nul_mask) != 0;
+                        if (watch_nul and !block_has_nul) {
+                            nul_checked = pos + stride;
+                        }
+                        if (@reduce(.Or, combined0) != 0) {
+                            fp0_hits += 1;
+                            inline for (0..4) |w| {
+                                const at = pos + w * lanes;
+                                if (local_best != null and self.done(Verifier, local_best, at, mode)) return .done;
+                                if (@reduce(.Or, r0s[w]) != 0) {
+                                    const b1: Vec = haystack[at + 1 ..][0..lanes].*;
+                                    var acc = r0s[w] & nibbleVec(isa, Vec, lo_tab[1], hi_tab[1], b1);
+                                    if (comptime fp > 2) {
+                                        if (@reduce(.Or, acc) != 0) {
+                                            const b2: Vec = haystack[at + 2 ..][0..lanes].*;
+                                            acc &= nibbleVec(isa, Vec, lo_tab[2], hi_tab[2], b2);
+                                        }
+                                    }
+                                    if (@reduce(.Or, acc) != 0) {
+                                        const vec_status = self.scanVecShifted(0, Verifier, haystack, at, start, mode, &local_best, aborted_at, acc, verifier);
+                                        if (vec_status != .cont) return vec_status;
+                                    }
+                                }
+                            }
+                        }
+                        if (watch_nul and local_best == null and block_has_nul) {
+                            if (memchr.find(lanes, haystack[0 .. pos + stride], nul_checked, 0)) |nul_at| {
+                                nul_out.* = nul_at;
+                                return .found_nul;
+                            }
+                            nul_checked = pos + stride;
+                        }
+                        pos += stride;
+                        if (local_best != null) break;
+                        if (fp0_hits >= 4) break;
                     }
-                    pos += stride;
-                    if (local_best != null) break;
+                    }
+                }
+
+                // Sub-phase 1B: eager shift-based SIMD scan (1 load + 1 nibble split per vector using `ext`/`palignr`).
+                if (local_best == null) {
+                    const shift_back: usize = if (comptime inline_fp3) 2 else if (comptime fp > 1) 1 else 0;
+                    const extra_load: usize = if (comptime fp == 3 and !inline_fp3) 1 else 0;
+                    var prev_r0: Vec = zero;
+                    var prev_r1: Vec = zero;
+                    const start_1b = pos;
+                    var cur_pos = pos;
+                    while (cur_pos + stride + extra_load <= haystack.len) {
+                        var accs: [4]Vec = undefined;
+                        var min_b: Vec = @splat(1);
+                        inline for (0..4) |w| {
+                            const at = cur_pos + w * lanes;
+                            const b: Vec = haystack[at..][0..lanes].*;
+                            const lo_idx = b & lo_mask;
+                            const hi_idx = b >> hi_shift;
+                            const r0 = isa.lookup(lo_tab[0], lo_idx) & isa.lookup(hi_tab[0], hi_idx);
+                            if (comptime fp == 1) {
+                                accs[w] = r0;
+                            } else if (comptime inline_fp3) {
+                                const r1 = isa.lookup(lo_tab[1], lo_idx) & isa.lookup(hi_tab[1], hi_idx);
+                                const r2 = isa.lookup(lo_tab[2], lo_idx) & isa.lookup(hi_tab[2], hi_idx);
+                                const r0_s2 = isa.shift(prev_r0, r0, lanes - 2);
+                                const r1_s1 = isa.shift(prev_r1, r1, lanes - 1);
+                                accs[w] = (r0_s2 & r1_s1) & r2;
+                                prev_r0 = r0;
+                                prev_r1 = r1;
+                            } else {
+                                const r1 = isa.lookup(lo_tab[1], lo_idx) & isa.lookup(hi_tab[1], hi_idx);
+                                const r0_s1 = isa.shift(prev_r0, r0, lanes - 1);
+                                accs[w] = r0_s1 & r1;
+                                prev_r0 = r0;
+                            }
+                            if (watch_nul) {
+                                min_b = if (w == 0) b else @min(min_b, b);
+                            }
+                        }
+                        const combined = (accs[0] | accs[1]) | (accs[2] | accs[3]);
+                        const nul_mask: Vec = if (watch_nul)
+                            @select(u8, min_b == zero, @as(Vec, @splat(0xFF)), zero)
+                        else
+                            zero;
+                        const check_v = if (watch_nul) combined | nul_mask else combined;
+                        if (@reduce(.Or, check_v) == 0) {
+                            @branchHint(.likely);
+                            cur_pos += stride;
+                            if (watch_nul) nul_checked = cur_pos;
+                            continue;
+                        }
+                        const block_has_nul = watch_nul and @reduce(.Or, nul_mask) != 0;
+                        if (watch_nul and !block_has_nul) {
+                            nul_checked = cur_pos + stride;
+                        }
+                        inline for (0..4) |w| {
+                            const at = cur_pos + w * lanes;
+                            if (local_best != null and self.done(Verifier, local_best, at -| shift_back, mode)) {
+                                pos = if (cur_pos > start_1b) cur_pos - shift_back else start_1b;
+                                return .done;
+                            }
+                            if (@reduce(.Or, accs[w]) != 0) {
+                                const acc = if (comptime fp == 3 and !inline_fp3) blk: {
+                                    const b2: Vec = haystack[at + 1 ..][0..lanes].*;
+                                    break :blk accs[w] & nibbleVec(isa, Vec, lo_tab[2], hi_tab[2], b2);
+                                } else accs[w];
+                                if (@reduce(.Or, acc) != 0) {
+                                    const vec_status = self.scanVecShifted(shift_back, Verifier, haystack, at, start, mode, &local_best, aborted_at, acc, verifier);
+                                    if (vec_status != .cont) {
+                                        pos = if (cur_pos > start_1b) cur_pos - shift_back else start_1b;
+                                        return vec_status;
+                                    }
+                                }
+                            }
+                        }
+                        if (watch_nul and local_best == null and block_has_nul) {
+                            if (memchr.find(lanes, haystack[0 .. cur_pos + stride], nul_checked, 0)) |nul_at| {
+                                nul_out.* = nul_at;
+                                return .found_nul;
+                            }
+                            nul_checked = cur_pos + stride;
+                        }
+                        cur_pos += stride;
+                        if (local_best != null) break;
+                    }
+                    if (cur_pos > start_1b) {
+                        pos = cur_pos - shift_back;
+                    }
                 }
             }
 
@@ -596,7 +709,7 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                         else
                             evalRefine(fp, accs[w], haystack, at, lo_tab, hi_tab);
                         if (@reduce(.Or, acc) != 0) {
-                            const vec_status = self.scanVec(Verifier, haystack, at, start, mode, &local_best, aborted_at, acc, verifier);
+                            const vec_status = self.scanVecShifted(0, Verifier, haystack, at, start, mode, &local_best, aborted_at, acc, verifier);
                             if (vec_status != .cont) return vec_status;
                         }
                     }
@@ -643,7 +756,7 @@ pub fn EngineFor(comptime kind: IsaKind) type {
             return acc;
         }
 
-        noinline fn scanVec(
+        inline fn scanVec(
             self: *const Self,
             comptime Verifier: type,
             haystack: []const u8,
@@ -655,8 +768,36 @@ pub fn EngineFor(comptime kind: IsaKind) type {
             acc: Vec,
             verifier: Verifier,
         ) ScanStatus {
+            return self.scanVecShifted(0, Verifier, haystack, pos, start, mode, best, aborted_at, acc, verifier);
+        }
+
+        noinline fn scanVecShifted(
+            self: *const Self,
+            comptime shift_back: usize,
+            comptime Verifier: type,
+            haystack: []const u8,
+            pos: usize,
+            start: usize,
+            mode: matcher.MatchMode,
+            best: *?Cand,
+            aborted_at: if (Verifier == void) void else *usize,
+            acc: Vec,
+            verifier: Verifier,
+        ) ScanStatus {
             const acc_bytes: [lanes]u8 = acc;
-            if (comptime builtin.cpu.arch.endian() == .little) {
+            if (comptime builtin.cpu.arch == .aarch64 and lanes == 16) {
+                var bits = nonzero16(acc);
+                while (bits != 0) {
+                    @branchHint(.unlikely);
+                    const tz = @ctz(bits);
+                    const lane: usize = tz >> 2;
+                    bits &= ~(@as(u64, 0xF) << @intCast(tz));
+                    const at = (pos + lane) - shift_back;
+                    const st = self.confirmAt(Verifier, haystack, at, start, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
+                    if (st != .cont) return st;
+                }
+                return .cont;
+            } else if (comptime builtin.cpu.arch.endian() == .little) {
                 const MaskInt = @Int(.unsigned, lanes);
                 const zero: Vec = @splat(0);
                 var bits: MaskInt = @bitCast(acc != zero);
@@ -664,7 +805,8 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                     @branchHint(.unlikely);
                     const lane: usize = @ctz(bits);
                     bits &= bits - 1;
-                    const st = self.confirmLane(Verifier, haystack, pos, start, lane, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
+                    const at = (pos + lane) - shift_back;
+                    const st = self.confirmAt(Verifier, haystack, at, start, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
                     if (st != .cont) return st;
                 }
                 return .cont;
@@ -672,10 +814,11 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                 var bits = nonzero16(acc);
                 while (bits != 0) {
                     @branchHint(.unlikely);
-                    const lane = @ctz(bits) / 4;
-                    const shift: u6 = @intCast(lane * 4);
-                    bits &= ~(@as(u64, 0xF) << shift);
-                    const st = self.confirmLane(Verifier, haystack, pos, start, lane, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
+                    const tz = @ctz(bits);
+                    const lane: usize = tz >> 2;
+                    bits &= ~(@as(u64, 0xF) << @intCast(tz));
+                    const at = (pos + lane) - shift_back;
+                    const st = self.confirmAt(Verifier, haystack, at, start, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
                     if (st != .cont) return st;
                 }
                 return .cont;
@@ -686,10 +829,11 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                     var bits = nonzero16(halves[half]);
                     while (bits != 0) {
                         @branchHint(.unlikely);
-                        const lane = half * 16 + @ctz(bits) / 4;
-                        const shift: u6 = @intCast((@ctz(bits) / 4) * 4);
-                        bits &= ~(@as(u64, 0xF) << shift);
-                        const st = self.confirmLane(Verifier, haystack, pos, start, lane, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
+                        const tz = @ctz(bits);
+                        const lane: usize = half * 16 + (tz >> 2);
+                        bits &= ~(@as(u64, 0xF) << @intCast(tz));
+                        const at = (pos + lane) - shift_back;
+                        const st = self.confirmAt(Verifier, haystack, at, start, mode, best, aborted_at, laneByte(lanes, &acc_bytes, lane), verifier);
                         if (st != .cont) return st;
                     }
                 }
@@ -697,20 +841,18 @@ pub fn EngineFor(comptime kind: IsaKind) type {
             }
         }
 
-        inline fn confirmLane(
+        inline fn confirmAt(
             self: *const Self,
             comptime Verifier: type,
             haystack: []const u8,
-            pos: usize,
+            at: usize,
             start: usize,
-            lane: usize,
             mode: matcher.MatchMode,
             best: *?Cand,
             aborted_at: if (Verifier == void) void else *usize,
             bucket_mask: u8,
             verifier: Verifier,
         ) ScanStatus {
-            const at = pos + lane;
             if (at >= haystack.len) return .cont;
             if (best.* != null and self.done(Verifier, best.*, at, mode)) return .done;
             return self.confirm(Verifier, true, haystack, at, start, mode, best, aborted_at, bucket_mask, verifier);
@@ -1203,5 +1345,74 @@ test "bucket-aware ghost-byte avoidance and balanced fill on 16 patterns" {
         try std.testing.expectEqual(@as(usize, 70), hit.start);
         try std.testing.expectEqual(@as(usize, 70 + pat.len), hit.end);
         try std.testing.expectEqual(@as(u32, @intCast(id)), hit.pattern_id.?);
+    }
+}
+
+test "shift-based SIMD boundaries, fp0 adaptive fallback, findEnd, and NUL at stride edges" {
+    // 1. fp=2 with fp0_fast_ok (non-ASCII start bytes) + adaptive switch to shift-based Sub-phase 1B
+    {
+        var pat_buf: [10][2]u8 = undefined;
+        var pats: [10][]const u8 = undefined;
+        for (0..10) |i| {
+            pat_buf[i] = .{ 0x80 + @as(u8, @intCast(i)), 0xC0 + @as(u8, @intCast(i)) };
+            pats[i] = &pat_buf[i];
+        }
+        const engine = Engine.init(&pats, false);
+        try std.testing.expect(engine.fp0_fast_ok);
+
+        var hay: [512]u8 = @splat('a');
+        // Plant 5 fp0-only decoys across 5 blocks so Sub-phase 1A hits >= 4 and switches to Sub-phase 1B.
+        for (0..5) |b| hay[b * 64 + 7] = 0x80;
+        // Test boundary offsets across Sub-phase 1B and tail: 0, 1, 15, 16, 62, 63, 64, 383, 384, 509, 510.
+        const offsets = [_]usize{ 0, 1, 15, 16, 62, 63, 64, 383, 384, 509, 510 };
+        for (offsets) |off| {
+            var buf = hay;
+            @memcpy(buf[off..][0..2], pats[3]);
+            inline for (.{ .earliest, .leftmost_first }) |mode| {
+                const hit = engine.find(&buf, 0, mode).?;
+                try std.testing.expectEqual(off, hit.start);
+                try std.testing.expectEqual(off + 2, hit.end);
+                try std.testing.expectEqual(@as(?u32, 3), hit.pattern_id);
+                try std.testing.expectEqual(@as(?usize, hit.end), engine.findEnd(&buf, 0, mode));
+            }
+        }
+        // Test start > 0 with shift_back=1
+        var buf_s = hay;
+        @memcpy(buf_s[64..66], pats[4]);
+        try std.testing.expectEqual(@as(usize, 64), engine.find(&buf_s, 1, .earliest).?.start);
+        try std.testing.expectEqual(@as(usize, 64), engine.find(&buf_s, 63, .earliest).?.start);
+        try std.testing.expectEqual(@as(usize, 64), engine.find(&buf_s, 64, .earliest).?.start);
+        try std.testing.expect(engine.find(&buf_s, 65, .earliest) == null);
+    }
+
+    // 2. fp=3 inline_fp3=true (>8 ASCII patterns, shift_back=2) across every boundary + NUL at 63/64
+    {
+        const pats = [_][]const u8{
+            "ALPHA_01", "BRAVO_02", "CHARLIE3", "DELTA_04", "ECHO__05",
+            "FOXTR_06", "GOLF__07", "HOTEL_08", "INDIA_09", "JULIET10",
+        };
+        const engine = Engine.init(&pats, false);
+        try std.testing.expect(!engine.fp0_fast_ok);
+
+        const offsets = [_]usize{ 0, 1, 2, 14, 15, 16, 61, 62, 63, 64, 65, 126, 127, 128, 180 };
+        var buf: [192]u8 = @splat(' ');
+        for (offsets) |off| {
+            @memset(&buf, ' ');
+            @memcpy(buf[off..][0..pats[9].len], pats[9]);
+            inline for (.{ .earliest, .leftmost_first }) |mode| {
+                const hit = engine.find(&buf, 0, mode).?;
+                try std.testing.expectEqual(off, hit.start);
+                try std.testing.expectEqual(off + pats[9].len, hit.end);
+                try std.testing.expectEqual(@as(?u32, 9), hit.pattern_id);
+                try std.testing.expectEqual(@as(?usize, hit.end), engine.findEnd(&buf, 0, mode));
+            }
+        }
+        // NUL right at stride edge 63 before match at 80 -> NUL wins
+        @memset(&buf, ' ');
+        buf[63] = 0;
+        @memcpy(buf[80..][0..pats[0].len], pats[0]);
+        var nul_at: ?usize = null;
+        try std.testing.expect(engine.findWatchingNul(&buf, 0, .earliest, &nul_at) == null);
+        try std.testing.expectEqual(@as(?usize, 63), nul_at);
     }
 }

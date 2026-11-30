@@ -1973,3 +1973,113 @@ test "UTF-8 byte-class exact UnanchoredDfa for Cyrillic, CJK, and mixed Unicode 
         try std.testing.expectEqualStrings("系统运行正", hay_cjk[m_cjk.start..m_cjk.end]);
     }
 }
+
+test "AltSmallPrefilter 4-way no-LCP alternation parity, uniform chain, case-insensitive, and NUL watch" {
+    const alloc = std.testing.allocator;
+    const prefilter_mod = @import("prefilter.zig");
+
+    // 1. X02 pattern: (alpha[0-9]{4}|bravo[0-9]{4}|charlie[0-9]{4}|delta[0-9]{4})
+    {
+        const pat = "(alpha[0-9]{4}|bravo[0-9]{4}|charlie[0-9]{4}|delta[0-9]{4})";
+        var re = try Regex.init(alloc, pat, .{ .unicode_classes = false, .unicode_word_boundary = false, .unicode_case = false });
+        defer re.deinit();
+        var re_ref = try Regex.init(alloc, pat, .{ .unicode_classes = false, .unicode_word_boundary = false, .unicode_case = false, .max_dfa_states = 0 });
+        defer re_ref.deinit();
+
+        if (comptime prefilter_mod.has_neon_tbl) {
+            try std.testing.expect(re.alt_small_prefilter != null);
+            const asp = re.alt_small_prefilter.?;
+            try std.testing.expect(asp.all_range16);
+            try std.testing.expect(asp.has_uniform_chains);
+        }
+
+        const sample =
+            "the quick brown fox jumps over the lazy dog near silent riverbanks today\n" ++
+            "systematic optimization yields remarkable performance across modern silicon\n" ++
+            "alpha123x bravo99 charlie000 delta12 benchmark avoids modern\n" ++
+            "prefix alpha1234 connects to bravo5678 while charlie9012 monitors delta3456\n" ++
+            "tail delta9999";
+
+        var pos: usize = 0;
+        var hits: usize = 0;
+        while (pos < sample.len) {
+            const m = re.find(sample, pos, .leftmost_first);
+            const m_ref = re_ref.find(sample, pos, .leftmost_first);
+            try std.testing.expectEqual(m_ref, m);
+            const fend = re.findEnd(sample, pos, .earliest);
+            const m_e = re_ref.find(sample, pos, .earliest);
+            try std.testing.expectEqual(if (m_e) |x| x.end else null, fend);
+            if (m) |hit| {
+                hits += 1;
+                pos = hit.end;
+            } else break;
+        }
+        try std.testing.expectEqual(@as(usize, 5), hits);
+
+        // Test every offset across 16B probe, 64B loop, 16B remainder, scalar tail, and NUL watching
+        const targets = [_][]const u8{ "alpha1234", "bravo5678", "charlie9012", "delta3456" };
+        const offsets = [_]usize{ 0, 1, 13, 15, 16, 17, 63, 64, 79, 80, 130, 185 };
+        for (targets, 0..) |tok, t_idx| {
+            for (offsets) |off| {
+                var buf: [210]u8 = @splat(' ');
+                // Sprinkle false-positive decoys before `off`
+                if (off > 30) {
+                    const decoy = "modern benchmark avoids alpha12 ";
+                    @memcpy(buf[0..decoy.len], decoy);
+                }
+                @memcpy(buf[off..][0..tok.len], tok);
+
+                const m = re.find(&buf, 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(off, m.start);
+                try std.testing.expectEqual(off + tok.len, m.end);
+                try std.testing.expectEqual(@as(?usize, off + tok.len), re.findEnd(&buf, 0, .earliest));
+
+                var nul: ?usize = null;
+                const mw = re.findWatched(&buf, 0, &nul) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(nul == null);
+                try std.testing.expectEqual(off, mw.start);
+                try std.testing.expectEqual(off + tok.len, mw.end);
+
+                // NUL after match
+                if (off + tok.len + 2 < buf.len) {
+                    buf[off + tok.len + 2] = 0;
+                    nul = null;
+                    const mw2 = re.findWatched(&buf, 0, &nul) orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(nul == null);
+                    try std.testing.expectEqual(off, mw2.start);
+                    buf[off + tok.len + 2] = ' ';
+                }
+
+                // NUL before match
+                if (off > 0 and t_idx == 0) {
+                    const zpos = off - 1;
+                    buf[zpos] = 0;
+                    nul = null;
+                    try std.testing.expect(re.findWatched(&buf, 0, &nul) == null);
+                    try std.testing.expectEqual(@as(?usize, zpos), nul);
+                    nul = null;
+                    try std.testing.expect(re.findEndWatched(&buf, 0, .earliest, &nul) == null);
+                    try std.testing.expectEqual(@as(?usize, zpos), nul);
+                }
+            }
+        }
+    }
+
+    // 2. General nibble path (!all_range16) & case-insensitive alternation
+    {
+        const pat = "(FATAL \\[auth\\]|PANIC \\[kernel\\]|DEADLOCK \\[tx\\]|req=04203afdc6de)";
+        var re = try Regex.init(alloc, pat, .{ .unicode_classes = false, .unicode_word_boundary = false, .unicode_case = false });
+        defer re.deinit();
+        var buf: [200]u8 = @splat('.');
+        @memcpy(buf[140..][0.."DEADLOCK [tx]".len], "DEADLOCK [tx]");
+        const m = re.find(&buf, 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("DEADLOCK [tx]", buf[m.start..m.end]);
+
+        var re_ci = try Regex.init(alloc, "(?i)(alpha[0-9]{4}|bravo[0-9]{4}|charlie[0-9]{4}|delta[0-9]{4})", .{ .unicode_case = false });
+        defer re_ci.deinit();
+        var buf_ci: [200]u8 = @splat(' ');
+        @memcpy(buf_ci[133..][0.."ChArLiE9012".len], "ChArLiE9012");
+        const m_ci = re_ci.find(&buf_ci, 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("ChArLiE9012", buf_ci[m_ci.start..m_ci.end]);
+    }
+}

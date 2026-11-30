@@ -7,14 +7,600 @@
 //!      ensuring zero false negatives before NFA verification.
 //! [HotPath] Initialization-only (`extractLiterals` / `tryExtractAltLiterals` / `extractSetLiterals`).
 
+const builtin = @import("builtin");
 const std = @import("std");
+const ascii = @import("../finder/ascii.zig");
+const frequency = @import("../finder/frequency.zig");
 const matcher = @import("../matcher.zig");
+const memchr = @import("../finder/memchr.zig");
 const Finder = @import("../finder/finder.zig").Finder;
 const Multi = @import("../finder/multi.zig").Multi;
 const inst_mod = @import("inst.zig");
 const CaseMode = inst_mod.CaseMode;
 const popLastUtf8Codepoint = inst_mod.popLastUtf8Codepoint;
 const utf8SeqLenAt = inst_mod.utf8SeqLenAt;
+
+pub const has_neon_tbl = (builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon));
+
+/// Specialized 3-byte SIMD (AArch64 NEON `tbl`) alternation prefilter for 2..8 branches (lengths 3..64,
+/// non-Unicode-folded) without a long common prefix.
+///
+/// Assigns 1 distinct bit (`1 << branch_id`) per branch (zero bucket collisions) and uses a single
+/// uniform 3-byte fingerprint offset `common_off` across all branches. When every fingerprint byte
+/// position fits inside a 16-byte span (`max - min <= 15`, e.g. `alpha|bravo|charlie|delta`), each
+/// byte lookup compiles to 1 `sub` + 1 single-register NEON `tbl` (`all_range16 == true`), avoiding
+/// nibble splitting altogether. Uses `[2]u64` lane extraction instead of `pmovmskb` emulation.
+pub const AltSmallPrefilter = struct {
+    pub const max_branches: usize = 8;
+    pub const max_pat_len: usize = 64;
+
+    count: u8,
+    ignore_case: bool,
+    min_len: u8,
+    max_len: u8,
+    common_off: u8,
+    all_range16: bool,
+    range_base: [3]u8,
+    range_lut: [3][16]u8,
+    lo_lut: [3][16]u8,
+    hi_lut: [3][16]u8,
+    pat_len: [max_branches]u8,
+    pat_bytes: [max_branches][max_pat_len]u8,
+    pat_lower: [max_branches][max_pat_len]u8,
+    pat_mask: [max_branches][max_pat_len]u8,
+    /// Optional fused uniform-range terminal DFA chains populated after AOT DFA determinization.
+    has_uniform_chains: bool = false,
+    chain_len: [max_branches]u8 = @splat(0),
+    chain_lo: [max_branches]u8 = @splat(0),
+    chain_span: [max_branches]u8 = @splat(0xFF),
+
+    pub fn tryInit(slices: []const []const u8, ignore_case: bool) ?AltSmallPrefilter {
+        if (comptime !has_neon_tbl) return null;
+        if (slices.len < 2 or slices.len > max_branches) return null;
+        var min_len: usize = std.math.maxInt(usize);
+        var max_len: usize = 0;
+        for (slices) |s| {
+            if (s.len < 3 or s.len > max_pat_len) return null;
+            if (s.len < min_len) min_len = s.len;
+            if (s.len > max_len) max_len = s.len;
+        }
+
+        const max_off = @min(min_len - 3, 8);
+        var best_off: usize = 0;
+        var best_range16 = false;
+        var best_score: u32 = std.math.maxInt(u32);
+
+        for (0..max_off + 1) |off| {
+            var range16 = true;
+            var score: u32 = @intCast(off * 4);
+            for (0..3) |k| {
+                var lo_b: u8 = 255;
+                var hi_b: u8 = 0;
+                var seen: [256]bool = @splat(false);
+                for (slices) |s| {
+                    const ch = s[off + k];
+                    const forms = if (ignore_case) ascii.caseVariants(ch) else [2]u8{ ch, ch };
+                    const r: u32 = if (ignore_case)
+                        @max(frequency.default_rank[forms[0]], frequency.default_rank[forms[1]])
+                    else
+                        frequency.default_rank[ch];
+                    score += r;
+                    inline for (forms) |f| {
+                        if (f < lo_b) lo_b = f;
+                        if (f > hi_b) hi_b = f;
+                    }
+                    if (seen[forms[0]]) score += 60;
+                    seen[forms[0]] = true;
+                    seen[forms[1]] = true;
+                }
+                if (hi_b - lo_b > 15) range16 = false;
+            }
+            // Strongly prefer offsets where all 3 fingerprint bytes use single-register 16B range `tbl`.
+            if (range16 and !best_range16) {
+                best_range16 = true;
+                best_off = off;
+                best_score = score;
+            } else if (range16 == best_range16 and score < best_score) {
+                best_off = off;
+                best_score = score;
+            }
+        }
+
+        var res = AltSmallPrefilter{
+            .count = @intCast(slices.len),
+            .ignore_case = ignore_case,
+            .min_len = @intCast(min_len),
+            .max_len = @intCast(max_len),
+            .common_off = @intCast(best_off),
+            .all_range16 = best_range16,
+            .range_base = .{ 0, 0, 0 },
+            .range_lut = @splat(@splat(0)),
+            .lo_lut = @splat(@splat(0)),
+            .hi_lut = @splat(@splat(0)),
+            .pat_len = @splat(0),
+            .pat_bytes = @splat(@splat(0)),
+            .pat_lower = @splat(@splat(0)),
+            .pat_mask = @splat(@splat(0)),
+        };
+
+        for (0..3) |k| {
+            var lo_b: u8 = 255;
+            for (slices) |s| {
+                const ch = s[best_off + k];
+                const forms = if (ignore_case) ascii.caseVariants(ch) else [2]u8{ ch, ch };
+                if (forms[0] < lo_b) lo_b = forms[0];
+                if (forms[1] < lo_b) lo_b = forms[1];
+            }
+            res.range_base[k] = lo_b;
+            for (slices, 0..) |s, id| {
+                const bit: u8 = @as(u8, 1) << @intCast(id);
+                const ch = s[best_off + k];
+                const forms = if (ignore_case) ascii.caseVariants(ch) else [2]u8{ ch, ch };
+                res.lo_lut[k][forms[0] & 0x0F] |= bit;
+                res.hi_lut[k][forms[0] >> 4] |= bit;
+                if (best_range16) res.range_lut[k][forms[0] - lo_b] |= bit;
+                if (forms[1] != forms[0]) {
+                    res.lo_lut[k][forms[1] & 0x0F] |= bit;
+                    res.hi_lut[k][forms[1] >> 4] |= bit;
+                    if (best_range16) res.range_lut[k][forms[1] - lo_b] |= bit;
+                }
+            }
+        }
+
+        for (slices, 0..) |s, id| {
+            res.pat_len[id] = @intCast(s.len);
+            @memcpy(res.pat_bytes[id][0..s.len], s);
+            if (ignore_case) {
+                for (s, 0..) |b, j| {
+                    const forms = ascii.caseVariants(b);
+                    if (forms[0] != forms[1]) {
+                        res.pat_lower[id][j] = forms[0];
+                        res.pat_mask[id][j] = 0x20;
+                    } else {
+                        res.pat_lower[id][j] = b;
+                        res.pat_mask[id][j] = 0x00;
+                    }
+                }
+            }
+        }
+
+        return res;
+    }
+
+    inline fn neonTbl(table_v: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
+        return asm (
+            \\ tbl %[out].16b, {%[table].16b}, %[idx].16b
+            : [out] "=w" (-> @Vector(16, u8)),
+            : [table] "w" (table_v),
+              [idx] "w" (idx),
+        );
+    }
+
+    pub inline fn confirmPrefix(self: *const AltSmallPrefilter, haystack: []const u8, pat_start: usize, id: usize) bool {
+        const plen: usize = self.pat_len[id];
+        if (pat_start + plen > haystack.len) return false;
+        const win = haystack[pat_start..][0..plen];
+        if (!self.ignore_case) {
+            const p = &self.pat_bytes[id];
+            if (plen >= 16) {
+                if (plen <= 32) {
+                    const V16 = @Vector(16, u8);
+                    const a0: V16 = p[0..16].*;
+                    const b0: V16 = win[0..16].*;
+                    const a1: V16 = p[plen - 16 ..][0..16].*;
+                    const b1: V16 = win[plen - 16 ..][0..16].*;
+                    return @reduce(.Or, (a0 ^ b0) | (a1 ^ b1)) == 0;
+                }
+                return std.mem.eql(u8, p[0..plen], win);
+            }
+            if (plen >= 8) {
+                const a0: u64 = @bitCast(p[0..8].*);
+                const b0: u64 = @bitCast(win[0..8].*);
+                const a1: u64 = @bitCast(p[plen - 8 ..][0..8].*);
+                const b1: u64 = @bitCast(win[plen - 8 ..][0..8].*);
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            if (plen >= 4) {
+                const a0: u32 = @bitCast(p[0..4].*);
+                const b0: u32 = @bitCast(win[0..4].*);
+                const a1: u32 = @bitCast(p[plen - 4 ..][0..4].*);
+                const b1: u32 = @bitCast(win[plen - 4 ..][0..4].*);
+                return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            }
+            const a0: u16 = @bitCast(p[0..2].*);
+            const b0: u16 = @bitCast(win[0..2].*);
+            const a1: u16 = @bitCast(p[plen - 2 ..][0..2].*);
+            const b1: u16 = @bitCast(win[plen - 2 ..][0..2].*);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        const lower = &self.pat_lower[id];
+        const mask = &self.pat_mask[id];
+        if (plen >= 16) {
+            if (plen <= 32) {
+                const V16 = @Vector(16, u8);
+                const w0: V16 = win[0..16].*;
+                const m0: V16 = mask[0..16].*;
+                const l0: V16 = lower[0..16].*;
+                const w1: V16 = win[plen - 16 ..][0..16].*;
+                const m1: V16 = mask[plen - 16 ..][0..16].*;
+                const l1: V16 = lower[plen - 16 ..][0..16].*;
+                return @reduce(.Or, ((w0 | m0) ^ l0) | ((w1 | m1) ^ l1)) == 0;
+            }
+            return std.ascii.eqlIgnoreCase(self.pat_bytes[id][0..plen], win);
+        }
+        if (plen >= 8) {
+            const w0: u64 = @bitCast(win[0..8].*);
+            const m0: u64 = @bitCast(mask[0..8].*);
+            const l0: u64 = @bitCast(lower[0..8].*);
+            const w1: u64 = @bitCast(win[plen - 8 ..][0..8].*);
+            const m1: u64 = @bitCast(mask[plen - 8 ..][0..8].*);
+            const l1: u64 = @bitCast(lower[plen - 8 ..][0..8].*);
+            return (((w0 | m0) ^ l0) | ((w1 | m1) ^ l1)) == 0;
+        }
+        if (plen >= 4) {
+            const w0: u32 = @bitCast(win[0..4].*);
+            const m0: u32 = @bitCast(mask[0..4].*);
+            const l0: u32 = @bitCast(lower[0..4].*);
+            const w1: u32 = @bitCast(win[plen - 4 ..][0..4].*);
+            const m1: u32 = @bitCast(mask[plen - 4 ..][0..4].*);
+            const l1: u32 = @bitCast(lower[plen - 4 ..][0..4].*);
+            return (((w0 | m0) ^ l0) | ((w1 | m1) ^ l1)) == 0;
+        }
+        const w0: u16 = @bitCast(win[0..2].*);
+        const m0: u16 = @bitCast(mask[0..2].*);
+        const l0: u16 = @bitCast(lower[0..2].*);
+        const w1: u16 = @bitCast(win[plen - 2 ..][0..2].*);
+        const m1: u16 = @bitCast(mask[plen - 2 ..][0..2].*);
+        const l1: u16 = @bitCast(lower[plen - 2 ..][0..2].*);
+        return (((w0 | m0) ^ l0) | ((w1 | m1) ^ l1)) == 0;
+    }
+
+    pub const BlockHit = union(enum) {
+        none,
+        match: matcher.Match,
+        nul,
+    };
+
+    inline fn verifyBlock(
+        self: *const AltSmallPrefilter,
+        haystack: []const u8,
+        block_at: usize,
+        max_at: usize,
+        cand_vec: @Vector(16, u8),
+        zero_vec: @Vector(16, u8),
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+        verifier: anytype,
+    ) BlockHit {
+        const off: usize = self.common_off;
+        const halves: [2]u64 = @bitCast(cand_vec);
+        if ((halves[0] | halves[1]) != 0) {
+            inline for (0..2) |half_idx| {
+                var word: u64 = halves[half_idx];
+                while (word != 0) {
+                    const lane: usize = @as(usize, @ctz(word)) >> 3;
+                    const cand_mask: u8 = @truncate(word >> @intCast(lane * 8));
+                    word &= ~(@as(u64, 0xFF) << @intCast(lane * 8));
+                    const at = block_at + half_idx * 8 + lane;
+                    if (at > max_at) break;
+                    const pat_start = at - off;
+                    var bits: u8 = cand_mask;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const id: usize = @ctz(bits);
+                        if (!self.confirmPrefix(haystack, pat_start, id)) continue;
+                        const pat_end = pat_start + self.pat_len[id];
+                        if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
+                            if (watch_nul) {
+                                const zh: [2]u64 = @bitCast(zero_vec);
+                                if ((zh[0] | zh[1]) != 0) {
+                                    @branchHint(.cold);
+                                    const zrel: usize = if (zh[0] != 0)
+                                        @as(usize, @ctz(zh[0])) >> 3
+                                    else
+                                        8 + (@as(usize, @ctz(zh[1])) >> 3);
+                                    const zpos = block_at + zrel;
+                                    if (zpos < match_end) {
+                                        nul_out.* = zpos;
+                                        return .nul;
+                                    }
+                                }
+                                if (match_end > block_at + 16) {
+                                    if (memchr.find(16, haystack[0..match_end], block_at + 16, 0)) |z| {
+                                        nul_out.* = z;
+                                        return .nul;
+                                    }
+                                }
+                            }
+                            return .{ .match = .{ .start = pat_start, .end = match_end, .pattern_id = null } };
+                        }
+                    }
+                }
+            }
+        }
+        if (watch_nul) {
+            const zh: [2]u64 = @bitCast(zero_vec);
+            if ((zh[0] | zh[1]) != 0) {
+                @branchHint(.cold);
+                const zrel: usize = if (zh[0] != 0)
+                    @as(usize, @ctz(zh[0])) >> 3
+                else
+                    8 + (@as(usize, @ctz(zh[1])) >> 3);
+                nul_out.* = block_at + zrel;
+                return .nul;
+            }
+        }
+        return .none;
+    }
+
+    pub fn findVerified(
+        self: *const AltSmallPrefilter,
+        haystack: []const u8,
+        start: usize,
+        comptime watch_nul: bool,
+        nul_out: *?usize,
+        verifier: anytype,
+    ) ?matcher.Match {
+        if (comptime !has_neon_tbl) unreachable;
+        const min_len: usize = self.min_len;
+        if (start > haystack.len or min_len > haystack.len - start) {
+            if (watch_nul and start < haystack.len) {
+                if (memchr.find(16, haystack, start, 0)) |z| nul_out.* = z;
+            }
+            return null;
+        }
+        if (self.all_range16) {
+            return self.findLoop(true, watch_nul, haystack, start, nul_out, verifier);
+        }
+        return self.findLoop(false, watch_nul, haystack, start, nul_out, verifier);
+    }
+
+    fn findLoop(
+        self: *const AltSmallPrefilter,
+        comptime use_range16: bool,
+        comptime watch_nul: bool,
+        haystack: []const u8,
+        start: usize,
+        nul_out: *?usize,
+        verifier: anytype,
+    ) ?matcher.Match {
+        const V = @Vector(16, u8);
+        const zero: V = @splat(0);
+        const ff: V = @splat(0xFF);
+        const low_mask: V = @splat(0x0F);
+
+        const off: usize = self.common_off;
+        const min_tail: usize = @as(usize, self.min_len) - off;
+        const max_at: usize = haystack.len - min_tail;
+
+        if (watch_nul and off > 0) {
+            const p_end = @min(haystack.len, start + off);
+            if (memchr.find(16, haystack[0..p_end], start, 0)) |z| {
+                nul_out.* = z;
+                return null;
+            }
+        }
+
+        const r_t0: V = self.range_lut[0];
+        const r_t1: V = self.range_lut[1];
+        const r_t2: V = self.range_lut[2];
+        const r_b0: V = @splat(self.range_base[0]);
+        const r_b1: V = @splat(self.range_base[1]);
+        const r_b2: V = @splat(self.range_base[2]);
+
+        const lo0: V = self.lo_lut[0];
+        const hi0: V = self.hi_lut[0];
+        const lo1: V = self.lo_lut[1];
+        const hi1: V = self.hi_lut[1];
+        const lo2: V = self.lo_lut[2];
+        const hi2: V = self.hi_lut[2];
+
+        var at: usize = start + off;
+
+        // 1-vector (16B) initial probe so dense hits resolve without loading 80 bytes.
+        if (at <= max_at and at + 18 <= haystack.len) {
+            const v0: V = haystack[at..][0..16].*;
+            const v1: V = haystack[at + 1 ..][0..16].*;
+            const v2: V = haystack[at + 2 ..][0..16].*;
+            const c0: V = if (comptime use_range16)
+                neonTbl(r_t0, v0 -% r_b0) & neonTbl(r_t1, v1 -% r_b1) & neonTbl(r_t2, v2 -% r_b2)
+            else
+                (neonTbl(lo0, v0 & low_mask) & neonTbl(hi0, v0 >> @splat(4))) &
+                    (neonTbl(lo1, v1 & low_mask) & neonTbl(hi1, v1 >> @splat(4))) &
+                    (neonTbl(lo2, v2 & low_mask) & neonTbl(hi2, v2 >> @splat(4)));
+            const z0: V = if (watch_nul) @select(u8, v0 == zero, ff, zero) else zero;
+            const any_h: [2]u64 = @bitCast(if (watch_nul) (c0 | z0) else c0);
+            if ((any_h[0] | any_h[1]) != 0) {
+                switch (self.verifyBlock(haystack, at, max_at, c0, z0, watch_nul, nul_out, verifier)) {
+                    .match => |m| return m,
+                    .nul => return null,
+                    .none => {},
+                }
+            }
+            at += 16;
+        }
+
+        // 4x unrolled 64B loop using 1 load per 16B + `mergeShift` alignment across vector boundaries.
+        if (at <= max_at and at + 80 <= haystack.len) {
+            const v_init: V = haystack[at..][0..16].*;
+            var m0_0: V = undefined;
+            var m1_0: V = undefined;
+            var m2_0: V = undefined;
+            if (comptime use_range16) {
+                m0_0 = neonTbl(r_t0, v_init -% r_b0);
+                m1_0 = neonTbl(r_t1, v_init -% r_b1);
+                m2_0 = neonTbl(r_t2, v_init -% r_b2);
+            } else {
+                const l = v_init & low_mask;
+                const h = v_init >> @splat(4);
+                m0_0 = neonTbl(lo0, l) & neonTbl(hi0, h);
+                m1_0 = neonTbl(lo1, l) & neonTbl(hi1, h);
+                m2_0 = neonTbl(lo2, l) & neonTbl(hi2, h);
+            }
+            var z0: V = if (watch_nul) @select(u8, v_init == zero, ff, zero) else zero;
+
+            while (at <= max_at and at + 80 <= haystack.len) {
+                const v1: V = haystack[at + 16 ..][0..16].*;
+                const v2: V = haystack[at + 32 ..][0..16].*;
+                const v3: V = haystack[at + 48 ..][0..16].*;
+                const v4: V = haystack[at + 64 ..][0..16].*;
+
+                var m0_1: V = undefined;
+                var m1_1: V = undefined;
+                var m2_1: V = undefined;
+                var m0_2: V = undefined;
+                var m1_2: V = undefined;
+                var m2_2: V = undefined;
+                var m0_3: V = undefined;
+                var m1_3: V = undefined;
+                var m2_3: V = undefined;
+                var m0_4: V = undefined;
+                var m1_4: V = undefined;
+                var m2_4: V = undefined;
+
+                if (comptime use_range16) {
+                    m0_1 = neonTbl(r_t0, v1 -% r_b0);
+                    m1_1 = neonTbl(r_t1, v1 -% r_b1);
+                    m2_1 = neonTbl(r_t2, v1 -% r_b2);
+
+                    m0_2 = neonTbl(r_t0, v2 -% r_b0);
+                    m1_2 = neonTbl(r_t1, v2 -% r_b1);
+                    m2_2 = neonTbl(r_t2, v2 -% r_b2);
+
+                    m0_3 = neonTbl(r_t0, v3 -% r_b0);
+                    m1_3 = neonTbl(r_t1, v3 -% r_b1);
+                    m2_3 = neonTbl(r_t2, v3 -% r_b2);
+
+                    m0_4 = neonTbl(r_t0, v4 -% r_b0);
+                    m1_4 = neonTbl(r_t1, v4 -% r_b1);
+                    m2_4 = neonTbl(r_t2, v4 -% r_b2);
+                } else {
+                    const l1 = v1 & low_mask;
+                    const h1 = v1 >> @splat(4);
+                    m0_1 = neonTbl(lo0, l1) & neonTbl(hi0, h1);
+                    m1_1 = neonTbl(lo1, l1) & neonTbl(hi1, h1);
+                    m2_1 = neonTbl(lo2, l1) & neonTbl(hi2, h1);
+
+                    const l2 = v2 & low_mask;
+                    const h2 = v2 >> @splat(4);
+                    m0_2 = neonTbl(lo0, l2) & neonTbl(hi0, h2);
+                    m1_2 = neonTbl(lo1, l2) & neonTbl(hi1, h2);
+                    m2_2 = neonTbl(lo2, l2) & neonTbl(hi2, h2);
+
+                    const l3 = v3 & low_mask;
+                    const h3 = v3 >> @splat(4);
+                    m0_3 = neonTbl(lo0, l3) & neonTbl(hi0, h3);
+                    m1_3 = neonTbl(lo1, l3) & neonTbl(hi1, h3);
+                    m2_3 = neonTbl(lo2, l3) & neonTbl(hi2, h3);
+
+                    const l4 = v4 & low_mask;
+                    const h4 = v4 >> @splat(4);
+                    m0_4 = neonTbl(lo0, l4) & neonTbl(hi0, h4);
+                    m1_4 = neonTbl(lo1, l4) & neonTbl(hi1, h4);
+                    m2_4 = neonTbl(lo2, l4) & neonTbl(hi2, h4);
+                }
+
+                const c0 = m0_0 & std.simd.mergeShift(m1_0, m1_1, 1) & std.simd.mergeShift(m2_0, m2_1, 2);
+                const c1 = m0_1 & std.simd.mergeShift(m1_1, m1_2, 1) & std.simd.mergeShift(m2_1, m2_2, 2);
+                const c2 = m0_2 & std.simd.mergeShift(m1_2, m1_3, 1) & std.simd.mergeShift(m2_2, m2_3, 2);
+                const c3 = m0_3 & std.simd.mergeShift(m1_3, m1_4, 1) & std.simd.mergeShift(m2_3, m2_4, 2);
+
+                const z1: V = if (watch_nul) @select(u8, v1 == zero, ff, zero) else zero;
+                const z2: V = if (watch_nul) @select(u8, v2 == zero, ff, zero) else zero;
+                const z3: V = if (watch_nul) @select(u8, v3 == zero, ff, zero) else zero;
+                const z4: V = if (watch_nul) @select(u8, v4 == zero, ff, zero) else zero;
+
+                const any_c = (c0 | c1) | (c2 | c3);
+                const any_all = if (watch_nul) (any_c | ((z0 | z1) | (z2 | z3))) else any_c;
+                const any_h: [2]u64 = @bitCast(any_all);
+                if ((any_h[0] | any_h[1]) != 0) {
+                    @branchHint(.unlikely);
+                    const cs = [4]V{ c0, c1, c2, c3 };
+                    const zs = [4]V{ z0, z1, z2, z3 };
+                    inline for (0..4) |k| {
+                        const kh: [2]u64 = @bitCast(if (watch_nul) (cs[k] | zs[k]) else cs[k]);
+                        if ((kh[0] | kh[1]) != 0) {
+                            switch (self.verifyBlock(haystack, at + k * 16, max_at, cs[k], zs[k], watch_nul, nul_out, verifier)) {
+                                .match => |m| return m,
+                                .nul => return null,
+                                .none => {},
+                            }
+                        }
+                    }
+                }
+
+                m0_0 = m0_4;
+                m1_0 = m1_4;
+                m2_0 = m2_4;
+                z0 = z4;
+                at += 64;
+            }
+        }
+
+        // Remaining 16B vector blocks
+        while (at <= max_at and at + 18 <= haystack.len) {
+            const v0: V = haystack[at..][0..16].*;
+            const v1: V = haystack[at + 1 ..][0..16].*;
+            const v2: V = haystack[at + 2 ..][0..16].*;
+            const c0: V = if (comptime use_range16)
+                neonTbl(r_t0, v0 -% r_b0) & neonTbl(r_t1, v1 -% r_b1) & neonTbl(r_t2, v2 -% r_b2)
+            else
+                (neonTbl(lo0, v0 & low_mask) & neonTbl(hi0, v0 >> @splat(4))) &
+                    (neonTbl(lo1, v1 & low_mask) & neonTbl(hi1, v1 >> @splat(4))) &
+                    (neonTbl(lo2, v2 & low_mask) & neonTbl(hi2, v2 >> @splat(4)));
+            const z0: V = if (watch_nul) @select(u8, v0 == zero, ff, zero) else zero;
+            const any_h: [2]u64 = @bitCast(if (watch_nul) (c0 | z0) else c0);
+            if ((any_h[0] | any_h[1]) != 0) {
+                @branchHint(.unlikely);
+                switch (self.verifyBlock(haystack, at, max_at, c0, z0, watch_nul, nul_out, verifier)) {
+                    .match => |m| return m,
+                    .nul => return null,
+                    .none => {},
+                }
+            }
+            at += 16;
+        }
+
+        // Scalar tail
+        while (at <= max_at) : (at += 1) {
+            const b0 = haystack[at];
+            if (watch_nul and b0 == 0) {
+                nul_out.* = at;
+                return null;
+            }
+            const b1 = haystack[at + 1];
+            const b2 = haystack[at + 2];
+            const m0 = self.lo_lut[0][b0 & 0x0F] & self.hi_lut[0][b0 >> 4];
+            const m1 = self.lo_lut[1][b1 & 0x0F] & self.hi_lut[1][b1 >> 4];
+            const m2 = self.lo_lut[2][b2 & 0x0F] & self.hi_lut[2][b2 >> 4];
+            var bits: u8 = m0 & m1 & m2;
+            if (bits == 0) continue;
+            const pat_start = at - off;
+            while (bits != 0) : (bits &= bits - 1) {
+                const id: usize = @ctz(bits);
+                if (!self.confirmPrefix(haystack, pat_start, id)) continue;
+                const pat_end = pat_start + self.pat_len[id];
+                if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
+                    if (watch_nul) {
+                        const check_from = @min(haystack.len, at);
+                        const check_end = @min(haystack.len, match_end);
+                        if (check_from < check_end) {
+                            if (memchr.find(16, haystack[0..check_end], check_from, 0)) |z| {
+                                nul_out.* = z;
+                                return null;
+                            }
+                        }
+                    }
+                    return .{ .start = pat_start, .end = match_end, .pattern_id = null };
+                }
+            }
+        }
+
+        if (watch_nul and at < haystack.len) {
+            if (memchr.find(16, haystack, at, 0)) |z| nul_out.* = z;
+        }
+        return null;
+    }
+};
 
 pub fn extractLiterals(self: anytype, pattern: []const u8, options: inst_mod.RegexOptions) !void {
     if (self.saw_extended) return;
@@ -633,6 +1219,9 @@ pub fn tryExtractAltLiterals(self: anytype, pattern: []const u8, find_opts: matc
                 } else |_| {}
             }
         }
+        if (self.alt_lcp_finder == null and (!self.ignore_case or !self.unicode_case)) {
+            self.alt_small_prefilter = AltSmallPrefilter.tryInit(owned_slices, self.ignore_case);
+        }
     } else |_| {
         for (owned_slices) |s| self.allocator.free(s);
         self.allocator.free(owned_slices);
@@ -951,6 +1540,9 @@ pub fn tryExtractLeadingAltPrefixes(self: anytype, pattern: []const u8, find_opt
         self.alt_prefilter = m;
         self.alt_is_exact = false;
         self.alt_is_prefix = true;
+        if (!self.ignore_case or !self.unicode_case) {
+            self.alt_small_prefilter = AltSmallPrefilter.tryInit(owned_slices, self.ignore_case);
+        }
     } else |_| {
         for (owned_slices) |s| self.allocator.free(s);
         self.allocator.free(owned_slices);

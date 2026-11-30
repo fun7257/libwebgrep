@@ -184,6 +184,8 @@ pub const Regex = struct {
     /// Optional longest-common-prefix `Finder` across all alternation branches (e.g., `ALT_TOKEN_` for 32 branches).
     alt_lcp_bytes: []u8 = &.{},
     alt_lcp_finder: ?Finder = null,
+    /// Optional specialized 3-byte NEON `tbl` prefilter for 2..8 alternation branches without LCP.
+    alt_small_prefilter: ?prefilter_mod.AltSmallPrefilter = null,
     alt_max_branch_len: usize = 0,
     /// Pre-determinized anchored DFA if full ahead-of-time determinization succeeded.
     precomputed_dfa: ?*HeapDfa = null,
@@ -453,6 +455,30 @@ pub const Regex = struct {
                                 self.alt_dfa_prefix_len[id] = @intCast(lit.len);
                             }
                         }
+                        if (self.alt_small_prefilter) |*asp| {
+                            if (self.dfa_all_matches_terminal and heap_dfa.stops_on_crlf) {
+                                var all_ok = true;
+                                for (0..asp.count) |id| {
+                                    if (self.alt_dfa_prefix_len[id] != asp.pat_len[id]) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    if (computeUniformTerminalChain(heap_dfa, self.alt_dfa_prefix_state[id])) |ch| {
+                                        if (self.multiline and @as(usize, asp.pat_len[id]) + @as(usize, ch.len) > self.max_multiline_window) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        asp.chain_len[id] = ch.len;
+                                        asp.chain_lo[id] = ch.lo;
+                                        asp.chain_span[id] = ch.span;
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                asp.has_uniform_chains = all_ok;
+                            }
+                        }
                     }
                 } else {
                     allocator.destroy(heap_dfa);
@@ -675,6 +701,15 @@ pub const Regex = struct {
                 return hit.end;
             }
         }
+        if (comptime prefilter_mod.has_neon_tbl) {
+            if (self.alt_small_prefilter) |*asp| {
+                if (self.alt_is_prefix and !self.alt_is_exact and self.precomputed_dfa != null) {
+                    var unused_nul: ?usize = null;
+                    const m = self.findAltSmall(asp, haystack, start, mode, null, null, false, &unused_nul) orelse return null;
+                    return m.end;
+                }
+            }
+        }
         if (self.unanchored_dfa) |udfa| {
             if (mode == .earliest and !self.multiline and udfa.has_exact_match) {
                 const steps: ?*usize = if (comptime builtin.is_test) @constCast(&self.steps) else null;
@@ -705,6 +740,14 @@ pub const Regex = struct {
     pub fn findEndWatched(self: *const Regex, haystack: []const u8, start: usize, mode: MatchMode, nul: *?usize) ?usize {
         if (start > haystack.len) return null;
         if (!self.anchored_start) {
+            if (comptime prefilter_mod.has_neon_tbl) {
+                if (self.alt_small_prefilter) |*asp| {
+                    if (self.alt_is_prefix and !self.alt_is_exact and self.precomputed_dfa != null) {
+                        const m = self.findAltSmall(asp, haystack, start, .earliest, null, null, true, nul) orelse return null;
+                        return m.end;
+                    }
+                }
+            }
             if (self.unanchored_dfa) |udfa| {
                 if (mode == .earliest and !self.multiline and udfa.has_exact_match) {
                     const steps: ?*usize = if (comptime builtin.is_test) @constCast(&self.steps) else null;
@@ -1142,6 +1185,19 @@ pub const Regex = struct {
                     }
                     return null;
                 }
+                if (comptime prefilter_mod.has_neon_tbl) {
+                    if (self.alt_small_prefilter) |*asp| {
+                        if (mode == .leftmost_first or asp.min_len == asp.max_len) {
+                            var unused_nul: ?usize = null;
+                            const ExactVerifier = struct {
+                                pub inline fn verify(_: @This(), _: []const u8, _: usize, pat_end: usize, _: usize) ?usize {
+                                    return pat_end;
+                                }
+                            };
+                            return asp.findVerified(haystack, start, false, &unused_nul, ExactVerifier{});
+                        }
+                    }
+                }
                 if (ap.find(haystack, start, mode)) |m| {
                     return Match{ .start = m.start, .end = m.end, .pattern_id = null };
                 }
@@ -1152,6 +1208,12 @@ pub const Regex = struct {
             var cached_win_end: usize = std.math.maxInt(usize);
             if (self.alt_is_prefix) {
                 if (self.precomputed_dfa) |dfa| {
+                    if (comptime prefilter_mod.has_neon_tbl) {
+                        if (self.alt_small_prefilter) |*asp| {
+                            var unused_nul: ?usize = null;
+                            return self.findAltSmall(asp, haystack, pos, mode, steps, scratch, false, &unused_nul);
+                        }
+                    }
                     if (dfa.stops_on_crlf) {
                         var verifier = AltDfaVerifier(true, false, false){
                             .regex = self,
@@ -1245,6 +1307,173 @@ pub const Regex = struct {
         }
         var stack_dfa = StackDfa.init();
         return self.runWithDfaGeneric(StackDfa, &stack_dfa, haystack, start, limit, mode, steps, scratch);
+    }
+
+    const UniformChain = struct {
+        len: u8,
+        lo: u8,
+        span: u8,
+    };
+
+    /// Follows a single-target uniform contiguous byte-range chain from `start_s` to a terminal
+    /// accepting state in `dfa` (independent of BFS state ID ordering).
+    fn computeUniformTerminalChain(dfa: *const HeapDfa, start_s: u16) ?UniformChain {
+        if (start_s == dfa_mod.dead_state or dfa.is_match[start_s]) return null;
+        var cur: u16 = start_s;
+        var steps: u8 = 0;
+        var chain_lo: u8 = 0;
+        var chain_span: u8 = 0xFF;
+
+        while (steps < 32) {
+            if (dfa.is_match[cur]) {
+                if (steps > 0 and dfa.is_terminal[cur]) {
+                    return .{ .len = steps, .lo = chain_lo, .span = chain_span };
+                }
+                return null;
+            }
+            var target: u16 = dfa_mod.dead_state;
+            var lo: ?u8 = null;
+            var hi: u8 = 0;
+            var count: usize = 0;
+            for (dfa.trans[cur], 0..) |t, b_idx| {
+                if (t == dfa_mod.dead_state) continue;
+                if (t == dfa_mod.unknown_transition or t == dfa_mod.bailout_transition) return null;
+                if (target == dfa_mod.dead_state) {
+                    target = t;
+                } else if (t != target) {
+                    return null;
+                }
+                const byte: u8 = @intCast(b_idx);
+                if (lo == null) lo = byte;
+                hi = byte;
+                count += 1;
+            }
+            if (target == dfa_mod.dead_state or lo == null) return null;
+            const span_usize: usize = @as(usize, hi) - @as(usize, lo.?);
+            if (span_usize + 1 != count or span_usize >= 128) return null;
+            const span_u8: u8 = @intCast(span_usize);
+            if (steps == 0) {
+                chain_lo = lo.?;
+                chain_span = span_u8;
+            } else if (lo.? != chain_lo or span_u8 != chain_span) {
+                return null;
+            }
+            if (target == cur) return null;
+            cur = target;
+            steps += 1;
+        }
+        if (dfa.is_match[cur] and dfa.is_terminal[cur]) {
+            return .{ .len = steps, .lo = chain_lo, .span = chain_span };
+        }
+        return null;
+    }
+
+    fn SmallAltDfaVerifier(comptime stops_on_crlf: bool) type {
+        return struct {
+            regex: *const Regex,
+            dfa: *const HeapDfa,
+            mode: MatchMode,
+            steps: ?*usize,
+            scratch: ?*RegexScratch,
+            cached_win_start: usize = std.math.maxInt(usize),
+            cached_win_end: usize = std.math.maxInt(usize),
+
+            pub inline fn verify(self: *@This(), haystack: []const u8, pat_start: usize, pat_end: usize, pat_id: usize) ?usize {
+                const can_skip = pat_id < 32 and self.regex.alt_dfa_prefix_len[pat_id] != 0 and (pat_end - pat_start) == self.regex.alt_dfa_prefix_len[pat_id];
+                const s0: u16 = if (can_skip) self.regex.alt_dfa_prefix_state[pat_id] else dfa_mod.start_state;
+                const p0: usize = if (can_skip) self.regex.alt_dfa_prefix_len[pat_id] else 0;
+                if (comptime stops_on_crlf) {
+                    if (self.dfa.matchPrefixDeterminized(haystack[pat_start..], s0, p0, true)) |match_len| {
+                        if (self.regex.dfa_all_matches_terminal and (!self.regex.multiline or match_len <= self.regex.max_multiline_window)) {
+                            return pat_start + match_len;
+                        }
+                        const win_end = if (!self.regex.multiline and self.cached_win_end != std.math.maxInt(usize) and
+                            pat_start >= self.cached_win_start and pat_start <= self.cached_win_end)
+                            self.cached_win_end
+                        else blk: {
+                            const w = self.regex.windowLimit(haystack, pat_start);
+                            self.cached_win_start = pat_start;
+                            self.cached_win_end = w;
+                            break :blk w;
+                        };
+                        if (self.regex.runRangeAllowed(haystack, pat_start, pat_start, win_end, self.mode, AllowAny{}, self.steps, self.scratch)) |m| {
+                            return m.end;
+                        }
+                    }
+                } else {
+                    const win_end = if (!self.regex.multiline and self.cached_win_end != std.math.maxInt(usize) and
+                        pat_start >= self.cached_win_start and pat_start <= self.cached_win_end)
+                        self.cached_win_end
+                    else blk: {
+                        const w = self.regex.windowLimit(haystack, pat_start);
+                        self.cached_win_start = pat_start;
+                        self.cached_win_end = w;
+                        break :blk w;
+                    };
+                    if (self.dfa.matchPrefixDeterminized(haystack[pat_start..win_end], s0, p0, true)) |match_len| {
+                        if (self.regex.dfa_all_matches_terminal) {
+                            return pat_start + match_len;
+                        }
+                        if (self.regex.runRangeAllowed(haystack, pat_start, pat_start, win_end, self.mode, AllowAny{}, self.steps, self.scratch)) |m| {
+                            return m.end;
+                        }
+                    }
+                }
+                return null;
+            }
+        };
+    }
+
+    const UniformChainVerifier = struct {
+        asp: *const prefilter_mod.AltSmallPrefilter,
+
+        pub inline fn verify(self: @This(), haystack: []const u8, _: usize, pat_end: usize, pat_id: usize) ?usize {
+            const clen: usize = self.asp.chain_len[pat_id];
+            if (pat_end + clen > haystack.len) return null;
+            const lo = self.asp.chain_lo[pat_id];
+            const sp = self.asp.chain_span[pat_id];
+            const tail = haystack[pat_end..][0..clen];
+            for (tail) |ch| {
+                if ((ch -% lo) > sp) return null;
+            }
+            return pat_end + clen;
+        }
+    };
+
+    fn findAltSmall(
+        self: *const Regex,
+        asp: *const prefilter_mod.AltSmallPrefilter,
+        haystack: []const u8,
+        start: usize,
+        mode: MatchMode,
+        steps: ?*usize,
+        scratch: ?*RegexScratch,
+        comptime watch_nul: bool,
+        nul: *?usize,
+    ) ?Match {
+        if (comptime !prefilter_mod.has_neon_tbl) unreachable;
+        if (asp.has_uniform_chains) {
+            return asp.findVerified(haystack, start, watch_nul, nul, UniformChainVerifier{ .asp = asp });
+        }
+        const dfa = self.precomputed_dfa.?;
+        if (dfa.stops_on_crlf) {
+            var verifier = SmallAltDfaVerifier(true){
+                .regex = self,
+                .dfa = dfa,
+                .mode = mode,
+                .steps = steps,
+                .scratch = scratch,
+            };
+            return asp.findVerified(haystack, start, watch_nul, nul, &verifier);
+        }
+        var verifier = SmallAltDfaVerifier(false){
+            .regex = self,
+            .dfa = dfa,
+            .mode = mode,
+            .steps = steps,
+            .scratch = scratch,
+        };
+        return asp.findVerified(haystack, start, watch_nul, nul, &verifier);
     }
 
     fn AltDfaVerifier(comptime stops_on_crlf: bool, comptime watch_abort: bool, comptime bounded_cand: bool) type {
@@ -3881,6 +4110,11 @@ pub const Regex = struct {
                 var cached_win_end: usize = std.math.maxInt(usize);
                 if (self.alt_is_prefix) {
                     if (self.precomputed_dfa) |dfa| {
+                        if (comptime prefilter_mod.has_neon_tbl) {
+                            if (self.alt_small_prefilter) |*asp| {
+                                return self.findAltSmall(asp, haystack, pos, .earliest, null, null, true, nul);
+                            }
+                        }
                         const is_teddy = ap.isTeddy();
                         const step = if (dfa.stops_on_crlf) blk: {
                             if (is_teddy) {

@@ -1880,3 +1880,96 @@ test "Regex >300-inst literal-less Tier B LazySetDfa (>=16 KiB, flush/bailout, A
         try std.testing.expectEqual(@as(?usize, thrash_nul), net2);
     }
 }
+
+test "UTF-8 byte-class exact UnanchoredDfa for Cyrillic, CJK, and mixed Unicode char classes" {
+    const alloc = std.testing.allocator;
+
+    // 1. U05 pattern: [А-Яа-я]{6,10} compiles to exact UTF-8 byte DFA with byte2 StartSkip {0xD0, 0xD1}
+    {
+        var re = try Regex.init(alloc, "[А-Яа-я]{6,10}", .{});
+        defer re.deinit();
+        var re_ref = try Regex.init(alloc, "[А-Яа-я]{6,10}", .{ .max_dfa_states = 0 });
+        defer re_ref.deinit();
+
+        try std.testing.expect(re.unanchored_dfa != null);
+        const udfa = re.unanchored_dfa.?;
+        try std.testing.expect(udfa.has_exact_match);
+        try std.testing.expect(udfa.use_u8);
+        try std.testing.expectEqual(dfa_mod.StartSkip{ .byte2 = .{ 0xD0, 0xD1 } }, udfa.start_skip);
+
+        const sample =
+            "2026-05-01 INFO service=search msg=系统运行正常 café naïve αβγδ\n" ++
+            "2026-05-01 WARN service=auth msg=Кириллица тест performancebenchmarking\n" ++
+            "2026-05-01 ERROR service=db msg=错误代码 E500 Σίγμα σίγμα localization\n" ++
+            "2026-05-01 INFO service=cache msg=性能基准测试 кириллица caféx café\n";
+
+        var pos: usize = 0;
+        var count: usize = 0;
+        while (pos < sample.len) {
+            const m = re.find(sample, pos, .leftmost_first);
+            const m_ref = re_ref.find(sample, pos, .leftmost_first);
+            try std.testing.expectEqual(m_ref, m);
+            const me = re.find(sample, pos, .earliest);
+            const me_ref = re_ref.find(sample, pos, .earliest);
+            try std.testing.expectEqual(me_ref, me);
+            const fend = re.findEnd(sample, pos, .earliest);
+            if (me_ref) |x| {
+                // findEnd stops at the earliest accepting byte (after 6 Cyrillic chars = 12 bytes)
+                try std.testing.expectEqual(@as(?usize, x.start + 12), fend);
+            } else {
+                try std.testing.expectEqual(@as(?usize, null), fend);
+            }
+            if (m) |hit| {
+                count += 1;
+                pos = hit.end;
+            } else break;
+        }
+        try std.testing.expectEqual(@as(usize, 2), count);
+
+        // Invalid UTF-8 sequences (overlong, bare continuation, surrogates, out-of-range D0 80 / D1 90) MUST NOT match
+        const bad = "\xD0\x80\xD0\x81\xD0\x82\xD0\x83\xD0\x84\xD0\x85\xD1\x90\xD1\x91\xD1\x92\xD1\x93\xD1\x94\xD1\x95\xFF\xFE\x80\x80\x80\x80\x80\x80";
+        try std.testing.expect(re.find(bad, 0, .earliest) == null);
+        try std.testing.expect(re.findEnd(bad, 0, .earliest) == null);
+
+        // NUL watching before and after match
+        var nbuf: [200]u8 = @splat(' ');
+        const word = "Кириллица";
+        @memcpy(nbuf[120..][0..word.len], word);
+        nbuf[50] = 0;
+        var nul: ?usize = null;
+        try std.testing.expect(re.findWatched(&nbuf, 0, &nul) == null);
+        try std.testing.expectEqual(@as(?usize, 50), nul);
+        nul = null;
+        try std.testing.expect(re.findEndWatched(&nbuf, 0, .earliest, &nul) == null);
+        try std.testing.expectEqual(@as(?usize, 50), nul);
+
+        nbuf[50] = ' ';
+        nbuf[150] = 0;
+        nul = null;
+        const mw = re.findWatched(&nbuf, 0, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(nul == null);
+        try std.testing.expectEqual(@as(usize, 120), mw.start);
+        nul = null;
+        const ew = re.findEndWatched(&nbuf, 0, .earliest, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(nul == null);
+        try std.testing.expectEqual(@as(usize, 120 + 12), ew);
+    }
+
+    // 2. Case-insensitive Cyrillic class (?i)[а-я]{6,10} and 3-byte CJK [一-龥]{3,5}
+    {
+        var re_ci = try Regex.init(alloc, "(?i)[а-я]{6,10}", .{});
+        defer re_ci.deinit();
+        try std.testing.expect(re_ci.unanchored_dfa != null);
+        try std.testing.expect(re_ci.unanchored_dfa.?.has_exact_match);
+        const m_ci = re_ci.find("abc Кириллица xyz", 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Кириллица", "abc Кириллица xyz"[m_ci.start..m_ci.end]);
+
+        var re_cjk = try Regex.init(alloc, "[一-龥]{3,5}", .{});
+        defer re_cjk.deinit();
+        try std.testing.expect(re_cjk.unanchored_dfa != null);
+        try std.testing.expect(re_cjk.unanchored_dfa.?.has_exact_match);
+        const hay_cjk = "prefix 系统运行正常 suffix";
+        const m_cjk = re_cjk.find(hay_cjk, 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("系统运行正", hay_cjk[m_cjk.start..m_cjk.end]);
+    }
+}

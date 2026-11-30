@@ -198,6 +198,216 @@ pub const Compiler = struct {
         return self.emitByteSeq(raw_bytes, self.ignore_case);
     }
 
+    const Utf8ByteRange = struct {
+        lo: u8,
+        hi: u8,
+    };
+
+    const Utf8Seq = struct {
+        len: u8,
+        bytes: [4]Utf8ByteRange,
+    };
+
+    /// Decomposes a sorted, merged list of valid Unicode scalar ranges into an equivalent set of
+    /// disjoint UTF-8 byte-range sequences (exact match, zero false positives, zero false negatives,
+    /// rejects surrogates and invalid UTF-8). Returns `null` if more than `out.len` sequences are needed.
+    fn compileUtf8Ranges(ranges: []const CodepointRange, out: []Utf8Seq) ?usize {
+        var count: usize = 0;
+        var stack: [64]CodepointRange = undefined;
+        var sp: usize = 0;
+
+        for (ranges) |raw_r| {
+            const r_lo = raw_r.start;
+            var r_hi = raw_r.end;
+            if (r_lo > r_hi or r_lo > 0x10FFFF) continue;
+            if (r_hi > 0x10FFFF) r_hi = 0x10FFFF;
+            if (sp >= stack.len) return null;
+            stack[sp] = .{ .start = r_lo, .end = r_hi };
+            sp += 1;
+
+            while (sp > 0) {
+                sp -= 1;
+                const cur = stack[sp];
+                const lo = cur.start;
+                const hi = cur.end;
+                if (lo > hi) continue;
+
+                // Exclude UTF-16 surrogate range U+D800..U+DFFF
+                if (lo <= 0xDFFF and hi >= 0xD800) {
+                    if (hi > 0xDFFF) {
+                        if (sp >= stack.len) return null;
+                        stack[sp] = .{ .start = 0xE000, .end = hi };
+                        sp += 1;
+                    }
+                    if (lo < 0xD800) {
+                        if (sp >= stack.len) return null;
+                        stack[sp] = .{ .start = lo, .end = 0xD7FF };
+                        sp += 1;
+                    }
+                    continue;
+                }
+
+                // Split across UTF-8 encoded byte-length boundaries (1 / 2 / 3 / 4 bytes)
+                if (lo <= 0x7F and hi > 0x7F) {
+                    if (sp + 2 > stack.len) return null;
+                    stack[sp] = .{ .start = 0x80, .end = hi };
+                    stack[sp + 1] = .{ .start = lo, .end = 0x7F };
+                    sp += 2;
+                    continue;
+                }
+                if (lo <= 0x7FF and hi > 0x7FF) {
+                    if (sp + 2 > stack.len) return null;
+                    stack[sp] = .{ .start = 0x800, .end = hi };
+                    stack[sp + 1] = .{ .start = lo, .end = 0x7FF };
+                    sp += 2;
+                    continue;
+                }
+                if (lo <= 0xFFFF and hi > 0xFFFF) {
+                    if (sp + 2 > stack.len) return null;
+                    stack[sp] = .{ .start = 0x10000, .end = hi };
+                    stack[sp + 1] = .{ .start = lo, .end = 0xFFFF };
+                    sp += 2;
+                    continue;
+                }
+
+                var a: [4]u8 = undefined;
+                var b: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(lo, &a) catch return null;
+                const nb = std.unicode.utf8Encode(hi, &b) catch return null;
+                if (n != nb) return null;
+
+                // Check whether [lo..hi] already forms a single Cartesian byte-range box:
+                // prefix a[0..d] == b[0..d], a[d] <= b[d], and all trailing bytes k > d cover 0x80..0xBF.
+                var d: usize = 0;
+                while (d < n and a[d] == b[d]) : (d += 1) {}
+                var is_single_box = true;
+                if (d + 1 < n) {
+                    for (d + 1 .. n) |k| {
+                        if (a[k] != 0x80 or b[k] != 0xBF) {
+                            is_single_box = false;
+                            break;
+                        }
+                    }
+                }
+                if (is_single_box) {
+                    if (count >= out.len) return null;
+                    var seq = Utf8Seq{
+                        .len = @intCast(n),
+                        .bytes = @splat(.{ .lo = 0, .hi = 0 }),
+                    };
+                    for (0..n) |k| {
+                        seq.bytes[k] = .{ .lo = a[k], .hi = b[k] };
+                    }
+                    out[count] = seq;
+                    count += 1;
+                    continue;
+                }
+
+                // Peel non-aligned lower/upper ends at 6-bit UTF-8 continuation boundaries
+                var did_split = false;
+                var k: usize = 1;
+                while (k < n) : (k += 1) {
+                    const shift: u5 = @intCast(6 * k);
+                    const mask: u21 = (@as(u21, 1) << shift) - 1;
+                    if ((lo & mask) != 0) {
+                        const mid = lo | mask;
+                        if (mid < hi) {
+                            if (sp + 2 > stack.len) return null;
+                            stack[sp] = .{ .start = mid + 1, .end = hi };
+                            stack[sp + 1] = .{ .start = lo, .end = mid };
+                            sp += 2;
+                            did_split = true;
+                            break;
+                        }
+                    }
+                    if ((hi & mask) != mask) {
+                        const aligned = hi & ~mask;
+                        if (aligned > lo) {
+                            const mid = aligned - 1;
+                            if (sp + 2 > stack.len) return null;
+                            stack[sp] = .{ .start = aligned, .end = hi };
+                            stack[sp + 1] = .{ .start = lo, .end = mid };
+                            sp += 2;
+                            did_split = true;
+                            break;
+                        }
+                    }
+                }
+                if (!did_split) return null;
+            }
+        }
+        return count;
+    }
+
+    fn emitUtf8ByteClass(
+        self: *Compiler,
+        ascii_set: ByteSet,
+        has_ascii_set: bool,
+        ranges: []const CodepointRange,
+    ) Error!?Frag {
+        var seqs: [24]Utf8Seq = undefined;
+        const seq_count = compileUtf8Ranges(ranges, &seqs) orelse return null;
+
+        var combined_ascii = if (has_ascii_set) ascii_set else ByteSet{};
+        var has_any_ascii = has_ascii_set and (combined_ascii.bits[0] != 0 or combined_ascii.bits[1] != 0 or combined_ascii.bits[2] != 0 or combined_ascii.bits[3] != 0);
+        var multibyte_count: usize = 0;
+        var est_insts: usize = 1; // shared end_jmp
+        for (seqs[0..seq_count]) |seq| {
+            if (seq.len == 1) {
+                combined_ascii.setRange(seq.bytes[0].lo, seq.bytes[0].hi, false);
+                has_any_ascii = true;
+            } else {
+                multibyte_count += 1;
+                est_insts += seq.len;
+            }
+        }
+        if (!self.multiline) combined_ascii.clear('\n');
+        has_any_ascii = combined_ascii.bits[0] != 0 or combined_ascii.bits[1] != 0 or combined_ascii.bits[2] != 0 or combined_ascii.bits[3] != 0;
+        const total_branches = multibyte_count + @as(usize, if (has_any_ascii) 1 else 0);
+        if (total_branches == 0) return null;
+        if (has_any_ascii) est_insts += 1;
+        if (total_branches > 1) est_insts += total_branches - 1;
+
+        // Keep compiled NFA compact so bounded repeats like [一-龥]{1,200} stay well under max_inst.
+        if (est_insts > 48 or self.insts.items.len + est_insts * 4 >= self.max_inst) return null;
+
+        const end_jmp = try self.emit(.{ .jmp = 0 });
+        var branch_starts: [25]u32 = undefined;
+        var n_branches: usize = 0;
+
+        if (has_any_ascii) {
+            const pc = try self.emit(.{ .class = .{ .set = combined_ascii, .out = end_jmp } });
+            branch_starts[n_branches] = pc;
+            n_branches += 1;
+        }
+
+        for (seqs[0..seq_count]) |seq| {
+            if (seq.len == 1) continue;
+            var next_out: u32 = end_jmp;
+            var idx: usize = seq.len;
+            while (idx > 0) {
+                idx -= 1;
+                const br = seq.bytes[idx];
+                if (br.lo == br.hi) {
+                    next_out = try self.emit(.{ .byte = .{ .b = br.lo, .ignore_case = false, .out = next_out } });
+                } else {
+                    var bs = ByteSet{};
+                    bs.setRange(br.lo, br.hi, false);
+                    next_out = try self.emit(.{ .class = .{ .set = bs, .out = next_out } });
+                }
+            }
+            branch_starts[n_branches] = next_out;
+            n_branches += 1;
+        }
+
+        var root_start = branch_starts[0];
+        var b_i: usize = 1;
+        while (b_i < n_branches) : (b_i += 1) {
+            root_start = try self.emit(.{ .split = .{ .out1 = root_start, .out2 = branch_starts[b_i] } });
+        }
+        return .{ .start = root_start, .end = end_jmp };
+    }
+
     fn emitUnicodeClassInst(
         self: *Compiler,
         range_idx: u32,
@@ -1220,6 +1430,7 @@ pub const Compiler = struct {
         var unicode_list = std.ArrayList(CodepointRange).empty;
         defer unicode_list.deinit(self.allocator);
         var has_unicode_ranges = false;
+        var all_folds_expanded = true;
 
         var first = true;
         while (self.pos < self.pattern.len) {
@@ -1239,6 +1450,12 @@ pub const Compiler = struct {
                 if (has_unicode_ranges) {
                     const owned_ranges = try sortAndMergeRanges(self.allocator, &unicode_list);
                     errdefer self.allocator.free(owned_ranges);
+                    if (!negated and (!(self.ignore_case and self.unicode_case) or all_folds_expanded)) {
+                        if (try self.emitUtf8ByteClass(set, has_byte_set, owned_ranges)) |exact_frag| {
+                            self.allocator.free(owned_ranges);
+                            return exact_frag;
+                        }
+                    }
                     const range_idx = try self.addUnicodeRangeList(owned_ranges, true);
                     return self.emitUnicodeClassInst(range_idx, negated, set, has_byte_set);
                 }
@@ -1303,6 +1520,7 @@ pub const Compiler = struct {
                 if (pneg) {
                     try unicode_list.append(self.allocator, .{ .start = 0x80, .end = 0x10FFFF });
                     has_unicode_ranges = true;
+                    all_folds_expanded = false;
                 }
                 self.pos = close_idx + 2;
                 if (self.pos + 1 < self.pattern.len and self.pattern[self.pos] == '-' and self.pattern[self.pos + 1] != ']') {
@@ -1356,6 +1574,7 @@ pub const Compiler = struct {
                         return self.fail(error.RegexSyntax, .invalid_char_range, sh_pos, "shorthand class cannot be range bound");
                     }
                     has_unicode_ranges = true;
+                    all_folds_expanded = false;
                     const is_neg = (esc_c == 'D' or esc_c == 'W' or esc_c == 'S');
                     switch (esc_c) {
                         'd', 'D' => {
@@ -1395,6 +1614,7 @@ pub const Compiler = struct {
                     return self.fail(error.RegexSyntax, .invalid_char_range, self.pos, "cannot use Unicode property as character range bound");
                 }
                 has_unicode_ranges = true;
+                all_folds_expanded = false;
                 if (parsed.negated) {
                     try appendComplementRanges(self.allocator, &unicode_list, parsed.ranges);
                 } else {
@@ -1439,12 +1659,17 @@ pub const Compiler = struct {
                                 set.setRange(@intCast(lo_cp), 0x7F, self.ignore_case);
                                 has_byte_set = true;
                                 try unicode_list.append(self.allocator, .{ .start = 0x80, .end = hi_cp });
+                                all_folds_expanded = false;
                             } else {
                                 try unicode_list.append(self.allocator, .{ .start = lo_cp, .end = hi_cp });
-                                if (self.ignore_case and self.unicode_case and (hi_cp - lo_cp <= 256)) {
-                                    var cp: u21 = lo_cp;
-                                    while (cp <= hi_cp) : (cp += 1) {
-                                        try self.appendFoldVariants(&set, &has_byte_set, &unicode_list, cp);
+                                if (self.ignore_case and self.unicode_case) {
+                                    if (hi_cp - lo_cp <= 256) {
+                                        var cp: u21 = lo_cp;
+                                        while (cp <= hi_cp) : (cp += 1) {
+                                            try self.appendFoldVariants(&set, &has_byte_set, &unicode_list, cp);
+                                        }
+                                    } else {
+                                        all_folds_expanded = false;
                                     }
                                 }
                             }

@@ -1986,7 +1986,7 @@ test "AltSmallPrefilter 4-way no-LCP alternation parity, uniform chain, case-ins
         var re_ref = try Regex.init(alloc, pat, .{ .unicode_classes = false, .unicode_word_boundary = false, .unicode_case = false, .max_dfa_states = 0 });
         defer re_ref.deinit();
 
-        if (comptime prefilter_mod.has_neon_tbl) {
+        if (comptime prefilter_mod.has_alt_small_simd) {
             try std.testing.expect(re.alt_small_prefilter != null);
             const asp = re.alt_small_prefilter.?;
             try std.testing.expect(asp.all_range16);
@@ -2081,5 +2081,382 @@ test "AltSmallPrefilter 4-way no-LCP alternation parity, uniform chain, case-ins
         @memcpy(buf_ci[133..][0.."ChArLiE9012".len], "ChArLiE9012");
         const m_ci = re_ci.find(&buf_ci, 0, .leftmost_first) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("ChArLiE9012", buf_ci[m_ci.start..m_ci.end]);
+    }
+}
+
+test "AltSmallPrefilter edge bytes 0x00/0x7F/0x80/0xFF in range16 and nibble modes plus pshufb saturation math" {
+    const prefilter_mod = @import("prefilter.zig");
+
+    // Exhaustively verify x86_64 pshufb/vpshufb range16 saturation mapping:
+    // `(b -% base) +| 0x70` must have bit 7 clear with low nibble == (b -% base) iff (b -% base) < 16,
+    // and bit 7 set (zeroing the lane) for all 16..255, including edge bases 0x00, 0x70, 0x80, 0xF0, 0xFF.
+    const edge_ranges = [_]struct { lo: u8, hi: u8 }{
+        .{ .lo = 0x00, .hi = 0x00 },
+        .{ .lo = 0x00, .hi = 0x0F },
+        .{ .lo = 0x70, .hi = 0x7F },
+        .{ .lo = 0x7F, .hi = 0x7F },
+        .{ .lo = 0x80, .hi = 0x80 },
+        .{ .lo = 0x80, .hi = 0x8F },
+        .{ .lo = 0xF0, .hi = 0xFF },
+        .{ .lo = 0xFF, .hi = 0xFF },
+    };
+    for (edge_ranges) |er| {
+        var lut: [16]u8 = @splat(0);
+        lut[0] |= 0x01;
+        lut[er.hi - er.lo] |= 0x02;
+        for (0..256) |bi| {
+            const b: u8 = @intCast(bi);
+            const diff: u8 = b -% er.lo;
+            const sat: u8 = diff +| 0x70;
+            const pshufb_out: u8 = if ((sat & 0x80) != 0) 0 else lut[sat & 0x0F];
+            const tbl_out: u8 = if (diff < 16) lut[diff] else 0;
+            try std.testing.expectEqual(tbl_out, pshufb_out);
+            const expected: u8 = (if (b == er.lo) @as(u8, 0x01) else 0) | (if (b == er.hi) @as(u8, 0x02) else 0);
+            try std.testing.expectEqual(expected, pshufb_out);
+        }
+    }
+
+    if (comptime !prefilter_mod.has_alt_small_simd) return;
+
+    const ExactVerifier = struct {
+        pub inline fn verify(_: @This(), _: []const u8, _: usize, pat_end: usize, _: usize) ?usize {
+            return pat_end;
+        }
+    };
+
+    const Case = struct {
+        pats: []const []const u8,
+        expect_range16: bool,
+        fill: u8,
+        decoy: []const u8,
+        watch_nul: bool,
+    };
+    const cases = [_]Case{
+        // all_range16 across 0x00..0x0F
+        .{
+            .pats = &.{ "\x00\x01\x02\x0f", "\x0f\x0e\x0d\x00" },
+            .expect_range16 = true,
+            .fill = 0x10,
+            .decoy = "\x00\x01\x7f\x80\xff\x0f\x0e",
+            .watch_nul = false,
+        },
+        // all_range16 across 0x70..0x7F
+        .{
+            .pats = &.{ "\x70\x71\x7f\x72", "\x7f\x7e\x70\x73" },
+            .expect_range16 = true,
+            .fill = 0x6F,
+            .decoy = "\x6f\x70\x71\x80\xff\x7f\x7e",
+            .watch_nul = true,
+        },
+        // all_range16 across 0x80..0x8F
+        .{
+            .pats = &.{ "\x80\x81\x8f\x82", "\x8f\x8e\x80\x83" },
+            .expect_range16 = true,
+            .fill = 0x7F,
+            .decoy = "\x7f\x80\x81\x90\xff\x8f\x8e",
+            .watch_nul = true,
+        },
+        // all_range16 across 0xF0..0xFF
+        .{
+            .pats = &.{ "\xf0\xf1\xff\xf2", "\xff\xfe\xf0\xf3" },
+            .expect_range16 = true,
+            .fill = 0xEF,
+            .decoy = "\xef\xf0\xf1\x7f\x80\xff\xfe",
+            .watch_nul = true,
+        },
+        // Nibble mode (!all_range16) mixing 0x00, 0x7F, 0x80, 0xFF
+        .{
+            .pats = &.{ "\x00\x7f\x80\xff", "\xff\x80\x7f\x00", "\x7f\x00\xff\x80", "\x80\xff\x00\x7f" },
+            .expect_range16 = false,
+            .fill = 0x55,
+            .decoy = "\x00\x7f\x81\xff\x80\x7e\x7f\x00",
+            .watch_nul = false,
+        },
+        // Nibble mode (!all_range16) with watch_nul enabled (non-NUL edge bytes 0x01, 0x7F, 0x80, 0xFF)
+        .{
+            .pats = &.{ "\x01\x7f\x80\xff", "\xff\x80\x7f\x01", "\x7f\x01\xff\x80", "\x80\xff\x01\x7f" },
+            .expect_range16 = false,
+            .fill = 0x55,
+            .decoy = "\x01\x7f\x81\xff\x80\x7e\x7f\x01",
+            .watch_nul = true,
+        },
+    };
+
+    const offsets = [_]usize{ 0, 1, 14, 15, 16, 17, 31, 32, 33, 63, 64, 79, 80, 127, 128, 159, 160, 196, 210 };
+    for (cases) |c| {
+        const asp = prefilter_mod.AltSmallPrefilter.tryInit(c.pats, false) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(c.expect_range16, asp.all_range16);
+
+        for (c.pats) |pat| {
+            for (offsets) |off| {
+                var buf: [220]u8 = @splat(c.fill);
+                if (off > c.decoy.len + 2) {
+                    @memcpy(buf[1..][0..c.decoy.len], c.decoy);
+                }
+                @memcpy(buf[off..][0..pat.len], pat);
+
+                var nul: ?usize = null;
+                const hit = asp.findVerified(&buf, 0, false, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(off, hit.start);
+                try std.testing.expectEqual(off + pat.len, hit.end);
+
+                if (c.watch_nul) {
+                    nul = null;
+                    const hit_w = asp.findVerified(&buf, 0, true, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(nul == null);
+                    try std.testing.expectEqual(off, hit_w.start);
+                    try std.testing.expectEqual(off + pat.len, hit_w.end);
+
+                    // NUL strictly before match must abort and report exact zpos
+                    if (off > 0) {
+                        buf[off - 1] = 0;
+                        nul = null;
+                        try std.testing.expect(asp.findVerified(&buf, 0, true, &nul, ExactVerifier{}) == null);
+                        try std.testing.expectEqual(@as(?usize, off - 1), nul);
+                        buf[off - 1] = c.fill;
+                    }
+                    // NUL after match must still return the match
+                    if (off + pat.len + 1 < buf.len) {
+                        buf[off + pat.len + 1] = 0;
+                        nul = null;
+                        const hit_after = asp.findVerified(&buf, 0, true, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
+                        try std.testing.expect(nul == null);
+                        try std.testing.expectEqual(off, hit_after.start);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "UnanchoredDfa skipStartVec 4x unroll boundaries for range1, range2, range3" {
+    const UnanchoredDfa = dfa_mod.UnanchoredDfa;
+    const ByteRange = dfa_mod.ByteRange;
+    const StartSkip = dfa_mod.StartSkip;
+
+    const r1 = StartSkip{ .range1 = .{ .lo = '0', .span = '9' - '0' } };
+    const r2 = StartSkip{ .range2 = .{
+        .{ .lo = 'A', .span = 'F' - 'A' },
+        .{ .lo = 0x80, .span = 0x8F - 0x80 },
+    } };
+    const r3 = StartSkip{ .range3 = .{
+        .{ .lo = 0x00, .span = 0x03 },
+        .{ .lo = 0x7E, .span = 0x01 },
+        .{ .lo = 0xFC, .span = 0x03 },
+    } };
+
+    const v1 = UnanchoredDfa.initSkipVecs(.range1, r1);
+    const v2 = UnanchoredDfa.initSkipVecs(.range2, r2);
+    const v3 = UnanchoredDfa.initSkipVecs(.range3, r3);
+
+    const matchByte = struct {
+        fn r1Match(b: u8) bool {
+            return (b -% '0') <= ('9' - '0');
+        }
+        fn r2Match(b: u8) bool {
+            return (b -% 'A') <= ('F' - 'A') or (b -% 0x80) <= (0x8F - 0x80);
+        }
+        fn r3Match(b: u8) bool {
+            return b <= 0x03 or (b -% 0x7E) <= 0x01 or (b -% 0xFC) <= 0x03;
+        }
+    };
+
+    // Lengths spanning scalar tail, 1-vec, 4x unroll (64B / 128B), and 4x + remainder + tail.
+    const lengths = [_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 83, 127, 128, 129, 147, 195 };
+    const froms = [_]usize{ 0, 1, 7, 15, 16, 31, 32, 63, 64 };
+
+    var buf: [200]u8 = undefined;
+    for (lengths) |len| {
+        @memset(buf[0..len], '.');
+        // No-hit case across all 3 tags
+        try std.testing.expectEqual(@as(?usize, null), UnanchoredDfa.skipStartVec(.range1, v1, buf[0..len], 0, len));
+        try std.testing.expectEqual(@as(?usize, null), UnanchoredDfa.skipStartVec(.range2, v2, buf[0..len], 0, len));
+        try std.testing.expectEqual(@as(?usize, null), UnanchoredDfa.skipStartVec(.range3, v3, buf[0..len], 0, len));
+
+        // Exhaustive single-hit position sweep for this length
+        for (0..len) |pos| {
+            // range1
+            buf[pos] = '5';
+            try std.testing.expectEqual(@as(?usize, pos), UnanchoredDfa.skipStartVec(.range1, v1, buf[0..len], 0, len));
+            // Also verify two hits in the same vector always return the first
+            if (pos + 1 < len) {
+                buf[pos + 1] = '9';
+                try std.testing.expectEqual(@as(?usize, pos), UnanchoredDfa.skipStartVec(.range1, v1, buf[0..len], 0, len));
+                buf[pos + 1] = '.';
+            }
+            buf[pos] = '.';
+
+            // range2 (alternate between first and second range)
+            buf[pos] = if ((pos & 1) == 0) 'F' else 0x8F;
+            try std.testing.expectEqual(@as(?usize, pos), UnanchoredDfa.skipStartVec(.range2, v2, buf[0..len], 0, len));
+            buf[pos] = '.';
+
+            // range3 (cycle through 0x00, 0x7F, 0xFF edge bytes)
+            buf[pos] = switch (pos % 3) {
+                0 => 0x00,
+                1 => 0x7F,
+                else => 0xFF,
+            };
+            try std.testing.expectEqual(@as(?usize, pos), UnanchoredDfa.skipStartVec(.range3, v3, buf[0..len], 0, len));
+            buf[pos] = '.';
+        }
+    }
+
+    // Check non-zero `from` and `limit < haystack.len` parity against scalar oracle
+    @memset(&buf, '.');
+    buf[10] = '0';
+    buf[70] = '9';
+    buf[140] = 'C';
+    buf[141] = 0x80;
+    buf[180] = 0xFF;
+    buf[190] = 0x00;
+
+    const limits = [_]usize{ 0, 10, 11, 64, 70, 71, 128, 140, 141, 180, 181, 200 };
+    for (limits) |lim| {
+        for (froms) |from| {
+            if (from > lim) continue;
+            var exp1: ?usize = null;
+            var exp2: ?usize = null;
+            var exp3: ?usize = null;
+            for (from..lim) |idx| {
+                if (exp1 == null and matchByte.r1Match(buf[idx])) exp1 = idx;
+                if (exp2 == null and matchByte.r2Match(buf[idx])) exp2 = idx;
+                if (exp3 == null and matchByte.r3Match(buf[idx])) exp3 = idx;
+            }
+            try std.testing.expectEqual(exp1, UnanchoredDfa.skipStartVec(.range1, v1, &buf, from, lim));
+            try std.testing.expectEqual(exp2, UnanchoredDfa.skipStartVec(.range2, v2, &buf, from, lim));
+            try std.testing.expectEqual(exp3, UnanchoredDfa.skipStartVec(.range3, v3, &buf, from, lim));
+        }
+    }
+
+    // End-to-end Regex parity on UnanchoredDfa with range1/range2/range3 start skips
+    const alloc = std.testing.allocator;
+    const patterns = [_][]const u8{ "[0-9]{4}", "[A-F0-9]{4}", "[A-Za-z0-9]{4}" };
+    var hay: [210]u8 = @splat(' ');
+    @memcpy(hay[155..][0..4], "9A0F");
+    for (patterns) |pat| {
+        var re = try Regex.init(alloc, pat, .{ .unicode_classes = false });
+        defer re.deinit();
+        var re_ref = try Regex.init(alloc, pat, .{ .unicode_classes = false, .max_dfa_states = 0 });
+        defer re_ref.deinit();
+        try std.testing.expectEqual(re_ref.find(&hay, 0, .leftmost_first), re.find(&hay, 0, .leftmost_first));
+        try std.testing.expectEqual(re_ref.findEnd(&hay, 0, .earliest), re.findEnd(&hay, 0, .earliest));
+    }
+    _ = ByteRange;
+}
+
+test "ByteContextPrefilter SIMD nibbleMask parity across 4x unroll, remainder, tail, and NUL watch" {
+    const ByteContextPrefilter = vm.ByteContextPrefilter;
+
+    const scalarOracle = struct {
+        fn find(pf: ByteContextPrefilter, haystack: []const u8, pos: usize, min_lit_pos: usize, watch_nul: bool, nul_out: *?usize) ?usize {
+            var start_i = @max(pos, min_lit_pos);
+            if (pf.has_prev and start_i < 1) start_i = 1;
+            const end_excl = if (pf.has_next) haystack.len -| 1 else haystack.len;
+            if (watch_nul and start_i > pos) {
+                const pre_lim = @min(start_i, haystack.len);
+                var j = pos;
+                while (j < pre_lim) : (j += 1) {
+                    if (haystack[j] == 0) {
+                        nul_out.* = j;
+                        return null;
+                    }
+                }
+            }
+            var i = start_i;
+            while (i < end_excl) : (i += 1) {
+                const b = haystack[i];
+                if (watch_nul and b == 0) {
+                    nul_out.* = i;
+                    return null;
+                }
+                if (b == pf.lit and
+                    (!pf.has_prev or (haystack[i - 1] -% pf.prev_lo) <= pf.prev_span) and
+                    (!pf.has_next or (haystack[i + 1] -% pf.next_lo) <= pf.next_span))
+                {
+                    return i;
+                }
+            }
+            if (watch_nul) {
+                var j = @max(start_i, end_excl);
+                while (j < haystack.len) : (j += 1) {
+                    if (haystack[j] == 0) {
+                        nul_out.* = j;
+                        return null;
+                    }
+                }
+            }
+            return null;
+        }
+    };
+
+    const filters = [_]ByteContextPrefilter{
+        // Both prev and next ranges (like \p{Han}+_[0-9])
+        .{ .lit = '_', .has_prev = true, .prev_lo = 0x80, .prev_span = 0x3F, .has_next = true, .next_lo = '0', .next_span = 9 },
+        // Prev only
+        .{ .lit = '=', .has_prev = true, .prev_lo = 'a', .prev_span = 25, .has_next = false, .next_lo = 0, .next_span = 0 },
+        // Next only
+        .{ .lit = ':', .has_prev = false, .prev_lo = 0, .prev_span = 0, .has_next = true, .next_lo = 0xF0, .next_span = 0x0F },
+    };
+
+    const len: usize = 165;
+    for (filters) |pf| {
+        // 1. Exhaustive single-hit sweep across 4x unroll (0..128), 1x remainder (128..160), and scalar tail
+        for (1..len - 1) |hit_pos| {
+            var buf: [len]u8 = @splat(' ');
+            // Sprinkle literal decoys with invalid prev/next bytes
+            if (hit_pos > 10) {
+                buf[4] = pf.lit;
+                buf[5] = 0x7F;
+            }
+            if (pf.has_prev) buf[hit_pos - 1] = pf.prev_lo +% (pf.prev_span / 2);
+            buf[hit_pos] = pf.lit;
+            if (pf.has_next) buf[hit_pos + 1] = pf.next_lo +% (pf.next_span / 2);
+
+            // Second hit later in the same vector (must still return `hit_pos`)
+            if (hit_pos + 4 < len - 1) {
+                if (pf.has_prev) buf[hit_pos + 3] = pf.prev_lo;
+                buf[hit_pos + 4] = pf.lit;
+                if (pf.has_next) buf[hit_pos + 5] = pf.next_lo;
+            }
+
+            var exp_nul: ?usize = null;
+            const exp = scalarOracle.find(pf, &buf, 0, 0, false, &exp_nul);
+            try std.testing.expectEqual(exp, pf.find(&buf, 0, 0));
+
+            // Watched without NUL
+            var got_nul: ?usize = null;
+            exp_nul = null;
+            const exp_w = scalarOracle.find(pf, &buf, 0, 0, true, &exp_nul);
+            const got_w = pf.findWatched(&buf, 0, 0, &got_nul);
+            try std.testing.expectEqual(exp_w, got_w);
+            try std.testing.expectEqual(exp_nul, got_nul);
+
+            // Watched with NUL right before hit_pos, in the same vector, and right after hit_pos
+            const nul_positions = [_]usize{ 0, hit_pos - 1, hit_pos + 1 };
+            for (nul_positions) |zpos| {
+                const saved = buf[zpos];
+                buf[zpos] = 0;
+                got_nul = null;
+                exp_nul = null;
+                const exp_z = scalarOracle.find(pf, &buf, 0, 0, true, &exp_nul);
+                const got_z = pf.findWatched(&buf, 0, 0, &got_nul);
+                try std.testing.expectEqual(exp_z, got_z);
+                try std.testing.expectEqual(exp_nul, got_nul);
+                buf[zpos] = saved;
+            }
+        }
+
+        // 2. No-hit buffer with NUL at boundary positions (including last byte `end_excl`)
+        for ([_]usize{ 0, 1, 15, 16, 63, 64, 127, 128, 159, 160, len - 1 }) |zpos| {
+            var buf: [len]u8 = @splat(' ');
+            buf[zpos] = 0;
+            var got_nul: ?usize = null;
+            var exp_nul: ?usize = null;
+            const exp_z = scalarOracle.find(pf, &buf, 0, 2, true, &exp_nul);
+            const got_z = pf.findWatched(&buf, 0, 2, &got_nul);
+            try std.testing.expectEqual(exp_z, got_z);
+            try std.testing.expectEqual(exp_nul, got_nul);
+        }
     }
 }

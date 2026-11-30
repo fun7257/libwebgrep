@@ -854,13 +854,26 @@ inline fn byteWordKind(b: u8) WordKind {
 }
 
 inline fn firstMaskBit(comptime width: comptime_int, m: @Vector(width, bool)) ?usize {
-    const MaskInt = @Int(.unsigned, width);
-    const mask: MaskInt = @bitCast(m);
-    if (mask == 0) return null;
-    if (comptime builtin.cpu.arch.endian() == .little) {
-        return @as(usize, @ctz(mask));
+    if (comptime builtin.cpu.arch == .aarch64 and width == 16) {
+        const flags: @Vector(16, u8) = @select(u8, m, @as(@Vector(16, u8), @splat(0xFF)), @as(@Vector(16, u8), @splat(0)));
+        const nmask = memchr.nibbleMask(flags);
+        if (nmask == 0) return null;
+        return @as(usize, @ctz(nmask)) >> 2;
     } else {
-        return @as(usize, @clz(mask));
+        // Zig normalizes `@bitCast(@Vector(width, bool))` -> `u<width>` to LSB-first
+        // (lane 0 == bit 0) on both little-endian and big-endian targets.
+        const MaskInt = @Int(.unsigned, width);
+        comptime {
+            var v0: @Vector(width, bool) = @splat(false);
+            v0[0] = true;
+            if (@as(MaskInt, @bitCast(v0)) != 1) @compileError("expected LSB-first bool vector bitcast");
+            var v_last: @Vector(width, bool) = @splat(false);
+            v_last[width - 1] = true;
+            if (@as(MaskInt, @bitCast(v_last)) != (@as(MaskInt, 1) << (width - 1))) @compileError("expected LSB-first bool vector bitcast");
+        }
+        const mask: MaskInt = @bitCast(m);
+        if (mask == 0) return null;
+        return @as(usize, @ctz(mask));
     }
 }
 
@@ -1756,6 +1769,19 @@ pub const UnanchoredDfa = struct {
         };
     }
 
+    inline fn rangeMask(
+        comptime tag: StartSkipTag,
+        vecs: SkipVecs(tag),
+        v: @Vector(memchr.native_width, u8),
+    ) @Vector(memchr.native_width, bool) {
+        return switch (tag) {
+            .range1 => (v -% vecs.v_lo) <= vecs.v_sp,
+            .range2 => ((v -% vecs.lo0) <= vecs.sp0) | ((v -% vecs.lo1) <= vecs.sp1),
+            .range3 => ((v -% vecs.lo0) <= vecs.sp0) | ((v -% vecs.lo1) <= vecs.sp1) | ((v -% vecs.lo2) <= vecs.sp2),
+            else => unreachable,
+        };
+    }
+
     pub inline fn skipStartVec(
         comptime tag: StartSkipTag,
         vecs: SkipVecs(tag),
@@ -1773,41 +1799,37 @@ pub const UnanchoredDfa = struct {
                 const hit = memchr.findAny(width, haystack[0..limit], from, vecs[0], vecs[1], vecs[2]) orelse return null;
                 return hit.index;
             },
-            .range1 => {
+            .range1, .range2, .range3 => {
                 var i = from;
+                const stride = width * 4;
+                while (i + stride <= limit) {
+                    const m0 = rangeMask(tag, vecs, haystack[i..][0..width].*);
+                    const m1 = rangeMask(tag, vecs, haystack[i + width ..][0..width].*);
+                    const m2 = rangeMask(tag, vecs, haystack[i + width * 2 ..][0..width].*);
+                    const m3 = rangeMask(tag, vecs, haystack[i + width * 3 ..][0..width].*);
+                    if (@reduce(.Or, (m0 | m1) | (m2 | m3))) {
+                        @branchHint(.unlikely);
+                        if (firstMaskBit(width, m0)) |rel| return i + rel;
+                        if (firstMaskBit(width, m1)) |rel| return i + width + rel;
+                        if (firstMaskBit(width, m2)) |rel| return i + width * 2 + rel;
+                        return i + width * 3 + firstMaskBit(width, m3).?;
+                    }
+                    i += stride;
+                }
                 while (i + width <= limit) : (i += width) {
                     const v: V = haystack[i..][0..width].*;
-                    const m = (v -% vecs.v_lo) <= vecs.v_sp;
-                    if (firstMaskBit(width, m)) |rel| return i + rel;
-                }
-                while (i < limit) : (i += 1) {
-                    if ((haystack[i] -% vecs.lo) <= vecs.sp) return i;
-                }
-                return null;
-            },
-            .range2 => {
-                var i = from;
-                while (i + width <= limit) : (i += width) {
-                    const v: V = haystack[i..][0..width].*;
-                    const m = ((v -% vecs.lo0) <= vecs.sp0) | ((v -% vecs.lo1) <= vecs.sp1);
-                    if (firstMaskBit(width, m)) |rel| return i + rel;
-                }
-                while (i < limit) : (i += 1) {
-                    const b = haystack[i];
-                    if ((b -% vecs.r[0].lo) <= vecs.r[0].span or (b -% vecs.r[1].lo) <= vecs.r[1].span) return i;
-                }
-                return null;
-            },
-            .range3 => {
-                var i = from;
-                while (i + width <= limit) : (i += width) {
-                    const v: V = haystack[i..][0..width].*;
-                    const m = ((v -% vecs.lo0) <= vecs.sp0) | ((v -% vecs.lo1) <= vecs.sp1) | ((v -% vecs.lo2) <= vecs.sp2);
+                    const m = rangeMask(tag, vecs, v);
                     if (firstMaskBit(width, m)) |rel| return i + rel;
                 }
                 while (i < limit) : (i += 1) {
                     const b = haystack[i];
-                    if ((b -% vecs.r[0].lo) <= vecs.r[0].span or (b -% vecs.r[1].lo) <= vecs.r[1].span or (b -% vecs.r[2].lo) <= vecs.r[2].span) return i;
+                    const hit = switch (tag) {
+                        .range1 => (b -% vecs.lo) <= vecs.sp,
+                        .range2 => (b -% vecs.r[0].lo) <= vecs.r[0].span or (b -% vecs.r[1].lo) <= vecs.r[1].span,
+                        .range3 => (b -% vecs.r[0].lo) <= vecs.r[0].span or (b -% vecs.r[1].lo) <= vecs.r[1].span or (b -% vecs.r[2].lo) <= vecs.r[2].span,
+                        else => unreachable,
+                    };
+                    if (hit) return i;
                 }
                 return null;
             },

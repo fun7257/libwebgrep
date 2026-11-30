@@ -20,19 +20,57 @@ const CaseMode = inst_mod.CaseMode;
 const popLastUtf8Codepoint = inst_mod.popLastUtf8Codepoint;
 const utf8SeqLenAt = inst_mod.utf8SeqLenAt;
 
-pub const has_neon_tbl = (builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon));
+pub const AltSmallIsa = enum {
+    none,
+    neon,
+    x86_ssse3,
+    x86_avx2,
+    wasm_simd128,
+};
 
-/// Specialized 3-byte SIMD (AArch64 NEON `tbl`) alternation prefilter for 2..8 branches (lengths 3..64,
-/// non-Unicode-folded) without a long common prefix.
+pub const alt_small_isa: AltSmallIsa = blk: {
+    if (builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon)) {
+        break :blk .neon;
+    }
+    if (builtin.cpu.arch == .x86_64) {
+        if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
+            break :blk .x86_avx2;
+        }
+        if (std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3)) {
+            break :blk .x86_ssse3;
+        }
+    }
+    if ((builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) and
+        std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128))
+    {
+        break :blk .wasm_simd128;
+    }
+    break :blk .none;
+};
+
+pub const has_neon_tbl = (alt_small_isa == .neon);
+pub const has_alt_small_simd = (alt_small_isa != .none);
+
+/// Specialized 3-byte SIMD (AArch64 NEON `tbl`, x86_64 SSSE3 `pshufb` / AVX2 `vpshufb`, WASM
+/// `i8x16.swizzle`) alternation prefilter for 2..8 branches (lengths 3..64, non-Unicode-folded)
+/// without a long common prefix.
 ///
 /// Assigns 1 distinct bit (`1 << branch_id`) per branch (zero bucket collisions) and uses a single
 /// uniform 3-byte fingerprint offset `common_off` across all branches. When every fingerprint byte
 /// position fits inside a 16-byte span (`max - min <= 15`, e.g. `alpha|bravo|charlie|delta`), each
-/// byte lookup compiles to 1 `sub` + 1 single-register NEON `tbl` (`all_range16 == true`), avoiding
-/// nibble splitting altogether. Uses `[2]u64` lane extraction instead of `pmovmskb` emulation.
+/// byte lookup uses a single 16-entry LUT (`all_range16 == true`), avoiding nibble splitting:
+/// - NEON `tbl` and WASM `i8x16.swizzle` zero indices `>= 16` directly on `v -% base`.
+/// - x86_64 `pshufb`/`vpshufb` use unsigned saturating add `(v -% base) +| 0x70`, mapping
+///   `0..15 -> 0x70..0x7F` (bit 7 clear, low nibble preserved) and `16..255 -> 0x80..0xFF`
+///   (bit 7 set -> lane zeroed).
+/// Uses `[2]u64` lane extraction on NEON (avoiding `pmovmskb` emulation) and native `pmovmskb` /
+/// `vpmovmskb` / `i8x16.bitmask` on x86_64 and WASM.
 pub const AltSmallPrefilter = struct {
     pub const max_branches: usize = 8;
     pub const max_pat_len: usize = 64;
+    pub const vec_len: usize = if (alt_small_isa == .x86_avx2) 32 else 16;
+    const Vec = @Vector(vec_len, u8);
+    const MaskInt = @Int(.unsigned, vec_len);
 
     count: u8,
     ignore_case: bool,
@@ -55,7 +93,7 @@ pub const AltSmallPrefilter = struct {
     chain_span: [max_branches]u8 = @splat(0xFF),
 
     pub fn tryInit(slices: []const []const u8, ignore_case: bool) ?AltSmallPrefilter {
-        if (comptime !has_neon_tbl) return null;
+        if (comptime !has_alt_small_simd) return null;
         if (slices.len < 2 or slices.len > max_branches) return null;
         var min_len: usize = std.math.maxInt(usize);
         var max_len: usize = 0;
@@ -167,6 +205,15 @@ pub const AltSmallPrefilter = struct {
         return res;
     }
 
+    inline fn loadLut(lut: [16]u8) Vec {
+        if (comptime vec_len == 16) {
+            return lut;
+        } else {
+            const v16: @Vector(16, u8) = lut;
+            return std.simd.join(v16, v16);
+        }
+    }
+
     inline fn neonTbl(table_v: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
         return asm (
             \\ tbl %[out].16b, {%[table].16b}, %[idx].16b
@@ -174,6 +221,79 @@ pub const AltSmallPrefilter = struct {
             : [table] "w" (table_v),
               [idx] "w" (idx),
         );
+    }
+
+    inline fn ssse3Pshufb(table_v: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
+        if (comptime std.Target.x86.featureSetHas(builtin.cpu.features, .avx)) {
+            return asm (
+                \\ vpshufb %[idx], %[table], %[out]
+                : [out] "=x" (-> @Vector(16, u8)),
+                : [table] "x" (table_v),
+                  [idx] "x" (idx),
+            );
+        }
+        return asm (
+            \\ movdqa %[table], %[out]
+            \\ pshufb %[idx], %[out]
+            : [out] "=&x" (-> @Vector(16, u8)),
+            : [table] "x" (table_v),
+              [idx] "x" (idx),
+        );
+    }
+
+    inline fn avx2Vpshufb(table_v: @Vector(32, u8), idx: @Vector(32, u8)) @Vector(32, u8) {
+        return asm (
+            \\ vpshufb %[idx], %[table], %[out]
+            : [out] "=v" (-> @Vector(32, u8)),
+            : [table] "v" (table_v),
+              [idx] "v" (idx),
+        );
+    }
+
+    inline fn wasmSwizzle(table_v: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
+        return asm (
+            \\ local.get %[table]
+            \\ local.get %[idx]
+            \\ i8x16.swizzle
+            \\ local.set %[out]
+            : [out] "=r" (-> @Vector(16, u8)),
+            : [table] "r" (table_v),
+              [idx] "r" (idx),
+        );
+    }
+
+    inline fn rangeLookup(table_v: Vec, v: Vec, base: Vec) Vec {
+        const diff = v -% base;
+        return switch (alt_small_isa) {
+            .neon => neonTbl(table_v, diff),
+            .wasm_simd128 => wasmSwizzle(table_v, diff),
+            // Unsigned saturating add +| 0x70 maps 0..15 -> 0x70..0x7F (bit 7 clear, low nibble
+            // preserved) and 16..255 -> 0x80..0xFF (bit 7 set -> pshufb/vpshufb zeroes lane).
+            .x86_ssse3 => ssse3Pshufb(table_v, diff +| @as(Vec, @splat(0x70))),
+            .x86_avx2 => avx2Vpshufb(table_v, diff +| @as(Vec, @splat(0x70))),
+            .none => unreachable,
+        };
+    }
+
+    inline fn nibbleLookup(table_v: Vec, nibble_idx: Vec) Vec {
+        return switch (alt_small_isa) {
+            .neon => neonTbl(table_v, nibble_idx),
+            .wasm_simd128 => wasmSwizzle(table_v, nibble_idx),
+            .x86_ssse3 => ssse3Pshufb(table_v, nibble_idx),
+            .x86_avx2 => avx2Vpshufb(table_v, nibble_idx),
+            .none => unreachable,
+        };
+    }
+
+    inline fn anyNonZero(v: Vec) bool {
+        if (comptime alt_small_isa == .neon) {
+            const halves: [2]u64 = @bitCast(v);
+            return (halves[0] | halves[1]) != 0;
+        } else {
+            const zero: Vec = @splat(0);
+            const bits: MaskInt = @bitCast(v != zero);
+            return bits != 0;
+        }
     }
 
     pub inline fn confirmPrefix(self: *const AltSmallPrefilter, haystack: []const u8, pat_start: usize, id: usize) bool {
@@ -266,46 +386,99 @@ pub const AltSmallPrefilter = struct {
         haystack: []const u8,
         block_at: usize,
         max_at: usize,
-        cand_vec: @Vector(16, u8),
-        zero_vec: @Vector(16, u8),
+        cand_vec: Vec,
+        zero_vec: Vec,
         comptime watch_nul: bool,
         nul_out: *?usize,
         verifier: anytype,
     ) BlockHit {
         const off: usize = self.common_off;
-        const halves: [2]u64 = @bitCast(cand_vec);
-        if ((halves[0] | halves[1]) != 0) {
-            inline for (0..2) |half_idx| {
-                var word: u64 = halves[half_idx];
-                while (word != 0) {
-                    const lane: usize = @as(usize, @ctz(word)) >> 3;
-                    const cand_mask: u8 = @truncate(word >> @intCast(lane * 8));
-                    word &= ~(@as(u64, 0xFF) << @intCast(lane * 8));
-                    const at = block_at + half_idx * 8 + lane;
+        if (comptime alt_small_isa == .neon) {
+            const halves: [2]u64 = @bitCast(cand_vec);
+            if ((halves[0] | halves[1]) != 0) {
+                inline for (0..2) |half_idx| {
+                    var word: u64 = halves[half_idx];
+                    while (word != 0) {
+                        const lane: usize = @as(usize, @ctz(word)) >> 3;
+                        const cand_mask: u8 = @truncate(word >> @intCast(lane * 8));
+                        word &= ~(@as(u64, 0xFF) << @intCast(lane * 8));
+                        const at = block_at + half_idx * 8 + lane;
+                        if (at > max_at) break;
+                        const pat_start = at - off;
+                        var bits: u8 = cand_mask;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const id: usize = @ctz(bits);
+                            if (!self.confirmPrefix(haystack, pat_start, id)) continue;
+                            const pat_end = pat_start + self.pat_len[id];
+                            if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
+                                if (watch_nul) {
+                                    const zh: [2]u64 = @bitCast(zero_vec);
+                                    if ((zh[0] | zh[1]) != 0) {
+                                        @branchHint(.cold);
+                                        const zrel: usize = if (zh[0] != 0)
+                                            @as(usize, @ctz(zh[0])) >> 3
+                                        else
+                                            8 + (@as(usize, @ctz(zh[1])) >> 3);
+                                        const zpos = block_at + zrel;
+                                        if (zpos < match_end) {
+                                            nul_out.* = zpos;
+                                            return .nul;
+                                        }
+                                    }
+                                    if (match_end > block_at + vec_len) {
+                                        if (memchr.find(vec_len, haystack[0..match_end], block_at + vec_len, 0)) |z| {
+                                            nul_out.* = z;
+                                            return .nul;
+                                        }
+                                    }
+                                }
+                                return .{ .match = .{ .start = pat_start, .end = match_end, .pattern_id = null } };
+                            }
+                        }
+                    }
+                }
+            }
+            if (watch_nul) {
+                const zh: [2]u64 = @bitCast(zero_vec);
+                if ((zh[0] | zh[1]) != 0) {
+                    @branchHint(.cold);
+                    const zrel: usize = if (zh[0] != 0)
+                        @as(usize, @ctz(zh[0])) >> 3
+                    else
+                        8 + (@as(usize, @ctz(zh[1])) >> 3);
+                    nul_out.* = block_at + zrel;
+                    return .nul;
+                }
+            }
+            return .none;
+        } else {
+            const zero: Vec = @splat(0);
+            var cand_bits: MaskInt = @bitCast(cand_vec != zero);
+            if (cand_bits != 0) {
+                const cand_arr: [vec_len]u8 = cand_vec;
+                while (cand_bits != 0) : (cand_bits &= cand_bits - 1) {
+                    const lane: usize = @ctz(cand_bits);
+                    const at = block_at + lane;
                     if (at > max_at) break;
                     const pat_start = at - off;
-                    var bits: u8 = cand_mask;
+                    var bits: u8 = cand_arr[lane];
                     while (bits != 0) : (bits &= bits - 1) {
                         const id: usize = @ctz(bits);
                         if (!self.confirmPrefix(haystack, pat_start, id)) continue;
                         const pat_end = pat_start + self.pat_len[id];
                         if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
                             if (watch_nul) {
-                                const zh: [2]u64 = @bitCast(zero_vec);
-                                if ((zh[0] | zh[1]) != 0) {
+                                const z_bits: MaskInt = @bitCast(zero_vec != zero);
+                                if (z_bits != 0) {
                                     @branchHint(.cold);
-                                    const zrel: usize = if (zh[0] != 0)
-                                        @as(usize, @ctz(zh[0])) >> 3
-                                    else
-                                        8 + (@as(usize, @ctz(zh[1])) >> 3);
-                                    const zpos = block_at + zrel;
+                                    const zpos = block_at + @as(usize, @ctz(z_bits));
                                     if (zpos < match_end) {
                                         nul_out.* = zpos;
                                         return .nul;
                                     }
                                 }
-                                if (match_end > block_at + 16) {
-                                    if (memchr.find(16, haystack[0..match_end], block_at + 16, 0)) |z| {
+                                if (match_end > block_at + vec_len) {
+                                    if (memchr.find(vec_len, haystack[0..match_end], block_at + vec_len, 0)) |z| {
                                         nul_out.* = z;
                                         return .nul;
                                     }
@@ -316,20 +489,16 @@ pub const AltSmallPrefilter = struct {
                     }
                 }
             }
-        }
-        if (watch_nul) {
-            const zh: [2]u64 = @bitCast(zero_vec);
-            if ((zh[0] | zh[1]) != 0) {
-                @branchHint(.cold);
-                const zrel: usize = if (zh[0] != 0)
-                    @as(usize, @ctz(zh[0])) >> 3
-                else
-                    8 + (@as(usize, @ctz(zh[1])) >> 3);
-                nul_out.* = block_at + zrel;
-                return .nul;
+            if (watch_nul) {
+                const z_bits: MaskInt = @bitCast(zero_vec != zero);
+                if (z_bits != 0) {
+                    @branchHint(.cold);
+                    nul_out.* = block_at + @as(usize, @ctz(z_bits));
+                    return .nul;
+                }
             }
+            return .none;
         }
-        return .none;
     }
 
     pub fn findVerified(
@@ -340,11 +509,11 @@ pub const AltSmallPrefilter = struct {
         nul_out: *?usize,
         verifier: anytype,
     ) ?matcher.Match {
-        if (comptime !has_neon_tbl) unreachable;
+        if (comptime !has_alt_small_simd) unreachable;
         const min_len: usize = self.min_len;
         if (start > haystack.len or min_len > haystack.len - start) {
             if (watch_nul and start < haystack.len) {
-                if (memchr.find(16, haystack, start, 0)) |z| nul_out.* = z;
+                if (memchr.find(vec_len, haystack, start, 0)) |z| nul_out.* = z;
             }
             return null;
         }
@@ -363,7 +532,7 @@ pub const AltSmallPrefilter = struct {
         nul_out: *?usize,
         verifier: anytype,
     ) ?matcher.Match {
-        const V = @Vector(16, u8);
+        const V = Vec;
         const zero: V = @splat(0);
         const ff: V = @splat(0xFF);
         const low_mask: V = @splat(0x0F);
@@ -374,75 +543,77 @@ pub const AltSmallPrefilter = struct {
 
         if (watch_nul and off > 0) {
             const p_end = @min(haystack.len, start + off);
-            if (memchr.find(16, haystack[0..p_end], start, 0)) |z| {
+            if (memchr.find(vec_len, haystack[0..p_end], start, 0)) |z| {
                 nul_out.* = z;
                 return null;
             }
         }
 
-        const r_t0: V = self.range_lut[0];
-        const r_t1: V = self.range_lut[1];
-        const r_t2: V = self.range_lut[2];
+        const r_t0: V = loadLut(self.range_lut[0]);
+        const r_t1: V = loadLut(self.range_lut[1]);
+        const r_t2: V = loadLut(self.range_lut[2]);
         const r_b0: V = @splat(self.range_base[0]);
         const r_b1: V = @splat(self.range_base[1]);
         const r_b2: V = @splat(self.range_base[2]);
 
-        const lo0: V = self.lo_lut[0];
-        const hi0: V = self.hi_lut[0];
-        const lo1: V = self.lo_lut[1];
-        const hi1: V = self.hi_lut[1];
-        const lo2: V = self.lo_lut[2];
-        const hi2: V = self.hi_lut[2];
+        const lo0: V = loadLut(self.lo_lut[0]);
+        const hi0: V = loadLut(self.hi_lut[0]);
+        const lo1: V = loadLut(self.lo_lut[1]);
+        const hi1: V = loadLut(self.hi_lut[1]);
+        const lo2: V = loadLut(self.lo_lut[2]);
+        const hi2: V = loadLut(self.hi_lut[2]);
 
         var at: usize = start + off;
 
-        // 1-vector (16B) initial probe so dense hits resolve without loading 80 bytes.
-        if (at <= max_at and at + 18 <= haystack.len) {
-            const v0: V = haystack[at..][0..16].*;
-            const v1: V = haystack[at + 1 ..][0..16].*;
-            const v2: V = haystack[at + 2 ..][0..16].*;
+        // 1-vector initial probe so dense hits resolve without loading 5 vectors.
+        if (at <= max_at and at + vec_len + 2 <= haystack.len) {
+            const v0: V = haystack[at..][0..vec_len].*;
+            const v1: V = haystack[at + 1 ..][0..vec_len].*;
+            const v2: V = haystack[at + 2 ..][0..vec_len].*;
             const c0: V = if (comptime use_range16)
-                neonTbl(r_t0, v0 -% r_b0) & neonTbl(r_t1, v1 -% r_b1) & neonTbl(r_t2, v2 -% r_b2)
+                rangeLookup(r_t0, v0, r_b0) & rangeLookup(r_t1, v1, r_b1) & rangeLookup(r_t2, v2, r_b2)
             else
-                (neonTbl(lo0, v0 & low_mask) & neonTbl(hi0, v0 >> @splat(4))) &
-                    (neonTbl(lo1, v1 & low_mask) & neonTbl(hi1, v1 >> @splat(4))) &
-                    (neonTbl(lo2, v2 & low_mask) & neonTbl(hi2, v2 >> @splat(4)));
+                (nibbleLookup(lo0, v0 & low_mask) & nibbleLookup(hi0, v0 >> @splat(4))) &
+                    (nibbleLookup(lo1, v1 & low_mask) & nibbleLookup(hi1, v1 >> @splat(4))) &
+                    (nibbleLookup(lo2, v2 & low_mask) & nibbleLookup(hi2, v2 >> @splat(4)));
             const z0: V = if (watch_nul) @select(u8, v0 == zero, ff, zero) else zero;
-            const any_h: [2]u64 = @bitCast(if (watch_nul) (c0 | z0) else c0);
-            if ((any_h[0] | any_h[1]) != 0) {
+            if (anyNonZero(if (watch_nul) (c0 | z0) else c0)) {
                 switch (self.verifyBlock(haystack, at, max_at, c0, z0, watch_nul, nul_out, verifier)) {
                     .match => |m| return m,
                     .nul => return null,
                     .none => {},
                 }
             }
-            at += 16;
+            at += vec_len;
         }
 
-        // 4x unrolled 64B loop using 1 load per 16B + `mergeShift` alignment across vector boundaries.
-        if (at <= max_at and at + 80 <= haystack.len) {
-            const v_init: V = haystack[at..][0..16].*;
+        // 4x unrolled loop (64B on 16B ISAs, 128B on AVX2) using 1 load per vector + `mergeShift`
+        // alignment across vector boundaries.
+        const loop_need = vec_len * 5;
+        const loop_stride = vec_len * 4;
+        if (at <= max_at and at + loop_need <= haystack.len) {
+            const v_init: V = haystack[at..][0..vec_len].*;
             var m0_0: V = undefined;
             var m1_0: V = undefined;
             var m2_0: V = undefined;
             if (comptime use_range16) {
-                m0_0 = neonTbl(r_t0, v_init -% r_b0);
-                m1_0 = neonTbl(r_t1, v_init -% r_b1);
-                m2_0 = neonTbl(r_t2, v_init -% r_b2);
+                m0_0 = rangeLookup(r_t0, v_init, r_b0);
+                m1_0 = rangeLookup(r_t1, v_init, r_b1);
+                m2_0 = rangeLookup(r_t2, v_init, r_b2);
             } else {
                 const l = v_init & low_mask;
                 const h = v_init >> @splat(4);
-                m0_0 = neonTbl(lo0, l) & neonTbl(hi0, h);
-                m1_0 = neonTbl(lo1, l) & neonTbl(hi1, h);
-                m2_0 = neonTbl(lo2, l) & neonTbl(hi2, h);
+                m0_0 = nibbleLookup(lo0, l) & nibbleLookup(hi0, h);
+                m1_0 = nibbleLookup(lo1, l) & nibbleLookup(hi1, h);
+                m2_0 = nibbleLookup(lo2, l) & nibbleLookup(hi2, h);
             }
             var z0: V = if (watch_nul) @select(u8, v_init == zero, ff, zero) else zero;
 
-            while (at <= max_at and at + 80 <= haystack.len) {
-                const v1: V = haystack[at + 16 ..][0..16].*;
-                const v2: V = haystack[at + 32 ..][0..16].*;
-                const v3: V = haystack[at + 48 ..][0..16].*;
-                const v4: V = haystack[at + 64 ..][0..16].*;
+            while (at <= max_at and at + loop_need <= haystack.len) {
+                const v1: V = haystack[at + vec_len ..][0..vec_len].*;
+                const v2: V = haystack[at + vec_len * 2 ..][0..vec_len].*;
+                const v3: V = haystack[at + vec_len * 3 ..][0..vec_len].*;
+                const v4: V = haystack[at + vec_len * 4 ..][0..vec_len].*;
 
                 var m0_1: V = undefined;
                 var m1_1: V = undefined;
@@ -458,45 +629,45 @@ pub const AltSmallPrefilter = struct {
                 var m2_4: V = undefined;
 
                 if (comptime use_range16) {
-                    m0_1 = neonTbl(r_t0, v1 -% r_b0);
-                    m1_1 = neonTbl(r_t1, v1 -% r_b1);
-                    m2_1 = neonTbl(r_t2, v1 -% r_b2);
+                    m0_1 = rangeLookup(r_t0, v1, r_b0);
+                    m1_1 = rangeLookup(r_t1, v1, r_b1);
+                    m2_1 = rangeLookup(r_t2, v1, r_b2);
 
-                    m0_2 = neonTbl(r_t0, v2 -% r_b0);
-                    m1_2 = neonTbl(r_t1, v2 -% r_b1);
-                    m2_2 = neonTbl(r_t2, v2 -% r_b2);
+                    m0_2 = rangeLookup(r_t0, v2, r_b0);
+                    m1_2 = rangeLookup(r_t1, v2, r_b1);
+                    m2_2 = rangeLookup(r_t2, v2, r_b2);
 
-                    m0_3 = neonTbl(r_t0, v3 -% r_b0);
-                    m1_3 = neonTbl(r_t1, v3 -% r_b1);
-                    m2_3 = neonTbl(r_t2, v3 -% r_b2);
+                    m0_3 = rangeLookup(r_t0, v3, r_b0);
+                    m1_3 = rangeLookup(r_t1, v3, r_b1);
+                    m2_3 = rangeLookup(r_t2, v3, r_b2);
 
-                    m0_4 = neonTbl(r_t0, v4 -% r_b0);
-                    m1_4 = neonTbl(r_t1, v4 -% r_b1);
-                    m2_4 = neonTbl(r_t2, v4 -% r_b2);
+                    m0_4 = rangeLookup(r_t0, v4, r_b0);
+                    m1_4 = rangeLookup(r_t1, v4, r_b1);
+                    m2_4 = rangeLookup(r_t2, v4, r_b2);
                 } else {
                     const l1 = v1 & low_mask;
                     const h1 = v1 >> @splat(4);
-                    m0_1 = neonTbl(lo0, l1) & neonTbl(hi0, h1);
-                    m1_1 = neonTbl(lo1, l1) & neonTbl(hi1, h1);
-                    m2_1 = neonTbl(lo2, l1) & neonTbl(hi2, h1);
+                    m0_1 = nibbleLookup(lo0, l1) & nibbleLookup(hi0, h1);
+                    m1_1 = nibbleLookup(lo1, l1) & nibbleLookup(hi1, h1);
+                    m2_1 = nibbleLookup(lo2, l1) & nibbleLookup(hi2, h1);
 
                     const l2 = v2 & low_mask;
                     const h2 = v2 >> @splat(4);
-                    m0_2 = neonTbl(lo0, l2) & neonTbl(hi0, h2);
-                    m1_2 = neonTbl(lo1, l2) & neonTbl(hi1, h2);
-                    m2_2 = neonTbl(lo2, l2) & neonTbl(hi2, h2);
+                    m0_2 = nibbleLookup(lo0, l2) & nibbleLookup(hi0, h2);
+                    m1_2 = nibbleLookup(lo1, l2) & nibbleLookup(hi1, h2);
+                    m2_2 = nibbleLookup(lo2, l2) & nibbleLookup(hi2, h2);
 
                     const l3 = v3 & low_mask;
                     const h3 = v3 >> @splat(4);
-                    m0_3 = neonTbl(lo0, l3) & neonTbl(hi0, h3);
-                    m1_3 = neonTbl(lo1, l3) & neonTbl(hi1, h3);
-                    m2_3 = neonTbl(lo2, l3) & neonTbl(hi2, h3);
+                    m0_3 = nibbleLookup(lo0, l3) & nibbleLookup(hi0, h3);
+                    m1_3 = nibbleLookup(lo1, l3) & nibbleLookup(hi1, h3);
+                    m2_3 = nibbleLookup(lo2, l3) & nibbleLookup(hi2, h3);
 
                     const l4 = v4 & low_mask;
                     const h4 = v4 >> @splat(4);
-                    m0_4 = neonTbl(lo0, l4) & neonTbl(hi0, h4);
-                    m1_4 = neonTbl(lo1, l4) & neonTbl(hi1, h4);
-                    m2_4 = neonTbl(lo2, l4) & neonTbl(hi2, h4);
+                    m0_4 = nibbleLookup(lo0, l4) & nibbleLookup(hi0, h4);
+                    m1_4 = nibbleLookup(lo1, l4) & nibbleLookup(hi1, h4);
+                    m2_4 = nibbleLookup(lo2, l4) & nibbleLookup(hi2, h4);
                 }
 
                 const c0 = m0_0 & std.simd.mergeShift(m1_0, m1_1, 1) & std.simd.mergeShift(m2_0, m2_1, 2);
@@ -511,15 +682,13 @@ pub const AltSmallPrefilter = struct {
 
                 const any_c = (c0 | c1) | (c2 | c3);
                 const any_all = if (watch_nul) (any_c | ((z0 | z1) | (z2 | z3))) else any_c;
-                const any_h: [2]u64 = @bitCast(any_all);
-                if ((any_h[0] | any_h[1]) != 0) {
+                if (anyNonZero(any_all)) {
                     @branchHint(.unlikely);
                     const cs = [4]V{ c0, c1, c2, c3 };
                     const zs = [4]V{ z0, z1, z2, z3 };
                     inline for (0..4) |k| {
-                        const kh: [2]u64 = @bitCast(if (watch_nul) (cs[k] | zs[k]) else cs[k]);
-                        if ((kh[0] | kh[1]) != 0) {
-                            switch (self.verifyBlock(haystack, at + k * 16, max_at, cs[k], zs[k], watch_nul, nul_out, verifier)) {
+                        if (anyNonZero(if (watch_nul) (cs[k] | zs[k]) else cs[k])) {
+                            switch (self.verifyBlock(haystack, at + k * vec_len, max_at, cs[k], zs[k], watch_nul, nul_out, verifier)) {
                                 .match => |m| return m,
                                 .nul => return null,
                                 .none => {},
@@ -532,24 +701,23 @@ pub const AltSmallPrefilter = struct {
                 m1_0 = m1_4;
                 m2_0 = m2_4;
                 z0 = z4;
-                at += 64;
+                at += loop_stride;
             }
         }
 
-        // Remaining 16B vector blocks
-        while (at <= max_at and at + 18 <= haystack.len) {
-            const v0: V = haystack[at..][0..16].*;
-            const v1: V = haystack[at + 1 ..][0..16].*;
-            const v2: V = haystack[at + 2 ..][0..16].*;
+        // Remaining single-vector blocks
+        while (at <= max_at and at + vec_len + 2 <= haystack.len) {
+            const v0: V = haystack[at..][0..vec_len].*;
+            const v1: V = haystack[at + 1 ..][0..vec_len].*;
+            const v2: V = haystack[at + 2 ..][0..vec_len].*;
             const c0: V = if (comptime use_range16)
-                neonTbl(r_t0, v0 -% r_b0) & neonTbl(r_t1, v1 -% r_b1) & neonTbl(r_t2, v2 -% r_b2)
+                rangeLookup(r_t0, v0, r_b0) & rangeLookup(r_t1, v1, r_b1) & rangeLookup(r_t2, v2, r_b2)
             else
-                (neonTbl(lo0, v0 & low_mask) & neonTbl(hi0, v0 >> @splat(4))) &
-                    (neonTbl(lo1, v1 & low_mask) & neonTbl(hi1, v1 >> @splat(4))) &
-                    (neonTbl(lo2, v2 & low_mask) & neonTbl(hi2, v2 >> @splat(4)));
+                (nibbleLookup(lo0, v0 & low_mask) & nibbleLookup(hi0, v0 >> @splat(4))) &
+                    (nibbleLookup(lo1, v1 & low_mask) & nibbleLookup(hi1, v1 >> @splat(4))) &
+                    (nibbleLookup(lo2, v2 & low_mask) & nibbleLookup(hi2, v2 >> @splat(4)));
             const z0: V = if (watch_nul) @select(u8, v0 == zero, ff, zero) else zero;
-            const any_h: [2]u64 = @bitCast(if (watch_nul) (c0 | z0) else c0);
-            if ((any_h[0] | any_h[1]) != 0) {
+            if (anyNonZero(if (watch_nul) (c0 | z0) else c0)) {
                 @branchHint(.unlikely);
                 switch (self.verifyBlock(haystack, at, max_at, c0, z0, watch_nul, nul_out, verifier)) {
                     .match => |m| return m,
@@ -557,7 +725,7 @@ pub const AltSmallPrefilter = struct {
                     .none => {},
                 }
             }
-            at += 16;
+            at += vec_len;
         }
 
         // Scalar tail
@@ -584,7 +752,7 @@ pub const AltSmallPrefilter = struct {
                         const check_from = @min(haystack.len, at);
                         const check_end = @min(haystack.len, match_end);
                         if (check_from < check_end) {
-                            if (memchr.find(16, haystack[0..check_end], check_from, 0)) |z| {
+                            if (memchr.find(vec_len, haystack[0..check_end], check_from, 0)) |z| {
                                 nul_out.* = z;
                                 return null;
                             }
@@ -596,7 +764,7 @@ pub const AltSmallPrefilter = struct {
         }
 
         if (watch_nul and at < haystack.len) {
-            if (memchr.find(16, haystack, at, 0)) |z| nul_out.* = z;
+            if (memchr.find(vec_len, haystack, at, 0)) |z| nul_out.* = z;
         }
         return null;
     }

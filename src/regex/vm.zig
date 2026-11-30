@@ -701,7 +701,7 @@ pub const Regex = struct {
                 return hit.end;
             }
         }
-        if (comptime prefilter_mod.has_neon_tbl) {
+        if (comptime prefilter_mod.has_alt_small_simd) {
             if (self.alt_small_prefilter) |*asp| {
                 if (self.alt_is_prefix and !self.alt_is_exact and self.precomputed_dfa != null) {
                     var unused_nul: ?usize = null;
@@ -740,7 +740,7 @@ pub const Regex = struct {
     pub fn findEndWatched(self: *const Regex, haystack: []const u8, start: usize, mode: MatchMode, nul: *?usize) ?usize {
         if (start > haystack.len) return null;
         if (!self.anchored_start) {
-            if (comptime prefilter_mod.has_neon_tbl) {
+            if (comptime prefilter_mod.has_alt_small_simd) {
                 if (self.alt_small_prefilter) |*asp| {
                     if (self.alt_is_prefix and !self.alt_is_exact and self.precomputed_dfa != null) {
                         const m = self.findAltSmall(asp, haystack, start, .earliest, null, null, true, nul) orelse return null;
@@ -1185,7 +1185,7 @@ pub const Regex = struct {
                     }
                     return null;
                 }
-                if (comptime prefilter_mod.has_neon_tbl) {
+                if (comptime prefilter_mod.has_alt_small_simd) {
                     if (self.alt_small_prefilter) |*asp| {
                         if (mode == .leftmost_first or asp.min_len == asp.max_len) {
                             var unused_nul: ?usize = null;
@@ -1208,7 +1208,7 @@ pub const Regex = struct {
             var cached_win_end: usize = std.math.maxInt(usize);
             if (self.alt_is_prefix) {
                 if (self.precomputed_dfa) |dfa| {
-                    if (comptime prefilter_mod.has_neon_tbl) {
+                    if (comptime prefilter_mod.has_alt_small_simd) {
                         if (self.alt_small_prefilter) |*asp| {
                             var unused_nul: ?usize = null;
                             return self.findAltSmall(asp, haystack, pos, mode, steps, scratch, false, &unused_nul);
@@ -1451,7 +1451,7 @@ pub const Regex = struct {
         comptime watch_nul: bool,
         nul: *?usize,
     ) ?Match {
-        if (comptime !prefilter_mod.has_neon_tbl) unreachable;
+        if (comptime !prefilter_mod.has_alt_small_simd) unreachable;
         if (asp.has_uniform_chains) {
             return asp.findVerified(haystack, start, watch_nul, nul, UniformChainVerifier{ .asp = asp });
         }
@@ -4110,7 +4110,7 @@ pub const Regex = struct {
                 var cached_win_end: usize = std.math.maxInt(usize);
                 if (self.alt_is_prefix) {
                     if (self.precomputed_dfa) |dfa| {
-                        if (comptime prefilter_mod.has_neon_tbl) {
+                        if (comptime prefilter_mod.has_alt_small_simd) {
                             if (self.alt_small_prefilter) |*asp| {
                                 return self.findAltSmall(asp, haystack, pos, .earliest, null, null, true, nul);
                             }
@@ -5926,7 +5926,7 @@ fn detectPrefixAnyTail(self: *const Regex) ?PrefixAnyTail {
 
 /// Vectorized single-byte literal prefilter fused with contiguous predecessor/successor byte-range checks.
 /// Eliminates high-frequency single-byte false hits (e.g., `[0x80..0xBF]_[0-9]` or `[a-z]=[0-9]`) directly in SIMD.
-const ByteContextPrefilter = struct {
+pub const ByteContextPrefilter = struct {
     lit: u8,
     has_prev: bool,
     prev_lo: u8,
@@ -6001,6 +6001,30 @@ const ByteContextPrefilter = struct {
         return m;
     }
 
+    inline fn firstVecBit(comptime width: comptime_int, m: @Vector(width, bool)) ?usize {
+        if (comptime builtin.cpu.arch == .aarch64 and width == 16) {
+            const flags: @Vector(16, u8) = @select(u8, m, @as(@Vector(16, u8), @splat(0xFF)), @as(@Vector(16, u8), @splat(0)));
+            const nmask = memchr.nibbleMask(flags);
+            if (nmask == 0) return null;
+            return @as(usize, @ctz(nmask)) >> 2;
+        } else {
+            // Zig normalizes `@bitCast(@Vector(width, bool))` -> `u<width>` to LSB-first
+            // (lane 0 == bit 0) on both little-endian and big-endian targets.
+            const MaskInt = @Int(.unsigned, width);
+            comptime {
+                var v0: @Vector(width, bool) = @splat(false);
+                v0[0] = true;
+                if (@as(MaskInt, @bitCast(v0)) != 1) @compileError("expected LSB-first bool vector bitcast");
+                var v_last: @Vector(width, bool) = @splat(false);
+                v_last[width - 1] = true;
+                if (@as(MaskInt, @bitCast(v_last)) != (@as(MaskInt, 1) << (width - 1))) @compileError("expected LSB-first bool vector bitcast");
+            }
+            const bits: MaskInt = @bitCast(m);
+            if (bits == 0) return null;
+            return @as(usize, @ctz(bits));
+        }
+    }
+
     fn scanLoop(
         self: ByteContextPrefilter,
         haystack: []const u8,
@@ -6033,35 +6057,18 @@ const ByteContextPrefilter = struct {
                 inline for (0..4) |k| {
                     if (@reduce(.Or, masks[k])) {
                         const at = i + k * width;
-                        const h_mask = self.vecHitMask(width, haystack, at, has_p, has_n);
-                        if (comptime builtin.cpu.arch.endian() == .little) {
-                            const MaskInt = @Int(.unsigned, width);
-                            const hbits: MaskInt = @bitCast(h_mask);
-                            if (watch_nul) {
-                                const v_cur: V = haystack[at..][0..width].*;
-                                const zbits: MaskInt = @bitCast(v_cur == zero_v);
-                                if (zbits != 0) {
-                                    const zrel: usize = @ctz(zbits);
-                                    if (hbits == 0 or zrel < @as(usize, @ctz(hbits))) {
-                                        nul.* = at + zrel;
-                                        return null;
-                                    }
+                        const h_mask = if (watch_nul) self.vecHitMask(width, haystack, at, has_p, has_n) else masks[k];
+                        if (watch_nul) {
+                            const v_cur: V = haystack[at..][0..width].*;
+                            if (firstVecBit(width, v_cur == zero_v)) |zrel| {
+                                if (firstVecBit(width, h_mask)) |hrel| {
+                                    if (hrel < zrel) return at + hrel;
                                 }
+                                nul.* = at + zrel;
+                                return null;
                             }
-                            if (hbits != 0) return at + @as(usize, @ctz(hbits));
-                        } else {
-                            if (watch_nul) {
-                                const v_cur: V = haystack[at..][0..width].*;
-                                if (std.simd.firstTrue(v_cur == zero_v)) |zrel| {
-                                    if (std.simd.firstTrue(h_mask)) |hrel| {
-                                        if (hrel < zrel) return at + @as(usize, hrel);
-                                    }
-                                    nul.* = at + @as(usize, zrel);
-                                    return null;
-                                }
-                            }
-                            if (std.simd.firstTrue(h_mask)) |hrel| return at + @as(usize, hrel);
                         }
+                        if (firstVecBit(width, h_mask)) |hrel| return at + hrel;
                     }
                 }
             }
@@ -6074,32 +6081,16 @@ const ByteContextPrefilter = struct {
             const comb = if (watch_nul) h_mask | (v_cur == zero_v) else h_mask;
             if (@reduce(.Or, comb)) {
                 @branchHint(.unlikely);
-                if (comptime builtin.cpu.arch.endian() == .little) {
-                    const MaskInt = @Int(.unsigned, width);
-                    const hbits: MaskInt = @bitCast(h_mask);
-                    if (watch_nul) {
-                        const zbits: MaskInt = @bitCast(v_cur == zero_v);
-                        if (zbits != 0) {
-                            const zrel: usize = @ctz(zbits);
-                            if (hbits == 0 or zrel < @as(usize, @ctz(hbits))) {
-                                nul.* = i + zrel;
-                                return null;
-                            }
+                if (watch_nul) {
+                    if (firstVecBit(width, v_cur == zero_v)) |zrel| {
+                        if (firstVecBit(width, h_mask)) |hrel| {
+                            if (hrel < zrel) return i + hrel;
                         }
+                        nul.* = i + zrel;
+                        return null;
                     }
-                    if (hbits != 0) return i + @as(usize, @ctz(hbits));
-                } else {
-                    if (watch_nul) {
-                        if (std.simd.firstTrue(v_cur == zero_v)) |zrel| {
-                            if (std.simd.firstTrue(h_mask)) |hrel| {
-                                if (hrel < zrel) return i + @as(usize, hrel);
-                            }
-                            nul.* = i + @as(usize, zrel);
-                            return null;
-                        }
-                    }
-                    if (std.simd.firstTrue(h_mask)) |hrel| return i + @as(usize, hrel);
                 }
+                if (firstVecBit(width, h_mask)) |hrel| return i + hrel;
             }
             i += width;
         }

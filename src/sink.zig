@@ -72,6 +72,11 @@ pub const ResumeState = struct {
     deadline_armed: bool = false,
     skip_begin: bool = false,
     raw_resume_at: u64 = 0,
+    paused: bool = false,
+    after_left: u32 = 0,
+    has_sunk: bool = false,
+    last_abs_end: u64 = 0,
+    nul_offset: ?u64 = null,
 };
 
 /// Reason why the search stopped.
@@ -208,6 +213,8 @@ pub const Summary = struct {
     matches: u64 = 0,
     bytes_read_raw: u64 = 0,
     sources_failed: u64 = 0,
+    /// True when a multi-source traversal/archive search stopped early due to a budget, depth/entry cap, or cancellation.
+    incomplete: bool = false,
 };
 
 /// End of a single source. Emitted even when there are no matches.
@@ -440,7 +447,8 @@ fn noopFinish(_: *anyopaque, _: Result) bool {
 }
 
 /// Single-input, context-free pull iterator. `M` is a matcher pointer such as `*Finder`.
-/// `Line.bytes` points into `haystack` and remains valid as long as `haystack` is valid; calling `next` does not invalidate previous lines.
+/// `Line.bytes` points into `haystack` and remains valid as long as `haystack` is valid.
+/// `Line.matches` and lossy `Line.text` (when `bytes` is invalid UTF-8) remain valid until the next `next()` call.
 pub fn SliceIter(comptime M: type) type {
     return struct {
         matcher: M,
@@ -451,6 +459,8 @@ pub fn SliceIter(comptime M: type) type {
         numbered_at: usize = 0,
         line_no: u64 = 1,
         done: bool = false,
+        last_span: [1]Span = undefined,
+        text_buf: [1024]u8 = undefined,
 
         const Iter = @This();
 
@@ -511,20 +521,46 @@ pub fn SliceIter(comptime M: type) type {
             const mstart = @min(found.start, content_end) - start;
             const mend = @max(mstart, @min(found.end, content_end) - start);
             const raw = self.haystack[start..content_end];
-            const units = @import("codec/encoding.zig").utf16Span(raw, mstart, mend);
+            const enc = @import("codec/encoding.zig");
+            const units = enc.utf16Span(raw, mstart, mend);
+            const text: []const u8 = if (enc.validUtf8(raw)) raw else blk: {
+                const need = enc.lossyLen(raw);
+                if (need <= self.text_buf.len) {
+                    break :blk self.text_buf[0..enc.writeLossy(raw, &self.text_buf)];
+                }
+                // Prefix-truncate lossy output so `Line.text` is always valid UTF-8 even without an allocator.
+                var fit_in: usize = 0;
+                var fit_out: usize = 0;
+                while (fit_in < raw.len) {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(raw[fit_in]) catch 0;
+                    if (seq_len > 0 and fit_in + seq_len <= raw.len and (std.unicode.utf8Decode(raw[fit_in .. fit_in + seq_len]) catch null) != null) {
+                        if (fit_out + seq_len > self.text_buf.len) break;
+                        fit_in += seq_len;
+                        fit_out += seq_len;
+                    } else {
+                        if (fit_out + 3 > self.text_buf.len) break;
+                        fit_in += 1;
+                        fit_out += 3;
+                    }
+                }
+                break :blk self.text_buf[0..enc.writeLossy(raw[0..fit_in], &self.text_buf)];
+            };
+            self.last_span[0] = .{
+                .start = mstart,
+                .end = mend,
+                .pattern_id = found.pattern_id,
+                .u16_start = units.start,
+                .u16_end = units.end,
+            };
             return .{
                 .bytes = raw,
-                .text = raw,
+                .text = text,
                 .raw = raw,
                 .offset = start,
+                .raw_offset = start,
                 .number = number,
-                .match = .{
-                    .start = mstart,
-                    .end = mend,
-                    .pattern_id = found.pattern_id,
-                    .u16_start = units.start,
-                    .u16_end = units.end,
-                },
+                .match = self.last_span[0],
+                .matches = &self.last_span,
                 .column = @as(u64, mstart) + 1,
                 .u16_column = units.start + 1,
                 .line_len = content_end - start,

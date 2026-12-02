@@ -165,7 +165,6 @@ fn readVirtualFileBounded(
             out.deinit(allocator);
             return null;
         };
-        if (n < want) break;
     }
     return out.toOwnedSlice(allocator) catch {
         out.deinit(allocator);
@@ -295,7 +294,7 @@ fn allowFileByGlobsAndTypes(
     var any_positive = false;
     var decision: ?bool = null;
     for (user_globs) |item| {
-        if (!item.negated) any_positive = true;
+        if (!item.negated and !item.dir_only) any_positive = true;
         if (glob_mod.matches(item, rel, base, false)) decision = !item.negated;
     }
     if (decision) |kept| return kept;
@@ -374,7 +373,6 @@ fn walkVirtualDir(
                 .kind = entry.kind,
             });
         }
-        if (n < batch.len) break;
     }
 
     for (dir_entries.items) |entry| {
@@ -616,11 +614,6 @@ const VirtualReadCtx = struct {
                 return 0;
             }
         }
-        // Short read into a large pipeline buffer means the virtual source reached EOF
-        // (also guards against stateless mock VTable.read implementations that do not advance an offset).
-        if (n < dest.len) {
-            self.at_eof = true;
-        }
         return n;
     }
 };
@@ -661,10 +654,9 @@ fn searchSingleVirtualFile(
     };
     defer src.close(io, file_h);
 
-    const is_event = @hasDecl(S, "event");
-    const effective_cfg = if (is_event) config_mod.serviceConfig(file_cfg) else file_cfg;
-
-    var adapter = FileSinkAdapter(S).init(sink, item.rel_path, effective_cfg);
+    // `file_cfg` has already been materialized via `serviceConfig` / `normalizeConfig` once per request
+    // in `searchTree` and narrowed via `applyRemainingBudgets`.
+    var adapter = FileSinkAdapter(S).init(sink, item.rel_path, file_cfg);
     var rctx = VirtualReadCtx{
         .src = src,
         .io = io,
@@ -675,20 +667,149 @@ fn searchSingleVirtualFile(
     matcher_mod.validateMatcher(@TypeOf(matcher_ptr));
     state_mod.resetStats(matcher_ptr);
 
+    if (max_filesize != null) {
+        // Stage events in memory before delivering to `sink` so files that exceed `max_filesize`
+        // mid-stream never leak `begin`/`match`/`end` events or corrupt request budgets.
+        var file_arena = std.heap.ArenaAllocator.init(allocator);
+        defer file_arena.deinit();
+
+        var capture = FileCaptureSink{ .arena = file_arena.allocator() };
+        const res = try pipeline_mod.drive(
+            FileCaptureSink,
+            allocator,
+            &capture,
+            matcher_ptr,
+            file_cfg,
+            item.rel_path,
+            VirtualReadCtx.read,
+            &rctx,
+        );
+        if (capture.oom) return error.OutOfMemory;
+        if (rctx.exceeded_filesize) return;
+
+        var effective_res = res;
+        var replayed_matched_lines: u64 = 0;
+        var replayed_matches: u64 = 0;
+        var replayed_output_bytes: u64 = 0;
+        var skip_target: ?u64 = null;
+        var any_skipped = false;
+        var finish_called = false;
+
+        for (capture.events.items) |ev| {
+            switch (ev) {
+                .begin => |name| {
+                    if (!adapter.begin(name)) {
+                        switch (adapter.controlAction()) {
+                            .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                            else => break,
+                        }
+                    }
+                },
+                .matched => |line| {
+                    if (skip_target) |t| {
+                        const line_end_est = line.offset +| line.line_len +| 1;
+                        if (line_end_est <= t) {
+                            any_skipped = true;
+                            continue;
+                        }
+                    }
+                    replayed_matched_lines += 1;
+                    replayed_matches += @max(@as(u64, 1), @as(u64, @intCast(line.matches.len)));
+                    const line_cost: u64 = @max(@max(line.bytes.len, @as(usize, if (line.replaced) |r| r.len else 0)), 1);
+                    replayed_output_bytes += line_cost;
+                    if (!adapter.matched(line)) {
+                        switch (adapter.controlAction()) {
+                            .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                            else => break,
+                        }
+                    }
+                },
+                .context => |line| {
+                    if (skip_target) |t| {
+                        const line_end_est = line.offset +| line.line_len +| 1;
+                        if (line_end_est <= t) {
+                            any_skipped = true;
+                            continue;
+                        }
+                    }
+                    const line_cost: u64 = @max(@max(line.bytes.len, @as(usize, if (line.replaced) |r| r.len else 0)), 1);
+                    replayed_output_bytes += line_cost;
+                    if (!adapter.context(line)) {
+                        switch (adapter.controlAction()) {
+                            .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                            else => break,
+                        }
+                    }
+                },
+                .context_break => {
+                    if (!adapter.contextBreak()) {
+                        switch (adapter.controlAction()) {
+                            .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                            else => break,
+                        }
+                    }
+                },
+                .binary => |off| {
+                    if (!adapter.binary(off)) break;
+                },
+                .progress => |p| {
+                    if (!adapter.progress(p.bytes, p.matches, p.matched_lines)) {
+                        switch (adapter.controlAction()) {
+                            .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                            else => break,
+                        }
+                    }
+                },
+                .heartbeat => |hb| {
+                    if (!adapter.heartbeat(hb.bytes, hb.matches, hb.matched_lines)) {
+                        switch (adapter.controlAction()) {
+                            .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                            else => break,
+                        }
+                    }
+                },
+                .finish => |fin| {
+                    effective_res = fin;
+                    if (any_skipped) {
+                        effective_res.matched_lines = replayed_matched_lines;
+                        effective_res.matches = replayed_matches;
+                        effective_res.output_bytes = replayed_output_bytes;
+                    }
+                    finish_called = true;
+                    _ = adapter.finish(effective_res);
+                },
+            }
+        }
+        if (any_skipped and !finish_called) {
+            effective_res.matched_lines = replayed_matched_lines;
+            effective_res.matches = replayed_matches;
+            effective_res.output_bytes = replayed_output_bytes;
+        }
+        if (adapter.stopped_by_sink) {
+            effective_res.outcome = .stopped;
+            if (adapter.control() == .pause) {
+                effective_res.paused = true;
+                incomplete.* = true;
+            }
+            stopped_by_sink.* = true;
+        }
+        if (!finish_called) {
+            _ = adapter.finish(effective_res);
+        }
+        accumulateResult(summary, effective_res);
+        return;
+    }
+
     const res = try pipeline_mod.drive(
         FileSinkAdapter(S),
         allocator,
         &adapter,
         matcher_ptr,
-        effective_cfg,
+        file_cfg,
         item.rel_path,
         VirtualReadCtx.read,
         &rctx,
     );
-
-    if (rctx.exceeded_filesize) {
-        return;
-    }
 
     accumulateResult(summary, res);
     if (adapter.stopped_by_sink) {
@@ -980,7 +1101,6 @@ fn ParallelTreeContext(comptime SinkType: type, comptime MatcherPtrType: type) t
             };
             defer self.src.close(self.io, file_h);
 
-            const is_event = @hasDecl(SinkType, "event");
             var file_cfg = self.config.search;
             if (file_cfg.buffer_size == config_mod.SearchConfig.default_buffer_size and self.worker_count > 1) {
                 file_cfg.buffer_size = config_mod.SearchConfig.optimalBufferSize(self.worker_count);
@@ -1005,7 +1125,7 @@ fn ParallelTreeContext(comptime SinkType: type, comptime MatcherPtrType: type) t
             if (file_cfg.stop == null) {
                 file_cfg.stop = &self.internal_stop;
             }
-            const effective_cfg = if (is_event) config_mod.serviceConfig(file_cfg) else file_cfg;
+            const effective_cfg = file_cfg;
 
             var file_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer file_arena.deinit();
@@ -1085,42 +1205,113 @@ fn ParallelTreeContext(comptime SinkType: type, comptime MatcherPtrType: type) t
             var effective_res = res;
             var replayed_matched_lines: u64 = 0;
             var replayed_matches: u64 = 0;
+            var replayed_output_bytes: u64 = 0;
             var finish_called = false;
             var capped_by_results = false;
+            var capped_by_output = false;
+            var capped_resume_at: ?u64 = null;
+            var skip_target: ?u64 = null;
+            var any_skipped = false;
 
             for (capture.events.items) |ev| {
                 switch (ev) {
                     .begin => |name| {
-                        if (!adapter.begin(name)) break;
+                        if (!adapter.begin(name)) {
+                            switch (adapter.controlAction()) {
+                                .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                                else => break,
+                            }
+                        }
                     },
                     .matched => |line| {
+                        if (skip_target) |t| {
+                            const line_end_est = line.offset +| line.line_len +| 1;
+                            if (line_end_est <= t) {
+                                any_skipped = true;
+                                continue;
+                            }
+                        }
                         if (self.config.search.max_results) |max_res| {
                             if (self.summary.matched_lines + replayed_matched_lines >= max_res) {
                                 capped_by_results = true;
+                                capped_resume_at = line.offset;
+                                break;
+                            }
+                        }
+                        const line_cost: u64 = @max(@max(line.bytes.len, @as(usize, if (line.replaced) |r| r.len else 0)), 1);
+                        if (self.config.search.max_output_bytes) |max_out| {
+                            if (self.summary.bytes_printed + replayed_output_bytes + line_cost > max_out) {
+                                capped_by_output = true;
                                 break;
                             }
                         }
                         replayed_matched_lines += 1;
                         replayed_matches += @max(@as(u64, 1), @as(u64, @intCast(line.matches.len)));
-                        if (!adapter.matched(line)) break;
+                        replayed_output_bytes += line_cost;
+                        if (!adapter.matched(line)) {
+                            switch (adapter.controlAction()) {
+                                .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                                else => break,
+                            }
+                        }
                     },
                     .context => |line| {
-                        if (!adapter.context(line)) break;
+                        if (skip_target) |t| {
+                            const line_end_est = line.offset +| line.line_len +| 1;
+                            if (line_end_est <= t) {
+                                any_skipped = true;
+                                continue;
+                            }
+                        }
+                        const line_cost: u64 = @max(@max(line.bytes.len, @as(usize, if (line.replaced) |r| r.len else 0)), 1);
+                        if (self.config.search.max_output_bytes) |max_out| {
+                            if (self.summary.bytes_printed + replayed_output_bytes + line_cost > max_out) {
+                                capped_by_output = true;
+                                break;
+                            }
+                        }
+                        replayed_output_bytes += line_cost;
+                        if (!adapter.context(line)) {
+                            switch (adapter.controlAction()) {
+                                .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                                else => break,
+                            }
+                        }
                     },
                     .context_break => {
-                        if (!adapter.contextBreak()) break;
+                        if (!adapter.contextBreak()) {
+                            switch (adapter.controlAction()) {
+                                .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                                else => break,
+                            }
+                        }
                     },
                     .binary => |off| {
                         if (!adapter.binary(off)) break;
                     },
                     .progress => |p| {
-                        if (!adapter.progress(p.bytes, p.matches, p.matched_lines)) break;
+                        if (!adapter.progress(p.bytes, p.matches, p.matched_lines)) {
+                            switch (adapter.controlAction()) {
+                                .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                                else => break,
+                            }
+                        }
                     },
                     .heartbeat => |hb| {
-                        if (!adapter.heartbeat(hb.bytes, hb.matches, hb.matched_lines)) break;
+                        if (!adapter.heartbeat(hb.bytes, hb.matches, hb.matched_lines)) {
+                            switch (adapter.controlAction()) {
+                                .skip_to => |t| skip_target = @max(skip_target orelse 0, t),
+                                else => break,
+                            }
+                        }
                     },
                     .finish => |fin| {
                         effective_res = fin;
+                        if (any_skipped) {
+                            effective_res.matched_lines = replayed_matched_lines;
+                            effective_res.matches = replayed_matches;
+                            effective_res.output_bytes = replayed_output_bytes;
+                        }
                         finish_called = true;
                         _ = adapter.finish(effective_res);
                     },
@@ -1130,12 +1321,29 @@ fn ParallelTreeContext(comptime SinkType: type, comptime MatcherPtrType: type) t
             if (capped_by_results) {
                 effective_res.matched_lines = replayed_matched_lines;
                 effective_res.matches = replayed_matches;
+                effective_res.output_bytes = replayed_output_bytes;
                 effective_res.partial = true;
                 effective_res.limit_hit = .max_results;
+                effective_res.resume_at = capped_resume_at orelse effective_res.resume_at;
                 effective_res.scanned_all = false;
                 self.incomplete.* = true;
+                markSummaryIncomplete(self.summary);
                 self.internal_stop.store(true, .release);
                 handle.stop();
+            } else if (capped_by_output) {
+                effective_res.matched_lines = replayed_matched_lines;
+                effective_res.matches = replayed_matches;
+                effective_res.output_bytes = replayed_output_bytes;
+                effective_res.partial = true;
+                effective_res.scanned_all = false;
+                self.incomplete.* = true;
+                markSummaryIncomplete(self.summary);
+                self.internal_stop.store(true, .release);
+                handle.stop();
+            } else if (any_skipped and !finish_called) {
+                effective_res.matched_lines = replayed_matched_lines;
+                effective_res.matches = replayed_matches;
+                effective_res.output_bytes = replayed_output_bytes;
             }
             if (adapter.stopped_by_sink) {
                 effective_res.outcome = .stopped;
@@ -1197,11 +1405,15 @@ pub fn searchTree(
     src: source_mod.Source,
     root_path: []const u8,
     matcher_ptr: anytype,
-    config: TreeConfig,
+    raw_config: TreeConfig,
 ) !sink_mod.Summary {
     const SinkType = if (S == void) EmptySink else S;
     var empty_sink = EmptySink{};
     const eff_sink: *SinkType = if (S == void) &empty_sink else sink;
+
+    const is_event = @hasDecl(SinkType, "event");
+    var config = raw_config;
+    config.search = if (is_event) config_mod.serviceConfig(raw_config.search) else config_mod.normalizeConfig(raw_config.search);
 
     matcher_mod.validateMatcher(@TypeOf(matcher_ptr));
     try config_mod.validateBudgets(config.search);
@@ -1574,12 +1786,16 @@ pub fn searchTarStream(
     sink: *S,
     reader: *std.Io.Reader,
     matcher_ptr: anytype,
-    config: TreeConfig,
+    raw_config: TreeConfig,
 ) !sink_mod.Summary {
     _ = io;
     const SinkType = if (S == void) EmptySink else S;
     var empty_sink = EmptySink{};
     const eff_sink: *SinkType = if (S == void) &empty_sink else sink;
+
+    const is_event = @hasDecl(SinkType, "event");
+    var config = raw_config;
+    config.search = if (is_event) config_mod.serviceConfig(raw_config.search) else config_mod.normalizeConfig(raw_config.search);
 
     matcher_mod.validateMatcher(@TypeOf(matcher_ptr));
     try config_mod.validateBudgets(config.search);
@@ -1710,17 +1926,14 @@ pub fn searchTarStream(
 
     const file_name_buf = try arena.alloc(u8, 4096);
     const link_name_buf = try arena.alloc(u8, 4096);
-    var diag = std.tar.Diagnostics{ .allocator = arena };
     var it = std.tar.Iterator.init(tar_reader, .{
         .file_name_buffer = file_name_buf,
         .link_name_buffer = link_name_buf,
-        .diagnostics = &diag,
     });
 
     var scratch = config_mod.Scratch.init(allocator);
     defer scratch.deinit();
 
-    const is_event = @hasDecl(SinkType, "event");
     var entry_count: usize = 0;
     var total_uncompressed: u64 = 0;
     var seen_entries: u64 = 0;
@@ -1774,6 +1987,12 @@ pub fn searchTarStream(
         };
         const file = maybe_file orelse break;
 
+        entry_count += 1;
+        if (entry_count > config.archive.max_entries) return error.ArchiveLimit;
+        if (file.size > config.archive.max_entry_bytes) return error.ArchiveLimit;
+        total_uncompressed = std.math.add(u64, total_uncompressed, file.size) catch return error.ArchiveLimit;
+        if (total_uncompressed > config.archive.max_total_bytes) return error.ArchiveLimit;
+
         if (file.kind == .sym_link) continue;
 
         const clean = (try archive_mod.sanitizeArchivePath(file.name)) orelse continue;
@@ -1796,12 +2015,6 @@ pub fn searchTarStream(
                 continue;
             }
         }
-
-        entry_count += 1;
-        if (entry_count > config.archive.max_entries) return error.ArchiveLimit;
-        if (file.size > config.archive.max_entry_bytes) return error.ArchiveLimit;
-        total_uncompressed = std.math.add(u64, total_uncompressed, file.size) catch return error.ArchiveLimit;
-        if (total_uncompressed > config.archive.max_total_bytes) return error.ArchiveLimit;
 
         if (seen_entries >= config.max_entries) {
             incomplete = true;
@@ -1857,8 +2070,7 @@ pub fn searchTarStream(
             break;
         }
 
-        const effective_cfg = if (is_event) config_mod.serviceConfig(file_cfg) else file_cfg;
-        var adapter = FileSinkAdapter(SinkType).init(eff_sink, clean, effective_cfg);
+        var adapter = FileSinkAdapter(SinkType).init(eff_sink, clean, file_cfg);
         var rctx = TarEntryReadCtx{
             .it = &it,
             .max_filesize = config.max_filesize,
@@ -1870,7 +2082,7 @@ pub fn searchTarStream(
             allocator,
             &adapter,
             matcher_ptr,
-            effective_cfg,
+            file_cfg,
             clean,
             TarEntryReadCtx.read,
             &rctx,

@@ -8440,6 +8440,618 @@ test "Scratch.reset trims buffers above high-water mark and keeps normal buffers
 const libwebgrep_case_sensitive = @import("../matcher.zig").CaseMode.sensitive;
 const libwebgrep_case_insensitive = @import("../matcher.zig").CaseMode.insensitive;
 
+test "audit P0 #1: buildReplacedCompiled clamps truncated multiline captures and avoids stack buffer overflow" {
+    const alloc = testing.allocator;
+
+    const ReplCap = struct {
+        alloc: std.mem.Allocator,
+        last_len: usize = 0,
+        hits: usize = 0,
+        pub fn event(self: *@This(), ev: Event) bool {
+            if (ev == .match) {
+                self.hits += 1;
+                if (ev.match.replaced) |r| self.last_len = r.len;
+            }
+            return true;
+        }
+    };
+
+    // PoC 1: default config `(?m)(a+\r\n)` with `$1$1$1` on `"a" ** 1365 ++ "\r\n"` (3 * 1367 = 4101 > 4096 stack scratch)
+    {
+        var doc = try alloc.alloc(u8, 1365 + 2);
+        defer alloc.free(doc);
+        @memset(doc[0..1365], 'a');
+        doc[1365] = '\r';
+        doc[1366] = '\n';
+
+        var re = try regex_mod.Regex.init(alloc, "(?m)(a+\\r\\n)", .{});
+        defer re.deinit();
+        var sink = ReplCap{ .alloc = alloc };
+        const res = try searchSourceSlice(ReplCap, &sink, "poc1", doc, &re, .{
+            .allocator = alloc,
+            .replacement = "$1$1$1",
+        });
+        try testing.expectEqual(@as(u64, 1), res.matched_lines);
+        try testing.expectEqual(@as(usize, 1), sink.hits);
+        try testing.expect(sink.last_len >= 4095);
+    }
+
+    // PoC 2: `(?m)(a+)` with `max_line_len = 100, replacement = "$1$1"` on `"a" ** 10_000 ++ "\n"`
+    {
+        var doc = try alloc.alloc(u8, 10_000 + 1);
+        defer alloc.free(doc);
+        @memset(doc[0..10_000], 'a');
+        doc[10_000] = '\n';
+
+        var re = try regex_mod.Regex.init(alloc, "(?m)(a+)", .{});
+        defer re.deinit();
+        var sink = ReplCap{ .alloc = alloc };
+        const res = try searchSourceSlice(ReplCap, &sink, "poc2", doc, &re, .{
+            .allocator = alloc,
+            .max_line_len = 100,
+            .replacement = "$1$1",
+        });
+        try testing.expectEqual(@as(u64, 1), res.matched_lines);
+        try testing.expectEqual(@as(usize, 200), sink.last_len);
+    }
+}
+
+test "audit P0 #4: StreamDecompressor.read handles max_decompressed_bytes = maxInt(u64) without overflow" {
+    const alloc = testing.allocator;
+    const gz = try decompress.compressGzipStoredAlloc(alloc, "alpha\nNEEDLE_MAX_U64\nomega\n");
+    defer alloc.free(gz);
+
+    var f = try Finder.init("NEEDLE_MAX_U64", .{});
+    var r = std.Io.Reader.fixed(gz);
+    var pull = try searcher.openReaderPull(alloc, &f, "gz-maxu64", &r, .{
+        .compression = .gzip,
+        .max_source_bytes = std.math.maxInt(u64),
+        .max_request_bytes = std.math.maxInt(u64),
+        .max_decompressed_bytes = std.math.maxInt(u64),
+    });
+    defer pull.deinit();
+
+    var hits: usize = 0;
+    while (try pull.next()) |ev| {
+        if (ev.kind == .match) hits += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "audit P1 #20: UTF-8 3x fold overlap, Regex long-line overlap, and no mid-line ^ false positive" {
+    const alloc = testing.allocator;
+
+    // 1. 3-byte Kelvin U+212A (\xE2\x84\xAA) matching Finder("k", ci, unicode_case=true) across buffer_size boundary
+    {
+        const doc = "xxxxxxxxxxxxxxx\xe2\x84\xaa\n"; // U+212A starts at byte 15, straddling buffer_size = 16
+        var f = try Finder.init("k", .{ .case = .insensitive, .unicode_case = true });
+        var r = std.Io.Reader.fixed(doc);
+        var hits: usize = 0;
+        const Sink = struct {
+            hits: *usize,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits.* += 1;
+                return true;
+            }
+        };
+        var s = Sink{ .hits = &hits };
+        const res = try searchSource(Sink, alloc, &s, &r, "kelvin", &f, .{
+            .buffer_size = 16,
+            .binary = .none,
+        });
+        try testing.expectEqual(@as(u64, 1), res.matched_lines);
+        try testing.expectEqual(@as(usize, 1), hits);
+    }
+
+    // 2. Regex match straddling long-line slide boundary (> max_line_len) must not be dropped
+    {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        try doc.appendNTimes(alloc, 'x', 60);
+        try doc.appendSlice(alloc, "ERROR_CODE_42");
+        try doc.appendNTimes(alloc, 'y', 80);
+        try doc.append(alloc, '\n');
+
+        var re = try regex_mod.Regex.init(alloc, "ERROR_CODE_42", .{});
+        defer re.deinit();
+        var r = std.Io.Reader.fixed(doc.items);
+        var hits: usize = 0;
+        const Sink = struct {
+            hits: *usize,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits.* += 1;
+                return true;
+            }
+        };
+        var s = Sink{ .hits = &hits };
+        const res = try searchSource(Sink, alloc, &s, &r, "long-re", &re, .{
+            .max_line_len = 64,
+            .buffer_size = 48,
+            .binary = .none,
+        });
+        try testing.expectEqual(@as(u64, 1), res.matched_lines);
+        try testing.expectEqual(@as(usize, 1), hits);
+    }
+
+    // 3. `^MID_TOKEN` must NOT falsely fire mid-line after `long_dropped > 0`
+    {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        try doc.appendNTimes(alloc, 'z', 200);
+        try doc.appendSlice(alloc, "MID_TOKEN");
+        try doc.appendNTimes(alloc, 'z', 200);
+        try doc.append(alloc, '\n');
+
+        var re = try regex_mod.Regex.init(alloc, "^MID_TOKEN", .{});
+        defer re.deinit();
+        var r = std.Io.Reader.fixed(doc.items);
+        var hits: usize = 0;
+        const Sink = struct {
+            hits: *usize,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits.* += 1;
+                return true;
+            }
+        };
+        var s = Sink{ .hits = &hits };
+        const res = try searchSource(Sink, alloc, &s, &r, "long-anchor", &re, .{
+            .max_line_len = 64,
+            .buffer_size = 48,
+            .binary = .none,
+        });
+        try testing.expectEqual(@as(u64, 0), res.matched_lines);
+        try testing.expectEqual(@as(usize, 0), hits);
+    }
+}
+
+test "audit P1 #22 & P2 #37: skip-read cap, resumeSourceSlice budget, post-replacement cap, empty-line charge, UTF-16LE override" {
+    const alloc = testing.allocator;
+
+    // 1. Unseekable reader with byte_range.start > max_source_bytes stops with .max_bytes
+    {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        try doc.appendNTimes(alloc, 'a', 4096);
+        try doc.appendSlice(alloc, "HIT\n");
+
+        var f = try Finder.init("HIT", .{});
+        var r = std.Io.Reader.fixed(doc.items);
+        const QuietEv = struct {
+            pub fn event(_: *@This(), _: Event) bool {
+                return true;
+            }
+        };
+        var s = QuietEv{};
+        const res = try searchSource(QuietEv, alloc, &s, &r, "skip-cap", &f, .{
+            .byte_range = .{ .start = 4096 },
+            .max_source_bytes = 256,
+            .buffer_size = 128,
+        });
+        try testing.expectEqual(sink_mod.LimitHit.max_bytes, res.limit_hit);
+        try testing.expectEqual(@as(u64, 0), res.matched_lines);
+        try testing.expect(res.bytes_read <= 256);
+    }
+
+    // 2. resumeSourceSlice respects remaining max_source_bytes instead of resetting budget
+    {
+        const doc = "HIT1\nxxxxxxxxxxxxxxxxxxxx\nHIT2\n";
+        var f = try Finder.init("HIT", .{});
+        const PauseFirst = struct {
+            hits: usize = 0,
+            pub fn event(self: *@This(), ev: Event) Flow {
+                if (ev == .match) {
+                    self.hits += 1;
+                    if (self.hits == 1) return .pause;
+                }
+                return .cont;
+            }
+        };
+        var s = PauseFirst{};
+        const r1 = try searchSourceSlice(PauseFirst, &s, "res-cap", doc, &f, .{
+            .max_source_bytes = 12,
+        });
+        try testing.expect(r1.paused);
+        const r2 = try resumeSourceSlice(PauseFirst, &s, "res-cap", doc, &f, .{
+            .max_source_bytes = 12,
+        }, r1);
+        try testing.expectEqual(sink_mod.LimitHit.max_bytes, r2.limit_hit);
+        try testing.expectEqual(@as(u64, 1), r2.matched_lines);
+    }
+
+    // 3. Post-replacement expansion blocked by max_output_bytes without allocating past cap
+    {
+        var f = try Finder.init("MATCH", .{});
+        const Counter = struct {
+            hits: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits += 1;
+                return true;
+            }
+        };
+        var s = Counter{};
+        const res = try searchSourceSlice(Counter, &s, "repl-cap", "MATCH\n", &f, .{
+            .allocator = alloc,
+            .replacement = "$0$0$0$0$0", // 25 bytes > max_output_bytes = 10
+            .max_output_bytes = 10,
+        });
+        try testing.expectEqual(@as(usize, 0), s.hits);
+        try testing.expect(res.partial);
+    }
+
+    // 4. Empty lines charge >= 1 byte against max_output_bytes
+    {
+        var doc_buf: [50]u8 = undefined;
+        @memset(&doc_buf, '\n');
+        const doc: []const u8 = &doc_buf;
+        var re = try regex_mod.Regex.init(alloc, "^$", .{});
+        defer re.deinit();
+        const Counter = struct {
+            hits: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits += 1;
+                return true;
+            }
+        };
+        var s = Counter{};
+        const res = try searchSourceSlice(Counter, &s, "empty-cap", doc, &re, .{
+            .max_output_bytes = 5,
+        });
+        try testing.expectEqual(@as(usize, 5), s.hits);
+        try testing.expect(res.partial);
+    }
+
+    // 5. Explicit Encoding.utf16le is NOT hijacked by FF FE 00 00 into UTF-32LE
+    {
+        const u16_nul = [_]u8{ 0xFF, 0xFE, 0x00, 0x00, 'H', 0x00, 'I', 0x00, '\n', 0x00 };
+        var f = try Finder.init("HI", .{});
+        const Counter = struct {
+            hits: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits += 1;
+                return true;
+            }
+        };
+        var s = Counter{};
+        const res = try searchSourceSlice(Counter, &s, "u16-nul", &u16_nul, &f, .{
+            .allocator = alloc,
+            .encoding = .utf16le,
+            .binary = .none,
+        });
+        try testing.expectEqual(@as(u64, 1), res.matched_lines);
+        try testing.expectEqual(@as(usize, 1), s.hits);
+    }
+}
+
+test "audit P1 #23, #24, #25, #26, #27: ReaderPull/reverse empty pattern, reverse BOM/long-line/-B, CRLF end-anchor, pause/resume & mid-line skipTo" {
+    const alloc = testing.allocator;
+
+    // P1 #23: empty pattern in openReaderPull and searchReverseSlice emits 1 span per line (not L + 1)
+    {
+        var f = try Finder.init("", .{});
+        var r = std.Io.Reader.fixed("abcdefghij\n");
+        var pull = try searcher.openReaderPull(alloc, &f, "empty-rp", &r, .{});
+        defer pull.deinit();
+        var span_count: usize = 0;
+        while (try pull.next()) |ev| {
+            if (ev.kind == .match) span_count = ev.spans.len;
+        }
+        try testing.expectEqual(@as(usize, 1), span_count);
+
+        const SpanCap = struct {
+            spans: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.spans = ev.match.matches.len;
+                return true;
+            }
+        };
+        var sc = SpanCap{};
+        _ = try searcher.searchSourceReverseSlice(SpanCap, &sc, "empty-rev", "abcdefghij\n", &f, .{});
+        try testing.expectEqual(@as(usize, 1), sc.spans);
+    }
+
+    // P1 #24: searchSourceReverseAt UTF-16LE BOM under .auto, UTF-8 BOM raw_offset, -B on max_count, and > max_line_len line
+    {
+        const u16_doc = [_]u8{ 0xFF, 0xFE, 'H', 0, 'I', 0, 'T', 0, '\n', 0 };
+        const slice_u16: []const u8 = &u16_doc;
+        const ra_u16 = searcher.RandomAccess.fromSlice(&slice_u16);
+        var f = try Finder.init("HIT", .{});
+        const HitSink = struct {
+            hits: usize = 0,
+            ctxs: usize = 0,
+            raw_off: u64 = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                switch (ev) {
+                    .match => |m| {
+                        self.hits += 1;
+                        self.raw_off = m.raw_offset;
+                    },
+                    .context => self.ctxs += 1,
+                    else => {},
+                }
+                return true;
+            }
+        };
+        var hs = HitSink{};
+        const r_u16 = try searcher.searchSourceReverseAt(HitSink, alloc, &hs, ra_u16, "rev-u16", &f, .{});
+        try testing.expectEqual(Outcome.complete, r_u16.outcome);
+        try testing.expectEqual(@as(u64, 1), r_u16.matched_lines);
+
+        // UTF-8 BOM raw_offset in searchSourceReverseSlice
+        var hs_bom = HitSink{};
+        _ = try searcher.searchSourceReverseSlice(HitSink, &hs_bom, "rev-u8bom", "\xef\xbb\xbfHIT\n", &f, .{});
+        try testing.expectEqual(@as(usize, 1), hs_bom.hits);
+        try testing.expectEqual(@as(u64, 3), hs_bom.raw_off);
+
+        // -B context flushed on max_count = 1
+        var hs_b = HitSink{};
+        _ = try searcher.searchSourceReverseSlice(HitSink, &hs_b, "rev-b", "ctx_before\nHIT\nafter\n", &f, .{
+            .before = 1,
+            .max_count = 1,
+        });
+        try testing.expectEqual(@as(usize, 1), hs_b.hits);
+        try testing.expectEqual(@as(usize, 1), hs_b.ctxs);
+
+        // Overlong line (> max_line_len) in searchSourceReverseAt: single match, accurate line_number for earlier line
+        var long_doc: std.ArrayList(u8) = .empty;
+        defer long_doc.deinit(alloc);
+        try long_doc.appendSlice(alloc, "HIT_LINE1\n");
+        try long_doc.appendNTimes(alloc, 'a', 80);
+        try long_doc.appendSlice(alloc, "HIT_LONG");
+        try long_doc.appendNTimes(alloc, 'b', 80);
+        try long_doc.append(alloc, '\n');
+        const long_slice: []const u8 = long_doc.items;
+        const ra_long = searcher.RandomAccess.fromSlice(&long_slice);
+        const LnCap = struct {
+            lns: [4]u64 = .{ 0, 0, 0, 0 },
+            n: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match and self.n < self.lns.len) {
+                    self.lns[self.n] = ev.match.line_number;
+                    self.n += 1;
+                }
+                return true;
+            }
+        };
+        var lnc = LnCap{};
+        const r_long = try searcher.searchSourceReverseAt(LnCap, alloc, &lnc, ra_long, "rev-long", &f, .{
+            .max_line_len = 64,
+            .buffer_size = 64,
+            .line_number_mode = .from_one,
+        });
+        try testing.expectEqual(@as(u64, 2), r_long.matched_lines);
+        try testing.expectEqual(@as(usize, 2), lnc.n);
+        try testing.expectEqual(@as(u64, 2), lnc.lns[0]);
+        try testing.expectEqual(@as(u64, 1), lnc.lns[1]);
+    }
+
+    // P1 #25: scanRegexEndAnchoredLoop CRLF with min_any > 0
+    {
+        var re = try regex_mod.Regex.init(alloc, "foo.+$", .{});
+        defer re.deinit();
+        const Empty = struct {};
+        var es = Empty{};
+        const r_cnt = try searchSlice(Empty, &es, "foo\r\n", "", &re, .{ .binary = .none });
+        try testing.expectEqual(@as(u64, 1), r_cnt.matched_lines);
+    }
+
+    // P1 #26: resumeSourceSlice on completed Result returns immediately; pause preserves -A, context_break, binary=.report
+    {
+        var f = try Finder.init("HIT", .{});
+        const Cap = struct {
+            hits: usize = 0,
+            ctxs: usize = 0,
+            breaks: usize = 0,
+            pause_first: bool = false,
+            pub fn event(self: *@This(), ev: Event) Flow {
+                switch (ev) {
+                    .match => {
+                        self.hits += 1;
+                        if (self.pause_first) {
+                            self.pause_first = false;
+                            return .pause;
+                        }
+                    },
+                    .context => self.ctxs += 1,
+                    .context_break => self.breaks += 1,
+                    else => {},
+                }
+                return .cont;
+            }
+        };
+        var s_done = Cap{};
+        const completed = try searchSourceSlice(Cap, &s_done, "done", "HIT\n", &f, .{});
+        try testing.expect(!completed.paused);
+        try testing.expect(completed.resume_at == null);
+        const dup = try resumeSourceSlice(Cap, &s_done, "done", "HIT\n", &f, .{}, completed);
+        try testing.expectEqual(@as(usize, 1), s_done.hits);
+        try testing.expectEqual(@as(u64, 1), dup.matched_lines);
+
+        // Preserve -A after-context across pause
+        var s_after = Cap{ .pause_first = true };
+        const p1 = try searchSourceSlice(Cap, &s_after, "pa", "HIT\na1\na2\n", &f, .{ .after = 2 });
+        try testing.expect(p1.paused);
+        _ = try resumeSourceSlice(Cap, &s_after, "pa", "HIT\na1\na2\n", &f, .{ .after = 2 }, p1);
+        try testing.expectEqual(@as(usize, 1), s_after.hits);
+        try testing.expectEqual(@as(usize, 2), s_after.ctxs);
+
+        // Preserve binary = .report across pause
+        var s_bin = Cap{ .pause_first = true };
+        const pb1 = try searchSourceSlice(Cap, &s_bin, "pb", "a\x00b\nHIT1\nHIT2\n", &f, .{ .binary = .report });
+        try testing.expect(pb1.paused);
+        const pb2 = try resumeSourceSlice(Cap, &s_bin, "pb", "a\x00b\nHIT1\nHIT2\n", &f, .{ .binary = .report }, pb1);
+        try testing.expectEqual(Outcome.binary_matched, pb2.outcome);
+        try testing.expect(pb2.nul_offset != null);
+    }
+
+    // P1 #27: mid-line Flow.skipTo(17) in searchSource preserves full line prefix and offset
+    {
+        const doc = "FIRST_01234\n0123456789 TARGET\n";
+        var f = try Finder.init("TARGET", .{});
+        const SkipMid = struct {
+            got_offset: u64 = 999,
+            got_col: u64 = 0,
+            got_len: usize = 0,
+            pub fn event(self: *@This(), ev: Event) sink_mod.FlowAction {
+                switch (ev) {
+                    .begin => return Flow.skipTo(17),
+                    .match => |m| {
+                        self.got_offset = m.absolute_offset;
+                        self.got_col = m.column orelse 0;
+                        self.got_len = m.bytes.len;
+                    },
+                    else => {},
+                }
+                return .cont;
+            }
+        };
+        var sm = SkipMid{};
+        var r = std.Io.Reader.fixed(doc);
+        _ = try searchSource(SkipMid, alloc, &sm, &r, "skip-mid", &f, .{ .buffer_size = 128 });
+        try testing.expectEqual(@as(u64, 12), sm.got_offset);
+        try testing.expectEqual(@as(u64, 12), sm.got_col);
+        try testing.expectEqual(@as(usize, 17), sm.got_len);
+    }
+}
+
+test "audit P1 #28, #31, P2 #36b, #41b-d, Design #1: tree globs/max_filesize/incomplete, UTF-16 boundary, SliceIter, invert+excludes, live ReaderPull, PullEvent.deinit" {
+    const alloc = testing.allocator;
+    const tree_mod = @import("tree.zig");
+    const source_mod = @import("../source.zig");
+
+    // P1 #31 + Design #1: positive dir-only glob "src/" matches files in src/, and Summary.incomplete works
+    {
+        const f1 = source_mod.Node{ .name = "a.txt", .kind = .file, .bytes = "NEEDLE\n" };
+        const src_dir = source_mod.Node{ .name = "src", .kind = .directory, .children = &.{&f1} };
+        const root = source_mod.Node{ .name = "", .kind = .directory, .children = &.{&src_dir} };
+        var mem = source_mod.Memory{ .root = &root };
+        var f = try Finder.init("NEEDLE", .{});
+        const EvCnt = struct {
+            hits: usize = 0,
+            begins: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .begin) self.begins += 1;
+                if (ev == .match) self.hits += 1;
+                return true;
+            }
+        };
+        var ec = EvCnt{};
+        const sum = try tree_mod.searchTree(EvCnt, alloc, testing.io, &ec, mem.source(), "", &f, .{
+            .globs = &.{"src/"},
+        });
+        try testing.expectEqual(@as(u64, 1), sum.matched_lines);
+        try testing.expectEqual(@as(usize, 1), ec.hits);
+        try testing.expect(!sum.incomplete);
+
+        // P1 #28: sequential max_filesize must NOT leak begin/match/end for oversized files
+        var ec_over = EvCnt{};
+        const sum_over = try tree_mod.searchTree(EvCnt, alloc, testing.io, &ec_over, mem.source(), "", &f, .{
+            .max_filesize = 4, // "NEEDLE\n" is 7 bytes > 4
+        });
+        try testing.expectEqual(@as(usize, 0), ec_over.begins);
+        try testing.expectEqual(@as(usize, 0), ec_over.hits);
+        try testing.expectEqual(@as(u64, 0), sum_over.matched_lines);
+    }
+
+    // P2 #36b: advanceUtf16Span aligned to UTF-8 codepoint boundary on "😀a"
+    {
+        const s = "\xf0\x9f\x98\x80a"; // 4-byte emoji (2 UTF-16 units) + 'a' (1 unit) = 3 total units
+        var cb: usize = 0;
+        var cu: usize = 0;
+        _ = searcher.format_mod.advanceUtf16Span(s, &cb, &cu, 0, 1);
+        const sp2 = searcher.format_mod.advanceUtf16Span(s, &cb, &cu, 4, 5);
+        try testing.expectEqual(@as(usize, 2), sp2.start);
+        try testing.expectEqual(@as(usize, 3), sp2.end);
+    }
+
+    // P2 #41b: SliceIter populates Line.matches and valid UTF-8 Line.text
+    {
+        var f = try Finder.init("hit", .{});
+        var it = sink_mod.SliceIter(*Finder){ .matcher = &f, .haystack = "\xff\xfe hit\n" };
+        const line = it.next().?;
+        try testing.expectEqual(@as(usize, 1), line.matches.len);
+        try testing.expect(encoding.validUtf8(line.text));
+    }
+
+    // P2 #41c: multiline invert + excludes must not falsely emit second line of excluded multiline match
+    {
+        var re = try regex_mod.Regex.init(alloc, "START.*\\nEND", .{ .multiline = true });
+        defer re.deinit();
+        const EvCnt = struct {
+            hits: usize = 0,
+            pub fn event(self: *@This(), ev: Event) bool {
+                if (ev == .match) self.hits += 1;
+                return true;
+            }
+        };
+        var ec = EvCnt{};
+        const res = try searchSourceSlice(EvCnt, &ec, "ml-inv", "START BAD\nEND ok\n", &re, .{
+            .invert = true,
+            .excludes = &.{"BAD"},
+        });
+        try testing.expectEqual(@as(u64, 0), res.matched_lines);
+        try testing.expectEqual(@as(usize, 0), ec.hits);
+    }
+
+    // P2 #41d: openReaderPull with live = true emits heartbeat on idle 0-byte read
+    {
+        const LiveClock = struct {
+            now: i128 = 0,
+            fn read(ctx: ?*anyopaque) i128 {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.now += 2_000;
+                return self.now;
+            }
+        };
+        var clk = LiveClock{};
+        var closed = std.atomic.Value(bool).init(false);
+        var f = try Finder.init("HIT", .{});
+        var r = std.Io.Reader.fixed("");
+        var pull = try searcher.openReaderPull(alloc, &f, "live-rp", &r, .{
+            .live = true,
+            .idle_timeout_ns = 1_000,
+            .live_closed = &closed,
+            .clock = LiveClock.read,
+            .clock_ctx = &clk,
+        });
+        defer pull.deinit();
+        var saw_hb = false;
+        while (try pull.next()) |ev| {
+            if (ev.kind == .heartbeat) {
+                saw_hb = true;
+                closed.store(true, .release);
+            }
+        }
+        try testing.expect(saw_hb);
+    }
+
+    // Design #1: PullEvent.deinit idempotency & max_line_len = 0 consistency
+    {
+        var ev = PullEvent{
+            .kind = .match,
+            .source_id = try alloc.dupe(u8, "id"),
+            .bytes = try alloc.dupe(u8, "line"),
+        };
+        ev.deinit(alloc);
+        ev.deinit(alloc);
+
+        var f = try Finder.init("HIT", .{});
+        var r = std.Io.Reader.fixed("HIT\n");
+        const Cnt = struct {
+            hits: usize = 0,
+            pub fn event(self: *@This(), e: Event) bool {
+                if (e == .match) self.hits += 1;
+                return true;
+            }
+        };
+        var c1 = Cnt{};
+        var c2 = Cnt{};
+        _ = try searchSourceSlice(Cnt, &c1, "m0-s", "HIT\n", &f, .{ .max_line_len = 0, .before = 1 });
+        _ = try searchSource(Cnt, alloc, &c2, &r, "m0-r", &f, .{ .max_line_len = 0, .before = 1 });
+        try testing.expectEqual(@as(usize, 1), c1.hits);
+        try testing.expectEqual(@as(usize, 1), c2.hits);
+    }
+}
+
 test {
     _ = @import("challenger_test.zig");
 }

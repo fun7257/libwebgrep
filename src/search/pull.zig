@@ -17,6 +17,7 @@ const memchr = @import("../finder/memchr.zig");
 const regex_mod = @import("../regex.zig");
 const matcher_mod = @import("../matcher.zig");
 const ring_mod = @import("context_ring.zig");
+const format_mod = @import("format.zig");
 const line_matcher_mod = @import("line_matcher.zig");
 const long_line_mod = @import("long_line.zig");
 
@@ -185,14 +186,27 @@ pub const PullEvent = struct {
     sources_failed: u64 = 0,
 
     pub fn deinit(self: *PullEvent, allocator: std.mem.Allocator) void {
-        if (self.source_id.len != 0) allocator.free(self.source_id);
-        if (self.bytes.len != 0) allocator.free(self.bytes);
-        if (self.replaced) |r| if (r.len != 0) allocator.free(r);
+        if (self.source_id.len != 0) {
+            allocator.free(self.source_id);
+            self.source_id = &.{};
+        }
+        if (self.bytes.len != 0) {
+            allocator.free(self.bytes);
+            self.bytes = &.{};
+        }
+        if (self.replaced) |r| {
+            if (r.len != 0) allocator.free(r);
+            self.replaced = null;
+        }
         if (self.spans.len != 0) {
-            for (self.spans) |sp| {
-                if (sp.replacement) |rep| if (rep.len != 0) allocator.free(rep);
+            for (self.spans) |*sp| {
+                if (sp.replacement) |rep| {
+                    if (rep.len != 0) allocator.free(rep);
+                    sp.replacement = null;
+                }
             }
             allocator.free(self.spans);
+            self.spans = &.{};
         }
     }
 };
@@ -229,11 +243,34 @@ pub fn SourcePull(comptime M: type) type {
         }
 
         fn load(self: *Self) !void {
+            const eff_cfg = cfg_mod.serviceConfig(self.config);
+            const pull_mem_cap: ?u64 = if (eff_cfg.max_output_bytes) |out_cap|
+                @max(out_cap *| 16, 4 * 1024 * 1024)
+            else
+                null;
             const Collect = struct {
                 pull: *Self,
                 failed: bool = false,
+                mem_used: u64 = 0,
+                mem_cap: ?u64 = null,
 
                 pub fn event(c: *@This(), ev: Event) bool {
+                    if (c.mem_cap) |cap| {
+                        switch (ev) {
+                            .match, .context => |le| {
+                                const ev_cost: u64 = @sizeOf(PullEvent) +|
+                                    @as(u64, le.source_id.len) +|
+                                    @as(u64, le.bytes.len) +|
+                                    @as(u64, if (le.replaced) |r| r.len else 0) +|
+                                    (@as(u64, le.matches.len) *| @sizeOf(Span));
+                                if (c.mem_used >= cap or ev_cost > cap - c.mem_used) {
+                                    return false;
+                                }
+                                c.mem_used += ev_cost;
+                            },
+                            else => {},
+                        }
+                    }
                     const copied = copyPull(c.pull.allocator, ev) catch {
                         c.failed = true;
                         return false;
@@ -247,7 +284,7 @@ pub fn SourcePull(comptime M: type) type {
                     return true;
                 }
             };
-            var collect = Collect{ .pull = self };
+            var collect = Collect{ .pull = self, .mem_cap = pull_mem_cap };
             var cfg = self.config;
             if (cfg.allocator == null and cfg.decode_allocator == null and cfg.scratch_pool == null) {
                 cfg.allocator = self.allocator;
@@ -351,6 +388,7 @@ pub const StreamDecompressor = struct {
     decompress_map: ?*decompress_mod.OffsetMap = null,
     eof_reached: bool = false,
     corrupt_on_init: bool = false,
+    live: bool = false,
     raw_cursor: u64 = 0,
     read_at: ?*const fn (?*anyopaque, u64, []u8) anyerror!usize = null,
     read_at_ctx: ?*anyopaque = null,
@@ -437,6 +475,7 @@ pub const StreamDecompressor = struct {
             .decompress_map = decompress_map,
             .raw_consumed = if (config.read_at != null and kind == .raw) 0 else sniff_len,
             .corrupt_on_init = init_corrupt,
+            .live = config.live,
             .raw_cursor = config.stream_offset orelse 0,
             .read_at = config.read_at,
             .read_at_ctx = config.read_at_ctx,
@@ -497,7 +536,7 @@ pub const StreamDecompressor = struct {
         var max_read = if (self.kind == .raw) dest.len else @min(dest.len, 16384);
         if (self.kind != .raw) {
             if (self.max_decompressed_bytes) |cap| {
-                const rem = if (cap >= self.decompressed_bytes) (cap - self.decompressed_bytes) + 1 else 1;
+                const rem = (cap -| self.decompressed_bytes) +| 1;
                 if (max_read > rem) max_read = @intCast(rem);
             }
         }
@@ -571,6 +610,7 @@ pub const StreamDecompressor = struct {
         }
 
         if (n == 0) {
+            if (self.kind == .raw and self.live) return 0;
             self.eof_reached = true;
             if (self.kind != .raw) {
                 if (self.decompress_map) |dm| {
@@ -694,7 +734,12 @@ pub fn ReaderPull(comptime M: type) type {
         offset_map: decompress_mod.OffsetMap = .{},
         decompress_map: decompress_mod.OffsetMap = .{},
         decoder: encoding_mod.Decoder,
-        decompressor: *StreamDecompressor,
+        decompressor: ?*StreamDecompressor = null,
+        raw_cursor: u64 = 0,
+        live_yield_heartbeat: bool = false,
+        spins: u8 = 0,
+        spin_at: i128 = 0,
+        have_spin: bool = false,
 
         items: std.ArrayList(PullEvent) = .empty,
         index: usize = 0,
@@ -719,8 +764,9 @@ pub fn ReaderPull(comptime M: type) type {
             matcher: M,
             source_id: []const u8,
             reader: *std.Io.Reader,
-            config: SearchConfig,
+            raw_config: SearchConfig,
         ) cfg_mod.ReadError!Self {
+            const config = cfg_mod.normalizeConfig(raw_config);
             matcher_mod.validateMatcher(M);
             state_mod.resetStats(matcher);
             try cfg_mod.validateBudgets(config);
@@ -773,6 +819,8 @@ pub fn ReaderPull(comptime M: type) type {
                     state.capture_regex = @ptrCast(@alignCast(any_m.ctx));
                 }
             }
+            state.is_pure_empty = format_mod.isPureEmptyPattern(matcher);
+            state.compiled_repl = format_mod.compileReplacement(config.replacement, matcher);
             state.label = source_id;
             state.decompressed_bytes = config.decompressed_bytes;
             state_mod.armClock(&state, config);
@@ -828,18 +876,21 @@ pub fn ReaderPull(comptime M: type) type {
             }
 
             const max_dec = config.max_decompressed_bytes orelse config.max_source_bytes;
-            const decompressor = StreamDecompressor.initWithConfig(
-                allocator,
-                reader,
-                config.compression,
-                config.decompressed_bytes,
-                max_dec,
-                config.max_compression_ratio,
-                &decompress_map,
-                config,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-            };
+            const decompressor: ?*StreamDecompressor = if (config.compression != .none)
+                StreamDecompressor.initWithConfig(
+                    allocator,
+                    reader,
+                    config.compression,
+                    config.decompressed_bytes,
+                    max_dec,
+                    config.max_compression_ratio,
+                    &decompress_map,
+                    config,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                }
+            else
+                null;
 
             var self = Self{
                 .allocator = allocator,
@@ -859,6 +910,7 @@ pub fn ReaderPull(comptime M: type) type {
                 .decompress_map = decompress_map,
                 .decoder = decoder,
                 .decompressor = decompressor,
+                .raw_cursor = config.stream_offset orelse 0,
                 .items = .empty,
                 .index = 0,
                 .phase = .init,
@@ -868,8 +920,82 @@ pub fn ReaderPull(comptime M: type) type {
             self.state.offset_map = &self.offset_map;
             self.state.decompress_map = &self.decompress_map;
             self.decoder.offset_map = &self.offset_map;
-            self.decompressor.decompress_map = &self.decompress_map;
+            if (self.decompressor) |d| d.decompress_map = &self.decompress_map;
             return self;
+        }
+
+        inline fn isRawStream(self: *const Self) bool {
+            return if (self.decompressor) |d| d.kind == .raw else true;
+        }
+
+        inline fn currentRawCursor(self: *const Self) u64 {
+            return if (self.decompressor) |d| d.raw_cursor else self.raw_cursor;
+        }
+
+        inline fn setRawCursor(self: *Self, pos: u64) void {
+            if (self.decompressor) |d| {
+                d.raw_cursor = pos;
+            } else {
+                self.raw_cursor = pos;
+            }
+        }
+
+        fn readSourceOnce(self: *Self, dest: []u8) error{ OutOfMemory, DecompressLimit, CorruptStream }!usize {
+            if (self.decompressor) |d| {
+                return d.read(dest);
+            }
+            if (dest.len == 0) return 0;
+            if (self.config.read_at) |rat| {
+                const n = rat(self.config.read_at_ctx, self.raw_cursor, dest) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return error.CorruptStream;
+                };
+                self.raw_cursor += n;
+                return n;
+            }
+            const n = self.reader.readSliceShort(dest) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return error.CorruptStream;
+            };
+            self.raw_cursor += n;
+            return n;
+        }
+
+        fn readSourceLive(self: *Self, dest: []u8) error{ OutOfMemory, DecompressLimit, CorruptStream }!usize {
+            if (!self.config.live or !self.isRawStream()) {
+                return self.readSourceOnce(dest);
+            }
+            while (!self.state.stopped) {
+                const n = try self.readSourceOnce(dest);
+                if (n != 0) {
+                    self.state.last_input_ns = state_mod.readClock(self.config);
+                    self.state.idle_sent = false;
+                    self.spins = 0;
+                    self.have_spin = false;
+                    return n;
+                }
+                if (liveIsClosed(self.config)) return 0;
+                const now = state_mod.readClock(self.config);
+                if (self.have_spin and now == self.spin_at) {
+                    self.spins += 1;
+                    if (self.spins > 8) return 0;
+                } else {
+                    self.spin_at = now;
+                    self.have_spin = true;
+                    self.spins = 0;
+                }
+                const timeout: i128 = @intCast(self.config.idle_timeout_ns orelse 0);
+                if (!self.state.idle_sent and now - self.state.last_input_ns >= timeout) {
+                    const at = self.state.abs_base + @as(u64, self.state.pos);
+                    var bridge = PullBridge(M){ .pull = self };
+                    _ = bridge.heartbeat(at, self.state.matches, self.state.matched_lines);
+                    self.state.idle_sent = true;
+                    self.live_yield_heartbeat = true;
+                    return 0;
+                }
+                if (state_mod.stopForBudget(&self.state, self.config)) return 0;
+            }
+            return 0;
         }
 
         fn resetDecoderMidStream(self: *Self) void {
@@ -893,15 +1019,15 @@ pub fn ReaderPull(comptime M: type) type {
             const align_start = self.config.range_align_lines and self.config.continuation == null;
             const ReadCtx = struct {
                 fn readFn(ctx: *anyopaque, out: []u8) !usize {
-                    const d: *StreamDecompressor = @ptrCast(@alignCast(ctx));
-                    return d.read(out);
+                    const p: *Self = @ptrCast(@alignCast(ctx));
+                    return p.readSourceOnce(out);
                 }
             };
 
-            if (eff_start > 0 and self.decompressor.kind == .raw) {
+            if (eff_start > 0 and self.isRawStream()) {
                 if (self.config.read_at != null or self.config.seek_input != null) {
                     self.resetDecoderMidStream();
-                    self.decompressor.prefixed.prefix_pos = self.decompressor.prefixed.prefix_len;
+                    if (self.decompressor) |d| d.prefixed.prefix_pos = d.prefixed.prefix_len;
                     const check_prev = align_start and eff_start > 0;
                     const seek_target = if (check_prev) eff_start - 1 else eff_start;
                     if (self.config.read_at == null) {
@@ -912,11 +1038,11 @@ pub fn ReaderPull(comptime M: type) type {
                             };
                         }
                     }
-                    self.decompressor.raw_cursor = seek_target;
+                    self.setRawCursor(seek_target);
                     self.state.abs_base = eff_start;
                     if (check_prev) {
                         var prev_b: [1]u8 = undefined;
-                        const prev_n = self.decompressor.read(prev_b[0..1]) catch |err| switch (err) {
+                        const prev_n = self.readSourceOnce(prev_b[0..1]) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             else => {
                                 self.state.soft_error = .read_failed;
@@ -943,7 +1069,7 @@ pub fn ReaderPull(comptime M: type) type {
                                     }
                                     if (max_align > left) max_align = left;
                                 }
-                                const rn = self.decompressor.read(self.buf[0..max_align]) catch |err| switch (err) {
+                                const rn = self.readSourceOnce(self.buf[0..max_align]) catch |err| switch (err) {
                                     error.OutOfMemory => return error.OutOfMemory,
                                     else => {
                                         self.state.soft_error = .read_failed;
@@ -970,7 +1096,7 @@ pub fn ReaderPull(comptime M: type) type {
                     }
                     if (self.state.is_range_search) self.state.range_base_offset = self.state.abs_base;
                     return true;
-                } else if (self.decompressor.raw_cursor == eff_start) {
+                } else if (self.currentRawCursor() == eff_start) {
                     self.resetDecoderMidStream();
                     self.state.abs_base = eff_start;
                     if (align_start) {
@@ -991,7 +1117,7 @@ pub fn ReaderPull(comptime M: type) type {
                                 }
                                 if (max_align > left) max_align = left;
                             }
-                            const rn = self.decompressor.read(self.buf[0..max_align]) catch |err| switch (err) {
+                            const rn = self.readSourceOnce(self.buf[0..max_align]) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 else => {
                                     self.state.soft_error = .read_failed;
@@ -1021,27 +1147,37 @@ pub fn ReaderPull(comptime M: type) type {
             }
 
             if (eff_start > 0) {
-                var cur_decoded: u64 = if (self.decompressor.kind == .raw) self.decompressor.raw_cursor else 0;
+                var cur_decoded: u64 = if (self.isRawStream()) self.currentRawCursor() else 0;
                 var prev_b: u8 = sep;
                 while (cur_decoded < eff_start and !state_mod.stopForBudget(&self.state, self.config)) {
+                    var max_skip = self.buf.len;
+                    if (state_mod.scanRemaining(&self.state, self.config)) |left| {
+                        if (left == 0) {
+                            state_mod.noteLimit(&self.state, .max_bytes);
+                            return false;
+                        }
+                        if (max_skip > left) max_skip = left;
+                    }
                     var sk_read: u64 = 0;
-                    const p_sk = self.decoder.pull(self.pool_alloc, ReadCtx.readFn, self.decompressor, cfg_mod.bufferWindow(self.config), self.buf, &sk_read) catch |err| switch (err) {
+                    const p_sk = self.decoder.pull(self.pool_alloc, ReadCtx.readFn, self, cfg_mod.bufferWindow(self.config), self.buf[0..max_skip], &sk_read) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.DecodeLimit => return error.DecodeLimit,
                         error.DecompressLimit => {
-                            self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
+                            if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
                             state_mod.noteLimit(&self.state, .decompressed_bytes);
                             return false;
                         },
                         error.CorruptStream => {
-                            self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
+                            if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
                             self.state.soft_error = .read_failed;
                             return false;
                         },
                     };
-                    self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
-                    if (!self.state.is_range_search) {
-                        if (self.decompressor.kind == .raw) self.state.bytes_read += sk_read else self.state.bytes_read = self.decompressor.raw_consumed;
+                    if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
+                    if (self.isRawStream()) {
+                        self.state.bytes_read += sk_read;
+                    } else if (self.decompressor) |d| {
+                        self.state.bytes_read = d.raw_consumed;
                     }
                     if (cur_decoded + p_sk.n >= eff_start) {
                         const cut: usize = @intCast(eff_start - cur_decoded);
@@ -1049,7 +1185,6 @@ pub fn ReaderPull(comptime M: type) type {
                         const rem = p_sk.n - cut;
                         if (rem > 0) @memmove(self.buf[0..rem], self.buf[cut..p_sk.n]);
                         self.filled = rem;
-                        if (self.state.is_range_search) self.state.bytes_read += rem;
                         cur_decoded = eff_start;
                         if (p_sk.eof and self.filled == 0) self.range_eof = true;
                         break;
@@ -1088,22 +1223,35 @@ pub fn ReaderPull(comptime M: type) type {
                         self.state.abs_base += self.filled;
                         self.filled = 0;
                         if (state_mod.stopForBudget(&self.state, self.config)) return false;
+                        var max_al = self.buf.len;
+                        if (state_mod.scanRemaining(&self.state, self.config)) |left| {
+                            if (left == 0) {
+                                state_mod.noteLimit(&self.state, .max_bytes);
+                                return false;
+                            }
+                            if (max_al > left) max_al = left;
+                        }
                         var al_read: u64 = 0;
-                        const p_al = self.decoder.pull(self.pool_alloc, ReadCtx.readFn, self.decompressor, cfg_mod.bufferWindow(self.config), self.buf, &al_read) catch |err| switch (err) {
+                        const p_al = self.decoder.pull(self.pool_alloc, ReadCtx.readFn, self, cfg_mod.bufferWindow(self.config), self.buf[0..max_al], &al_read) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
                             error.DecodeLimit => return error.DecodeLimit,
                             error.DecompressLimit => {
-                                self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
+                                if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
                                 state_mod.noteLimit(&self.state, .decompressed_bytes);
                                 return false;
                             },
                             error.CorruptStream => {
-                                self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
+                                if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
                                 self.state.soft_error = .read_failed;
                                 return false;
                             },
                         };
-                        self.state.bytes_read += al_read;
+                        if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
+                        if (self.isRawStream()) {
+                            self.state.bytes_read += al_read;
+                        } else if (self.decompressor) |d| {
+                            self.state.bytes_read = d.raw_consumed;
+                        }
                         self.filled = p_al.n;
                         if (p_al.eof and self.filled == 0) {
                             self.range_eof = true;
@@ -1126,7 +1274,7 @@ pub fn ReaderPull(comptime M: type) type {
             self.state.offset_map = &self.offset_map;
             self.state.decompress_map = &self.decompress_map;
             self.decoder.offset_map = &self.offset_map;
-            self.decompressor.decompress_map = &self.decompress_map;
+            if (self.decompressor) |d| d.decompress_map = &self.decompress_map;
             if (comptime state_mod.MatcherType(M) == regex_mod.Regex and @typeInfo(M) != .pointer) {
                 self.state.capture_regex = &self.matcher;
             }
@@ -1320,16 +1468,17 @@ pub fn ReaderPull(comptime M: type) type {
 
                     const ReadCtx = struct {
                         fn readFn(ctx: *anyopaque, out: []u8) !usize {
-                            const d: *StreamDecompressor = @ptrCast(@alignCast(ctx));
-                            return d.read(out);
+                            const p: *Self = @ptrCast(@alignCast(ctx));
+                            return p.readSourceLive(out);
                         }
                     };
 
+                    const prev_dec_mode = self.decoder.mode;
                     var raw_read_sink: u64 = 0;
                     const pulled = self.decoder.pull(
                         self.pool_alloc,
                         ReadCtx.readFn,
-                        self.decompressor,
+                        self,
                         cfg_mod.bufferWindow(self.config),
                         dest,
                         &raw_read_sink,
@@ -1337,7 +1486,7 @@ pub fn ReaderPull(comptime M: type) type {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.DecodeLimit => return error.DecodeLimit,
                         error.DecompressLimit => {
-                            self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
+                            if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
                             state_mod.noteLimit(&self.state, .decompressed_bytes);
                             self.state.stopped = true;
                             self.finishSearch();
@@ -1345,7 +1494,7 @@ pub fn ReaderPull(comptime M: type) type {
                             return false;
                         },
                         error.CorruptStream => {
-                            self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
+                            if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
                             self.state.soft_error = .read_failed;
                             self.state.stopped = true;
                             self.finishSearch();
@@ -1354,13 +1503,23 @@ pub fn ReaderPull(comptime M: type) type {
                         },
                     };
 
-                    self.state.decompressed_bytes = self.decompressor.decompressed_bytes;
-                    if (self.decompressor.kind == .raw) {
+                    if (self.decompressor) |d| self.state.decompressed_bytes = d.decompressed_bytes;
+                    if (self.isRawStream()) {
                         self.state.bytes_read += raw_read_sink;
-                    } else {
-                        self.state.bytes_read = self.decompressor.raw_consumed;
+                    } else if (self.decompressor) |d| {
+                        self.state.bytes_read = d.raw_consumed;
                     }
-                    eof = pulled.eof;
+                    if (self.live_yield_heartbeat) {
+                        self.live_yield_heartbeat = false;
+                        self.decoder.saw_eof = false;
+                        if (pulled.n == 0) {
+                            if (self.decoder.in_len == 0) self.decoder.mode = prev_dec_mode;
+                            return true;
+                        }
+                        eof = false;
+                    } else {
+                        eof = pulled.eof;
+                    }
                     if (pulled.n == 0 and !eof and self.filled == 0) return true;
 
                     chunk_at = self.filled;
@@ -1759,7 +1918,7 @@ pub fn ReaderPull(comptime M: type) type {
             self.decoder.deinit(self.pool_alloc);
             self.offset_map.deinit(self.pool_alloc);
             self.decompress_map.deinit(self.allocator);
-            self.decompressor.deinit();
+            if (self.decompressor) |d| d.deinit();
         }
     };
 }

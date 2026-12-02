@@ -383,3 +383,100 @@ test "parallel_source: unsupported configurations fall back to the sequential en
     defer alloc.free(bom);
     try runSliceCase(bom, &lit, .{}, opts);
 }
+
+test "audit P1 #21 & Perf #1: parallel_source deadline/stop on 0-match chunks, line_filter parity, unicode fold overlap, and O(N) long-line alignment" {
+    const alloc = testing.allocator;
+
+    // 1. P1 #21: deadline and external stop on match-free multi-chunk source
+    {
+        const hay = try alloc.alloc(u8, 128 * 1024);
+        defer alloc.free(hay);
+        @memset(hay, 'a');
+        for (0..hay.len / 64) |i| hay[i * 64 + 63] = '\n';
+
+        var lit = try finder_mod.Finder.init("NEVER_MATCHES", .{});
+        const opts = par.ParallelOptions{ .workers = 4, .chunk_size = 1024, .min_parallel_bytes = 0 };
+
+        const SteppingClock = struct {
+            ticks: std.atomic.Value(u64) = .init(0),
+            fn now(ctx: ?*anyopaque) i128 {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                return @as(i128, self.ticks.fetchAdd(1, .monotonic)) * 1_000_000;
+            }
+        };
+        var clk = SteppingClock{};
+        const Sink = struct {
+            pub fn event(_: *@This(), _: Event) bool {
+                return true;
+            }
+        };
+        var s1 = Sink{};
+        const res_dl = try par.searchSourceSliceParallel(Sink, alloc, testing.io, &s1, "dl", hay, &lit, .{
+            .time_budget_ns = 3_000_000,
+            .clock = SteppingClock.now,
+            .clock_ctx = &clk,
+        }, opts);
+        try testing.expectEqual(sink_mod.LimitHit.deadline, res_dl.limit_hit);
+        try testing.expect(res_dl.partial);
+
+        var ext_stop = std.atomic.Value(bool).init(true);
+        var s2 = Sink{};
+        const res_st = try par.searchSourceSliceParallel(Sink, alloc, testing.io, &s2, "st", hay, &lit, .{
+            .stop = &ext_stop,
+        }, opts);
+        try testing.expectEqual(sink_mod.Outcome.stopped, res_st.outcome);
+    }
+
+    // 2. Perf #1: line_filter runs in parallel_source with exact sequential parity
+    {
+        const hay = try buildCorpus(alloc, .{ .lines = 300 });
+        defer alloc.free(hay);
+        var lit = try finder_mod.Finder.init("needle", .{});
+        const FilterFn = struct {
+            fn keep(_: ?*anyopaque, cand: cfg_mod.LineFilterCandidate) bool {
+                return std.mem.find(u8, cand.bytes, "WARN") != null or (cand.absolute_offset % 2 == 0);
+            }
+        };
+        const opts = par.ParallelOptions{ .workers = 4, .chunk_size = 256, .min_parallel_bytes = 0 };
+        try runSliceCase(hay, &lit, .{ .cfg = .{ .line_filter = FilterFn.keep } }, opts);
+    }
+
+    // 3. P1 #20: UTF-8 3x fold overlap in countSliceParallel (U+212A straddling chunk boundary)
+    {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        try doc.appendNTimes(alloc, 'x', 63);
+        try doc.appendSlice(alloc, "\xe2\x84\xaa"); // straddles 64B chunk boundary
+        try doc.appendNTimes(alloc, 'y', 200);
+        try doc.append(alloc, '\n');
+
+        var f = try finder_mod.Finder.init("k", .{ .case = .insensitive, .unicode_case = true });
+        const opts = par.ParallelOptions{ .workers = 4, .chunk_size = 64, .min_parallel_bytes = 0 };
+        const res = try par.countSliceParallel(alloc, testing.io, doc.items, &f, .{ .binary = .none }, opts);
+        try testing.expectEqual(@as(u64, 1), res.matched_lines);
+    }
+
+    // 4. Perf #1: newline-free RandomAccess source avoids O(N^2) alignment reads
+    {
+        const big = try alloc.alloc(u8, 512 * 1024);
+        defer alloc.free(big);
+        @memset(big, 'z');
+        const slice: []const u8 = big;
+        const ra = probe_mod.RandomAccess.fromSlice(&slice);
+        var lit = try finder_mod.Finder.init("NOPE", .{});
+        const Sink = struct {
+            pub fn event(_: *@This(), _: Event) bool {
+                return true;
+            }
+        };
+        var s = Sink{};
+        const opts = par.ParallelOptions{ .workers = 4, .chunk_size = 16 * 1024, .min_parallel_bytes = 0 };
+        const res = try par.searchSourceParallelAt(Sink, alloc, testing.io, &s, ra, "long-ra", &lit, .{
+            .max_source_bytes = std.math.maxInt(u64),
+            .max_request_bytes = std.math.maxInt(u64),
+        }, opts);
+        try testing.expectEqual(@as(u64, 0), res.matched_lines);
+        // Without the shared NoSep cache, 32 chunks * ~256 KiB avg = ~8 MiB; with cache it stays well below 4 * big.len.
+        try testing.expect(res.bytes_read < big.len * 6);
+    }
+}

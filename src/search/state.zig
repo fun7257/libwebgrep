@@ -96,6 +96,8 @@ pub const State = struct {
     long_match_pid: ?u32 = null,
     /// 0: no window held, 1: line-prefix window, 2: match window.
     long_hold_kind: u2 = 0,
+    /// True after `slideLongWithBacking` retained a 1-byte left-context prefix before the unscanned overlap.
+    long_has_prefix: bool = false,
     /// An early match occurred in the current chunk; subsequent chunks revert to pre-scanning for NUL to avoid scanning dense chunks twice.
     prefer_prepass: bool = false,
     /// Used when lossy text does not fit in the stack buffer. Valid only until the callback returns.
@@ -140,6 +142,10 @@ pub const State = struct {
     cached_match: ?matcher_mod.Match = null,
     is_pure_empty: bool = false,
     compiled_repl: CompiledReplacement = .{},
+    replace_budget_hit: enum(u2) { none, output_bytes, buffer_limit } = .none,
+    replace_output_cap: ?usize = null,
+    replace_queued_cap: ?usize = null,
+    last_replaced_len: usize = 0,
 
     pub inline fn getCachedMatch(self: *const State, buf: []const u8, pos: usize) ??matcher_mod.Match {
         if (self.cached_match_abs_base == self.abs_base and
@@ -291,11 +297,15 @@ pub fn restoreCounters(state: *State, config: SearchConfig) void {
     const saved = config.continuation orelse return;
     state.matched_lines = saved.matched_lines;
     state.matches = saved.matches;
-    if (!state.from_reader) state.bytes_read = saved.bytes_read;
+    state.bytes_read = saved.bytes_read;
     state.bytes_searched = saved.bytes_searched;
     state.output_bytes = saved.output_bytes;
     state.results_out = saved.results_out;
     state.limit_count = saved.limit_count;
+    state.after_left = saved.after_left;
+    state.has_sunk = saved.has_sunk;
+    state.last_abs_end = saved.last_abs_end;
+    if (saved.nul_offset) |no| noteBinary(state, config, no);
     if (config.line_number_mode != .unknown and (config.line_numbers or config.initial_line_number != null or config.line_number_mode == .from_one)) {
         state.line_number = if (saved.line_number == 0) null else saved.line_number;
         state.resume_line = saved.line_number;
@@ -435,7 +445,7 @@ pub fn budgetView(haystack: []const u8, prepared_base: u64, state: *State, confi
                     end_idx = raw_end;
                 }
             }
-        } else if (config.stream_offset != null) {
+        } else if (config.stream_offset != null or config.resume_from > 0) {
             state.is_range_search = true;
         }
         state.abs_base = prepared_base + @as(u64, start_idx);
@@ -462,16 +472,16 @@ pub fn budgetView(haystack: []const u8, prepared_base: u64, state: *State, confi
                     end_idx = raw_end;
                 }
             }
-        } else if (config.stream_offset != null) {
+        } else if (config.stream_offset != null or config.resume_from > 0) {
             state.is_range_search = true;
         }
         state.abs_base = @intCast(start_idx);
         if (state.is_range_search) state.range_base_offset = state.abs_base;
         bytes = haystack[start_idx..end_idx];
     }
-    if (scanCap(config)) |cap| {
-        if (@as(u64, bytes.len) > cap) {
-            bytes = bytes[0..@intCast(cap)];
+    if (scanRemaining(state, config)) |rem| {
+        if (bytes.len > rem) {
+            bytes = bytes[0..rem];
             state.hit_byte_cap = true;
         }
     }
@@ -484,25 +494,75 @@ pub fn releaseQueue(state: *State) void {
 }
 
 pub fn guardLine(state: *State, config: SearchConfig, nbytes: usize) error{BufferLimit}!bool {
+    const charge: usize = @max(nbytes, 1);
     if (config.max_queued_event_bytes) |cap| {
-        if (nbytes > cap) {
+        if (charge > cap) {
             logDetail(config, state.label, error.BufferLimit);
             return error.BufferLimit;
         }
-        state.queued_bytes = nbytes;
+        state.queued_bytes = charge;
     }
     if (config.max_output_bytes) |cap| {
         const used = state.output_bytes;
-        if (used >= cap or @as(u64, nbytes) > cap - used) {
+        if (used >= cap or @as(u64, charge) > cap - used) {
             state.output_blocked = true;
             state.stopped = true;
             state.need_close = true;
             state.queued_bytes = 0;
             return false;
         }
-        state.output_bytes = used + nbytes;
+        state.output_bytes = used + charge;
     }
     return true;
+}
+
+pub fn prepareReplaceBudgets(state: *State, config: SearchConfig, already_charged: usize) void {
+    state.replace_budget_hit = .none;
+    state.last_replaced_len = 0;
+    state.replace_queued_cap = config.max_queued_event_bytes;
+    if (config.max_output_bytes) |cap| {
+        const used_before = state.output_bytes -| @as(u64, already_charged);
+        const rem = cap -| used_before;
+        state.replace_output_cap = if (rem > std.math.maxInt(usize)) std.math.maxInt(usize) else @intCast(rem);
+    } else {
+        state.replace_output_cap = null;
+    }
+}
+
+pub fn finishReplaceBudgets(state: *State, config: SearchConfig, already_charged: usize) error{BufferLimit}!bool {
+    state.replace_output_cap = null;
+    state.replace_queued_cap = null;
+    switch (state.replace_budget_hit) {
+        .none => {
+            if (config.max_output_bytes != null and state.last_replaced_len > already_charged) {
+                state.output_bytes +|= @as(u64, state.last_replaced_len - already_charged);
+            }
+            state.last_replaced_len = 0;
+            return true;
+        },
+        .buffer_limit => {
+            state.replace_budget_hit = .none;
+            state.last_replaced_len = 0;
+            if (config.max_output_bytes != null) {
+                state.output_bytes -|= @as(u64, already_charged);
+            }
+            state.queued_bytes = 0;
+            logDetail(config, state.label, error.BufferLimit);
+            return error.BufferLimit;
+        },
+        .output_bytes => {
+            state.replace_budget_hit = .none;
+            state.last_replaced_len = 0;
+            if (config.max_output_bytes != null) {
+                state.output_bytes -|= @as(u64, already_charged);
+            }
+            state.output_blocked = true;
+            state.stopped = true;
+            state.need_close = true;
+            state.queued_bytes = 0;
+            return false;
+        },
+    }
 }
 
 /// A matched line has been emitted. Returns false if no further matches should be sought.
@@ -563,7 +623,7 @@ pub fn isStartAnchoredMatcher(matcher: anytype) bool {
 
 pub fn multilineWindow(matcher: anytype, config: SearchConfig) usize {
     const T = MatcherType(@TypeOf(matcher));
-    const cap = if (config.max_line_len == 0) 1 else config.max_line_len;
+    const cap = cfg_mod.effectiveMaxLineLen(config);
     if (config.max_multiline_window) |w| return @min(w, cap);
     if (@hasDecl(T, "multilineWindow")) return @min(matcher.multilineWindow(), cap);
     return @min(@as(usize, 64 * 1024), cap);
@@ -575,7 +635,7 @@ pub fn effectiveMultilineWindow(matcher: anytype, config: SearchConfig) usize {
     const m_win: usize = if (@hasDecl(T, "multilineWindow")) matcher.multilineWindow() else 0;
     const base = config.max_multiline_window orelse (if (m_win > 0) m_win else 64 * 1024);
     if (base == 0) return 0;
-    const cap = if (config.max_line_len == 0) 1 else config.max_line_len;
+    const cap = cfg_mod.effectiveMaxLineLen(config);
     return @min(base, cap);
 }
 
@@ -798,6 +858,11 @@ pub fn finishSink(comptime S: type, sink: *S, state: *State, config: SearchConfi
         .deadline_armed = state.deadline_armed,
         .skip_begin = true,
         .raw_resume_at = raw_resume_at,
+        .paused = state.paused,
+        .after_left = state.after_left,
+        .has_sunk = state.has_sunk,
+        .last_abs_end = state.last_abs_end,
+        .nul_offset = state.nul_offset,
     };
     if (state.paused) {
         return .{
@@ -908,18 +973,24 @@ pub fn callOpt(comptime S: type, comptime name: []const u8, sink: *S, args: anyt
 
 pub fn exactMatcherMaxLen(matcher: anytype) ?usize {
     const T = MatcherType(@TypeOf(matcher));
-    if (@hasField(T, "pattern")) return matcher.pattern.len;
+    if (@hasField(T, "pattern")) {
+        const len = matcher.pattern.len;
+        if (@hasField(T, "unicode_folded") and matcher.unicode_folded) return len *| 3;
+        return len;
+    }
     if (@hasField(T, "patterns")) {
         var max: usize = 0;
         for (matcher.patterns) |pat| max = @max(max, pat.len);
+        if (@hasField(T, "unicode_case") and matcher.unicode_case) return max *| 3;
         return max;
     }
     if (@hasField(T, "req_is_exact") and @hasField(T, "alt_is_exact")) {
-        if (matcher.req_is_exact) return matcher.req_literal_bytes.len;
+        const uni_fold = @hasField(T, "ignore_case") and @hasField(T, "unicode_case") and matcher.ignore_case and matcher.unicode_case;
+        if (matcher.req_is_exact) return if (uni_fold) matcher.req_literal_bytes.len *| 3 else matcher.req_literal_bytes.len;
         if (matcher.alt_is_exact) {
             var max: usize = 0;
             for (matcher.alt_literal_slices) |pat| max = @max(max, pat.len);
-            return max;
+            return if (uni_fold) max *| 3 else max;
         }
     }
     return null;
@@ -927,17 +998,26 @@ pub fn exactMatcherMaxLen(matcher: anytype) ?usize {
 
 pub fn needleLen(matcher: anytype) usize {
     const T = MatcherType(@TypeOf(matcher));
-    if (@hasField(T, "pattern")) return matcher.pattern.len;
+    if (@hasField(T, "pattern")) {
+        const len = matcher.pattern.len;
+        return if (@hasField(T, "unicode_folded") and matcher.unicode_folded) len *| 3 else len;
+    }
     if (@hasField(T, "patterns")) {
         var max: usize = 0;
         for (matcher.patterns) |pat| max = @max(max, pat.len);
-        return max;
+        return if (@hasField(T, "unicode_case") and matcher.unicode_case) max *| 3 else max;
     }
     return 1;
 }
 
 pub fn overlapKeep(matcher: anytype, config: SearchConfig) usize {
-    var n = needleLen(matcher);
+    const T = MatcherType(@TypeOf(matcher));
+    const cap = cfg_mod.effectiveMaxLineLen(config);
+    const max_safe = if (cap > 2) cap - 1 else 1;
+    var n: usize = if (@hasField(T, "pattern") or @hasField(T, "patterns"))
+        needleLen(matcher)
+    else
+        @min(cap, @max(@as(usize, 4096), multilineWindow(matcher, config)));
     for (config.contains) |pat| n = @max(n, pat.len);
     for (config.excludes) |pat| n = @max(n, pat.len);
     for (config.contains_regexes) |*re| {
@@ -948,9 +1028,12 @@ pub fn overlapKeep(matcher: anytype, config: SearchConfig) usize {
         const req_len = if (re.requiredLiteral()) |lit| lit.bytes.len + lit.offset_in_match else 256;
         n = @max(n, @max(req_len, 256));
     }
-    if (config.whole_word) n += 8;
+    if (config.whole_word) n +|= 8;
     if (n == 0) n = 1;
-    const cap = if (config.max_line_len == 0) 1 else config.max_line_len;
-    return @min(n, cap);
+    // Cap non-literal matchers at half the line limit when `cap` is tiny so sliding windows make steady progress.
+    if (!@hasField(T, "pattern") and !@hasField(T, "patterns") and cap <= 8192 and cap > 4) {
+        return @min(n, cap / 2);
+    }
+    return @min(n, max_safe);
 }
 

@@ -124,6 +124,7 @@ fn emitReverseMatched(
     line_num: ?u64,
     state: *State,
     config: SearchConfig,
+    sink_stopped: *bool,
 ) SliceError!ReverseAction {
     const line = Range{ .start = cand.start, .end = cand.end };
     const line_abs = chunk_abs_origin + @as(u64, cand.start);
@@ -141,7 +142,8 @@ fn emitReverseMatched(
         if (!withheld and (config.max_queued_event_bytes != null or config.max_output_bytes != null)) {
             const content_end = state_mod.contentEnd(chunk, line, config);
             const raw_len = content_end - line.start;
-            const capped_len = if (config.max_line_len == 0 or raw_len <= config.max_line_len) raw_len else config.max_line_len;
+            const eff_lim = cfg_mod.effectiveMaxLineLen(config);
+            const capped_len = if (raw_len <= eff_lim) raw_len else eff_lim;
             if (!try state_mod.guardLine(state, config, capped_len)) return .stopped;
         }
         state_mod.releaseQueue(state);
@@ -150,6 +152,7 @@ fn emitReverseMatched(
         state.matches += 1;
         state.results_out += 1;
         if (!state_mod.maybeProgress(S, sink, state, config)) {
+            sink_stopped.* = true;
             if (state.paused) {
                 state.resume_at = line_abs;
                 state.resume_line = if (line_num) |ln| ln -| 1 else 0;
@@ -182,7 +185,9 @@ fn emitReverseMatched(
         state,
         config,
     );
+    const charged = @max(bytes.len, 1);
     if (!try state_mod.guardLine(state, config, bytes.len)) return .stopped;
+    state_mod.prepareReplaceBudgets(state, config, charged);
     const action = format_mod.sinkLineAction(
         S,
         "matched",
@@ -202,6 +207,7 @@ fn emitReverseMatched(
         if (withheld) 0 else preview.window_start,
         if (withheld) null else config.replacement,
     );
+    if (!try state_mod.finishReplaceBudgets(state, config, charged)) return .stopped;
     state_mod.releaseQueue(state);
     state.has_sunk = true;
     state.matched_lines += 1;
@@ -215,6 +221,7 @@ fn emitReverseMatched(
             if (target < line_abs) jump_target = target;
         },
         .pause => {
+            sink_stopped.* = true;
             state.paused = true;
             state.resume_at = line_abs;
             state.resume_line = if (line_num) |ln| ln -| 1 else 0;
@@ -222,12 +229,14 @@ fn emitReverseMatched(
             return .stopped;
         },
         .stop => {
+            sink_stopped.* = true;
             state.stopped = true;
             return .stopped;
         },
     }
 
     if (!state_mod.maybeProgress(S, sink, state, config)) {
+        sink_stopped.* = true;
         if (state.paused) {
             state.resume_at = line_abs;
             state.resume_line = if (line_num) |ln| ln -| 1 else 0;
@@ -580,6 +589,7 @@ fn processReverseWindow(
     heap_cands: *[]RevCandidate,
     rev_ctx: *ReverseContext,
     line_src: LineSource,
+    sink_stopped: *bool,
 ) SliceError!ReverseAction {
     var rel_commit: usize = @intCast(commit_lo_io.* - overlap_lo);
     if (rel_commit >= chunk.len) return .cont;
@@ -685,6 +695,7 @@ fn processReverseWindow(
         idx -= 1;
         const cand = cands[idx];
         if (state_mod.flagIsSet(config)) {
+            sink_stopped.* = true;
             state.stopped = true;
             return .stopped;
         }
@@ -735,7 +746,10 @@ fn processReverseWindow(
             const ctx_act = try rev_ctx.beforeMatch(S, sink, state, config, line_src, match_start_abs, match_end_abs, line_num);
             switch (ctx_act) {
                 .cont => {},
-                .stopped => return .stopped,
+                .stopped => {
+                    sink_stopped.* = true;
+                    return .stopped;
+                },
                 .jump_back => |target| {
                     while (idx > 0) {
                         const prev_cand = cands[idx - 1];
@@ -749,7 +763,7 @@ fn processReverseWindow(
                 },
             }
         }
-        const act = try emitReverseMatched(S, sink, matcher, chunk, overlap_lo, cand, line_num, state, config);
+        const act = try emitReverseMatched(S, sink, matcher, chunk, overlap_lo, cand, line_num, state, config, sink_stopped);
         rev_ctx.afterMatch(overlap_lo + @as(u64, cand.start), line_num);
         switch (act) {
             .cont => {},
@@ -814,8 +828,9 @@ pub fn searchReverseSlice(
     haystack: []const u8,
     name: []const u8,
     matcher: anytype,
-    config: SearchConfig,
+    raw_config: SearchConfig,
 ) SliceError!Result {
+    const config = cfg_mod.normalizeConfig(raw_config);
     matcher_mod.validateMatcher(@TypeOf(matcher));
     cfg_mod.validateBudgets(config) catch |err| {
         state_mod.logDetail(config, name, err);
@@ -825,6 +840,8 @@ pub fn searchReverseSlice(
 
     var state = State{};
     bindCaptureRegex(&state, matcher);
+    state.is_pure_empty = format_mod.isPureEmptyPattern(matcher);
+    state.compiled_repl = format_mod.compileReplacement(config.replacement, matcher);
     state.label = name;
     state_mod.armClock(&state, config);
     const pool_alloc = if (config.scratch_pool) |sp| sp.allocator else cfg_mod.effectiveAllocator(config);
@@ -852,8 +869,9 @@ pub fn searchReverseSlice(
     var prep = try pipeline_mod.materialize(haystack, config);
     defer prep.deinit();
     state.decompressed_bytes = prep.decompressed_bytes;
-    if (prep.offset_map.active) state.offset_map = &prep.offset_map;
-    if (prep.decompress_map.active) state.decompress_map = &prep.decompress_map;
+    state.offset_map = &prep.offset_map;
+    state.offset_map_base = prep.base_searchable_offset;
+    state.decompress_map = &prep.decompress_map;
 
     if (prep.decompress_limit_hit or prep.corrupt_stream) {
         if (prep.decompress_limit_hit) {
@@ -951,6 +969,7 @@ pub fn searchReverseSlice(
     const step_sz = @max(cfg_mod.bufferWindow(config), if (is_ml) @max(ml_win *| 2, 64) else 64);
 
     var bytes_scanned: u64 = 0;
+    var sink_stopped = false;
     while (cursor_end > start_idx and !state.stopped) {
         var commit_lo_idx: usize = if (cursor_end - start_idx <= step_sz) start_idx else cursor_end - step_sz;
         if (commit_lo_idx > start_idx and data[commit_lo_idx - 1] != sep) {
@@ -994,6 +1013,7 @@ pub fn searchReverseSlice(
             &heap_cands,
             &rev_ctx,
             line_src,
+            &sink_stopped,
         );
         const actual_commit: usize = @intCast(commit_lo_u64);
         bytes_scanned += @intCast(cursor_end - actual_commit);
@@ -1014,8 +1034,18 @@ pub fn searchReverseSlice(
         }
     }
 
-    if (!state.stopped and rev_ctx.pending_before > 0) {
+    const can_flush_before = rev_ctx.pending_before > 0 and
+        !state.paused and
+        !state.output_blocked and
+        state.soft_error == null and
+        !(state.nul_offset != null and config.binary == .quit) and
+        (state.limit_hit == .none or state.limit_hit == .max_results) and
+        !sink_stopped;
+    if (can_flush_before) {
+        const was_stopped = state.stopped;
+        state.stopped = false;
         _ = try rev_ctx.flushPendingBefore(S, sink, &state, config, line_src, @intCast(start_idx));
+        if (was_stopped) state.stopped = true;
     }
 
     const reached_start = (cursor_end <= start_idx) and !state.stopped;
@@ -1044,16 +1074,406 @@ pub fn searchSourceReverseSlice(
     return result;
 }
 
-fn discoverSourceEnd(source: RandomAccess, start_hint: u64, bytes_read: *u64) ?u64 {
+fn discoverSourceEnd(source: RandomAccess, start_hint: u64, bytes_read: *u64, state: *State, config: SearchConfig) ?u64 {
     if (source.size) |sz| return sz;
     var probe_buf: [16384]u8 = undefined;
     var off = start_hint;
     while (true) {
-        const n = source.readAtFull(off, &probe_buf) catch return null;
+        state.bytes_read = bytes_read.*;
+        if (state_mod.flagIsSet(config)) {
+            state.stopped = true;
+            return off;
+        }
+        if (state_mod.stopForBudget(state, config)) return off;
+        var want: usize = probe_buf.len;
+        if (state_mod.scanRemaining(state, config)) |left| {
+            if (left == 0) {
+                state_mod.noteLimit(state, .max_bytes);
+                return off;
+            }
+            if (want > left) want = left;
+        }
+        const n = source.readAtFull(off, probe_buf[0..want]) catch return null;
         bytes_read.* += n;
         off += n;
-        if (n < probe_buf.len) return off;
+        if (n < want) return off;
     }
+}
+
+fn materializeAndSearchReverse(
+    comptime S: type,
+    pool_alloc: std.mem.Allocator,
+    sink: *S,
+    source: RandomAccess,
+    name: []const u8,
+    matcher: anytype,
+    config: SearchConfig,
+) ReadError!Result {
+    const cap_u64: u64 = @min(
+        cfg_mod.scanCap(config) orelse std.math.maxInt(u64),
+        @as(u64, cfg_mod.decodeCap(config)),
+    );
+    var raw_list: std.ArrayList(u8) = .empty;
+    defer raw_list.deinit(pool_alloc);
+    var off: u64 = 0;
+    var chunk_buf: [16384]u8 = undefined;
+    var read_err = false;
+    while (off < cap_u64) {
+        const want: usize = @intCast(@min(@as(u64, chunk_buf.len), cap_u64 - off));
+        const n = source.readAtFull(off, chunk_buf[0..want]) catch |err| {
+            state_mod.logDetail(config, name, err);
+            read_err = true;
+            break;
+        };
+        if (n == 0) break;
+        try raw_list.appendSlice(pool_alloc, chunk_buf[0..n]);
+        off += n;
+        if (n < want) break;
+    }
+    if (read_err) {
+        var err_state = State{};
+        err_state.label = name;
+        err_state.from_reader = true;
+        err_state.soft_error = .read_failed;
+        _ = state_mod.callOpt(S, "begin", sink, .{name});
+        return finalizeReverse(S, sink, &err_state, config, 0, off, false);
+    }
+    var slice_cfg = config;
+    if (slice_cfg.allocator == null) slice_cfg.allocator = pool_alloc;
+    return try searchReverseSlice(S, sink, raw_list.items, name, matcher, slice_cfg);
+}
+
+fn scanReverseLongLine(
+    comptime S: type,
+    pool_alloc: std.mem.Allocator,
+    sink: *S,
+    source: RandomAccess,
+    matcher: anytype,
+    buf: []u8,
+    init_read_lo: u64,
+    init_got_len: usize,
+    long_end: u64,
+    start_off: u64,
+    cur_last_ln: *?u64,
+    state: *State,
+    config: SearchConfig,
+    rev_ctx: *ReverseContext,
+    line_src: LineSource,
+    total_bytes_read: *u64,
+    bytes_scanned: *u64,
+    sink_stopped: *bool,
+    next_cursor_end: *u64,
+) ReadError!ReverseAction {
+    const sep = cfg_mod.recordSep(config);
+    const has_sep = init_got_len > 0 and buf[init_got_len - 1] == sep;
+    const body_end_0 = if (has_sep) init_got_len - 1 else init_got_len;
+    const has_cr = !config.null_data and config.strip_cr and body_end_0 > 0 and buf[body_end_0 - 1] == '\r';
+    const content_end_abs: u64 = long_end - (if (has_sep) @as(u64, 1) else 0) - (if (has_cr) @as(u64, 1) else 0);
+
+    const total_contains = config.contains.len + config.contains_regexes.len;
+    var inline_seen: [64]bool = @splat(false);
+    var heap_seen: []bool = &.{};
+    defer if (heap_seen.len != 0) pool_alloc.free(heap_seen);
+    const seen_slice: []bool = if (total_contains <= inline_seen.len)
+        inline_seen[0..total_contains]
+    else blk: {
+        heap_seen = try pool_alloc.alloc(bool, total_contains);
+        @memset(heap_seen, false);
+        break :blk heap_seen;
+    };
+
+    const ov: usize = @min(state_mod.overlapKeep(matcher, config), @max(@as(usize, 1), buf.len / 2));
+    var win_lo: u64 = init_read_lo;
+    var win_end: u64 = content_end_abs;
+    var win_len: usize = if (win_end > win_lo) @intCast(@min(@as(u64, init_got_len), win_end - win_lo)) else 0;
+    var first_iter = true;
+
+    var line_start_abs: u64 = start_off;
+    var found_match = false;
+    var best_mstart_abs: u64 = 0;
+    var best_mend_abs: u64 = 0;
+    var best_mpid: ?u32 = null;
+    var excluded = false;
+
+    while (true) {
+        if (!first_iter) {
+            state.bytes_read = total_bytes_read.*;
+            if (state_mod.flagIsSet(config)) {
+                sink_stopped.* = true;
+                state.stopped = true;
+                return .stopped;
+            }
+            if (state_mod.stopForBudget(state, config)) return .stopped;
+            const want: usize = @intCast(@min(@as(u64, buf.len), win_end - start_off));
+            win_lo = win_end - @as(u64, want);
+            const got = source.readAtFull(win_lo, buf[0..want]) catch |err| {
+                state.soft_error = .read_failed;
+                state_mod.logDetail(config, state.label, err);
+                state.need_close = true;
+                return .stopped;
+            };
+            total_bytes_read.* += got;
+            if (got == 0) {
+                line_start_abs = win_lo;
+                break;
+            }
+            win_len = got;
+        }
+        first_iter = false;
+
+        const slice = buf[0..win_len];
+        var is_line_start_win = false;
+        var scan_rel_start: usize = 0;
+        if (memchr.findLast(width, slice, 0, slice.len, sep)) |nl_idx| {
+            scan_rel_start = nl_idx + 1;
+            line_start_abs = win_lo + @as(u64, scan_rel_start);
+            is_line_start_win = true;
+        } else if (win_lo <= start_off) {
+            line_start_abs = start_off;
+            is_line_start_win = true;
+        }
+
+        const seg = slice[scan_rel_start..];
+        const seg_abs_base = win_lo + @as(u64, scan_rel_start);
+
+        if (cfg_mod.watchesBinary(config) and state.nul_offset == null) {
+            if (memchr.findLast(width, seg, 0, seg.len, 0)) |nul_rel| {
+                const nul_abs = seg_abs_base + @as(u64, nul_rel);
+                state_mod.noteBinary(state, config, nul_abs);
+                if (config.binary == .quit) {
+                    _ = state_mod.callOpt(S, "binary", sink, .{state.nul_offset.?});
+                    state.stopped = true;
+                    return .stopped;
+                }
+                if (!state_mod.callOpt(S, "binary", sink, .{state.nul_offset.?})) {
+                    sink_stopped.* = true;
+                    state.stopped = true;
+                    return .stopped;
+                }
+            }
+        }
+
+        const rx_start: usize = if (is_line_start_win) 0 else @min(seg.len, 1);
+        if (!excluded) {
+            for (config.excludes) |pat| {
+                if (line_matcher_mod.sliceContainsFilter(seg, pat, config.filter_case_insensitive, config.filter_smart_case)) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (!excluded) {
+                for (config.excludes_regexes) |*re| {
+                    if (re.findReadOnly(seg, rx_start, .earliest) != null) {
+                        excluded = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!excluded and total_contains > 0) {
+            for (config.contains, 0..) |pat, i| {
+                if (!seen_slice[i] and line_matcher_mod.sliceContainsFilter(seg, pat, config.filter_case_insensitive, config.filter_smart_case)) {
+                    seen_slice[i] = true;
+                }
+            }
+            for (config.contains_regexes, 0..) |*re, i| {
+                const ci = config.contains.len + i;
+                if (!seen_slice[ci] and re.findReadOnly(seg, rx_start, .earliest) != null) {
+                    seen_slice[ci] = true;
+                }
+            }
+        }
+
+        if (!found_match and !config.whole_line and seg.len > 0) {
+            var pos: usize = rx_start;
+            while (pos < seg.len) {
+                if (state_mod.stopInMatch(state, config)) return .stopped;
+                const hit = line_matcher_mod.nextMatch(matcher, seg, pos, config) orelse break;
+                if (hit.start < pos or hit.start >= seg.len) break;
+                if (config.whole_word and !is_line_start_win and hit.start == 0) {
+                    pos = @min(seg.len, hit.start + 1);
+                    continue;
+                }
+                found_match = true;
+                best_mstart_abs = seg_abs_base + @as(u64, hit.start);
+                best_mend_abs = seg_abs_base + @as(u64, @min(hit.end, seg.len));
+                best_mpid = hit.pattern_id;
+                break;
+            }
+        }
+
+        if (is_line_start_win) break;
+        const next_end = win_lo + @as(u64, ov);
+        if (next_end >= win_end) {
+            if (win_lo <= start_off) {
+                line_start_abs = start_off;
+                break;
+            }
+            win_end = win_lo;
+        } else {
+            win_end = next_end;
+        }
+    }
+
+    var all_contains = true;
+    for (seen_slice) |ok| {
+        if (!ok) {
+            all_contains = false;
+            break;
+        }
+    }
+    const this_ln: ?u64 = cur_last_ln.*;
+    if (cur_last_ln.*) |ln| cur_last_ln.* = ln -| 1;
+
+    next_cursor_end.* = line_start_abs;
+    bytes_scanned.* += long_end -| line_start_abs;
+
+    const matched_pat = found_match and !config.whole_line;
+    var is_hit = (if (config.invert) !matched_pat else matched_pat) and !excluded and all_contains;
+    if (!is_hit) return .cont;
+
+    const eff_limit = cfg_mod.effectiveMaxLineLen(config);
+    const true_content_len: u64 = content_end_abs -| line_start_abs;
+    const win_len_u64: u64 = @min(true_content_len, @as(u64, @min(eff_limit, buf.len)));
+    const win_start_rel: u64 = if (found_match and true_content_len > win_len_u64) blk: {
+        const m_rel = best_mstart_abs -| line_start_abs;
+        const m_end_rel = best_mend_abs -| line_start_abs;
+        const half = win_len_u64 / 2;
+        if (m_end_rel <= win_len_u64) break :blk 0;
+        const orig = m_rel -| half;
+        break :blk @min(orig, true_content_len - win_len_u64);
+    } else 0;
+
+    const read_len: usize = @intCast(win_len_u64);
+    const got_preview = if (read_len > 0)
+        source.readAtFull(line_start_abs + win_start_rel, buf[0..read_len]) catch |err| {
+            state.soft_error = .read_failed;
+            state_mod.logDetail(config, state.label, err);
+            state.need_close = true;
+            return .stopped;
+        }
+    else
+        0;
+    total_bytes_read.* += got_preview;
+    const preview_bytes = buf[0..got_preview];
+
+    const rel_span: ?Span = if (found_match and !config.invert and best_mstart_abs >= line_start_abs + win_start_rel) blk: {
+        const rs: usize = @intCast(@min(best_mstart_abs - (line_start_abs + win_start_rel), @as(u64, got_preview)));
+        const re: usize = @intCast(@min(best_mend_abs -| (line_start_abs + win_start_rel), @as(u64, got_preview)));
+        break :blk .{ .start = rs, .end = @max(rs, re), .pattern_id = best_mpid };
+    } else null;
+
+    if (config.line_filter) |cb| {
+        const first_sp: Span = rel_span orelse .{ .start = 0, .end = 0 };
+        if (!cb(config.line_filter_ctx, .{
+            .bytes = preview_bytes,
+            .raw_bytes = preview_bytes,
+            .absolute_offset = line_start_abs,
+            .first_match = first_sp,
+            .is_inverted = config.invert,
+        })) {
+            is_hit = false;
+            return .cont;
+        }
+    }
+
+    if (config.files_without_match) {
+        state.limit_count += 1;
+        state.matched_lines += 1;
+        state.matches += 1;
+        state.results_out += 1;
+        state.stopped = true;
+        state.need_close = true;
+        return .stopped;
+    }
+
+    state.limit_count += 1;
+    if (rev_ctx.active()) {
+        const ctx_act = try rev_ctx.beforeMatch(S, sink, state, config, line_src, line_start_abs, long_end, this_ln);
+        switch (ctx_act) {
+            .cont => {},
+            .stopped => {
+                sink_stopped.* = true;
+                return .stopped;
+            },
+            .jump_back => |target| {
+                if (target < line_start_abs) return .{ .jump_back = target };
+            },
+        }
+    }
+
+    const withheld = config.binary == .report and state.nul_offset != null;
+    const out_bytes = if (withheld) preview_bytes[0..0] else preview_bytes;
+    const charged = @max(out_bytes.len, 1);
+    if (!try state_mod.guardLine(state, config, out_bytes.len)) return .stopped;
+    state_mod.prepareReplaceBudgets(state, config, charged);
+    var one_span: [1]Span = undefined;
+    const spans_slice: []Span = if (!withheld and rel_span != null) blk: {
+        one_span[0] = rel_span.?;
+        break :blk &one_span;
+    } else &.{};
+    const truncated = true_content_len > eff_limit and !withheld;
+    state.abs_base = line_start_abs;
+    state.line_number = this_ln;
+    const action = format_mod.sinkLineAction(
+        S,
+        "matched",
+        sink,
+        state,
+        out_bytes,
+        out_bytes,
+        0,
+        out_bytes.len,
+        config.match_mode,
+        if (withheld) null else rel_span,
+        spans_slice,
+        line_start_abs,
+        this_ln,
+        truncated,
+        true_content_len,
+        if (withheld) 0 else win_start_rel,
+        if (withheld) null else config.replacement,
+    );
+    if (!try state_mod.finishReplaceBudgets(state, config, charged)) return .stopped;
+    state_mod.releaseQueue(state);
+    state.has_sunk = true;
+    state.matched_lines += 1;
+    state.matches += 1;
+    state.results_out += 1;
+    rev_ctx.afterMatch(line_start_abs, this_ln);
+
+    switch (action) {
+        .cont => {},
+        .skip_to => |target| {
+            if (target < line_start_abs) return .{ .jump_back = target };
+        },
+        .pause => {
+            sink_stopped.* = true;
+            state.paused = true;
+            state.resume_at = line_start_abs;
+            state.resume_line = if (this_ln) |ln| ln -| 1 else 0;
+            state.stopped = true;
+            return .stopped;
+        },
+        .stop => {
+            sink_stopped.* = true;
+            state.stopped = true;
+            return .stopped;
+        },
+    }
+    if (!state_mod.noteHitLimit(state, config, line_start_abs)) {
+        if (state.limit_hit == .max_results) {
+            state.resume_at = line_start_abs;
+            state.resume_line = if (this_ln) |ln| ln -| 1 else 0;
+        }
+        return .stopped;
+    }
+    if (state.exceeded(config)) {
+        state.stopped = true;
+        state.need_close = true;
+        return .stopped;
+    }
+    return .cont;
 }
 
 /// Searches backward over a handle-free, path-free `probe.RandomAccess` source in O(tail) positional reads.
@@ -1064,8 +1484,9 @@ pub fn searchReverseAt(
     source: RandomAccess,
     name: []const u8,
     matcher: anytype,
-    config: SearchConfig,
+    raw_config: SearchConfig,
 ) ReadError!Result {
+    const config = cfg_mod.normalizeConfig(raw_config);
     matcher_mod.validateMatcher(@TypeOf(matcher));
     cfg_mod.validateBudgets(config) catch |err| {
         state_mod.logDetail(config, name, err);
@@ -1078,7 +1499,8 @@ pub fn searchReverseAt(
 
     // Check if decompression or explicit non-UTF-8 encoding transcoding requires materialized input.
     // Default (`compression == .none` and `encoding == .auto` with no charset) stays strictly on
-    // the O(tail) RandomAccess path without probing offset 0.
+    // the O(tail) RandomAccess path without probing offset 0 unless the tail contains NUL bytes or
+    // the reverse window reaches offset 0 (preserving `min_offset > 0` for plain ASCII/UTF-8 tails).
     const resolved_enc = encoding.resolveHint(config.encoding, config.charset);
     var needs_materialize = (config.compression != .none and config.compression != .auto) or
         (resolved_enc != .none and resolved_enc != .auto);
@@ -1088,44 +1510,19 @@ pub fn searchReverseAt(
         const hslice = hdr[0..hn];
         const c_det = decompress.sniff(hslice, hn < hdr.len);
         if (c_det != .raw and c_det != .need_more) needs_materialize = true;
+        if (!needs_materialize and resolved_enc == .auto) {
+            const e_det = encoding.sniff(hslice, hn < hdr.len);
+            if (e_det != .raw and e_det != .need_more) needs_materialize = true;
+        }
     }
     if (needs_materialize) {
-        const cap_u64: u64 = @min(
-            cfg_mod.scanCap(config) orelse std.math.maxInt(u64),
-            @as(u64, cfg_mod.decodeCap(config)),
-        );
-        var raw_list: std.ArrayList(u8) = .empty;
-        defer raw_list.deinit(pool_alloc);
-        var off: u64 = 0;
-        var chunk_buf: [16384]u8 = undefined;
-        var read_err = false;
-        while (off < cap_u64) {
-            const want: usize = @intCast(@min(@as(u64, chunk_buf.len), cap_u64 - off));
-            const n = source.readAtFull(off, chunk_buf[0..want]) catch |err| {
-                state_mod.logDetail(config, name, err);
-                read_err = true;
-                break;
-            };
-            if (n == 0) break;
-            try raw_list.appendSlice(pool_alloc, chunk_buf[0..n]);
-            off += n;
-            if (n < want) break;
-        }
-        if (read_err) {
-            var err_state = State{};
-            err_state.label = name;
-            err_state.from_reader = true;
-            err_state.soft_error = .read_failed;
-            _ = state_mod.callOpt(S, "begin", sink, .{name});
-            return finalizeReverse(S, sink, &err_state, config, 0, off, false);
-        }
-        var slice_cfg = config;
-        if (slice_cfg.allocator == null) slice_cfg.allocator = pool_alloc;
-        return try searchReverseSlice(S, sink, raw_list.items, name, matcher, slice_cfg);
+        return materializeAndSearchReverse(S, pool_alloc, sink, source, name, matcher, config);
     }
 
     var state = State{};
     bindCaptureRegex(&state, matcher);
+    state.is_pure_empty = format_mod.isPureEmptyPattern(matcher);
+    state.compiled_repl = format_mod.compileReplacement(config.replacement, matcher);
     state.label = name;
     state.from_reader = true;
     state_mod.armClock(&state, config);
@@ -1186,17 +1583,21 @@ pub fn searchReverseAt(
 
     var start_off: u64 = if (config.byte_range) |br| br.start else 0;
     var end_off: u64 = if (config.byte_range) |br|
-        (if (br.end) |be| (if (source.size) |sz| @min(be, sz) else be) else (discoverSourceEnd(source, start_off, &total_bytes_read) orelse {
+        (if (br.end) |be| (if (source.size) |sz| @min(be, sz) else be) else (discoverSourceEnd(source, start_off, &total_bytes_read, &state, config) orelse {
             state.soft_error = .read_failed;
             _ = state_mod.callOpt(S, "begin", sink, .{name});
             return finalizeReverse(S, sink, &state, config, 0, total_bytes_read, false);
         }))
     else
-        (discoverSourceEnd(source, start_off, &total_bytes_read) orelse {
+        (discoverSourceEnd(source, start_off, &total_bytes_read, &state, config) orelse {
             state.soft_error = .read_failed;
             _ = state_mod.callOpt(S, "begin", sink, .{name});
             return finalizeReverse(S, sink, &state, config, 0, total_bytes_read, false);
         });
+    if (state.stopped or state.limit_hit != .none) {
+        _ = state_mod.callOpt(S, "begin", sink, .{name});
+        return finalizeReverse(S, sink, &state, config, 0, total_bytes_read, false);
+    }
 
     if (source.size) |sz| {
         if (start_off > sz) start_off = sz;
@@ -1311,6 +1712,32 @@ pub fn searchReverseAt(
         },
     };
 
+    // Lazy BOM detection under `Encoding.auto`: if the entire source fits in one tail window
+    // (or the tail contains NUL bytes suggestive of UTF-16/UTF-32), sniff 4 bytes at offset 0
+    // BEFORE emitting `begin` so UTF-8/16/32 BOMs delegate cleanly to `materializeAndSearchReverse`
+    // while plain ASCII/UTF-8 tails strictly preserve O(tail) `min_offset > 0` reads!
+    if (resolved_enc == .auto and end_off > 0) {
+        var check_bom = false;
+        const tail_probe_len: usize = @intCast(@min(end_off, @as(u64, @min(buf.len, 4096))));
+        const tail_probe_lo: u64 = end_off - @as(u64, tail_probe_len);
+        if (tail_probe_lo == 0) {
+            check_bom = true;
+        } else if (end_off > start_off) {
+            const pgot = source.readAtFull(tail_probe_lo, buf[0..tail_probe_len]) catch 0;
+            if (pgot > 0 and std.mem.findScalar(u8, buf[0..pgot], 0) != null) {
+                check_bom = true;
+            }
+        }
+        if (check_bom) {
+            var bom_hdr: [4]u8 = undefined;
+            const bhn = source.readAtFull(0, &bom_hdr) catch 0;
+            const e_det = encoding.sniff(bom_hdr[0..bhn], bhn < bom_hdr.len);
+            if (e_det != .raw and e_det != .need_more) {
+                return materializeAndSearchReverse(S, pool_alloc, sink, source, name, matcher, config);
+            }
+        }
+    }
+
     var cursor_end = end_off;
     switch (state_mod.callSinkAction(S, "begin", sink, .{name})) {
         .cont => {},
@@ -1354,6 +1781,7 @@ pub fn searchReverseAt(
 
     var bytes_scanned: u64 = 0;
     var cur_step_sz: u64 = @intCast(step_sz);
+    var sink_stopped = false;
     while (cursor_end > start_off and !state.stopped) {
         state.bytes_read = total_bytes_read;
         if (state_mod.stopForBudget(&state, config)) break;
@@ -1433,9 +1861,11 @@ pub fn searchReverseAt(
             }
         }
 
-        // If the entire window has no newline and read_lo > start_off (a single line exceeding step_sz),
-        // expand left up to `max_line_len` so normal lines <= max_line_len are never split!
-        if (rel_commit == rel_overlap and read_lo > start_off and std.mem.findScalar(u8, raw_window, sep) == null) {
+        // If the entire window body has no newline and read_lo > start_off (a single line exceeding step_sz),
+        // expand left up to `hold_limit` so normal lines <= max_line_len are never split; if it exceeds
+        // `hold_limit`, scan the single overlong line backward with pattern overlap without splitting line count.
+        const body_end = if (raw_window.len > 0 and raw_window[raw_window.len - 1] == sep) raw_window.len - 1 else raw_window.len;
+        if (rel_commit == rel_overlap and read_lo > start_off and std.mem.findScalar(u8, raw_window[0..body_end], sep) == null) {
             const line_span_so_far = cursor_end - read_lo;
             if (line_span_so_far <= @as(u64, config.max_line_len) and buf.len < hold_limit) {
                 if (try state_mod.growWithLimit(stream_alloc, buf, hold_limit)) |grown| {
@@ -1445,17 +1875,64 @@ pub fn searchReverseAt(
                     continue;
                 }
             }
+            var next_end: u64 = read_lo;
+            const long_act = try scanReverseLongLine(
+                S,
+                pool_alloc,
+                sink,
+                source,
+                matcher,
+                buf,
+                read_lo,
+                got_len,
+                cursor_end,
+                start_off,
+                &cur_last_ln,
+                &state,
+                config,
+                &rev_ctx,
+                line_src,
+                &total_bytes_read,
+                &bytes_scanned,
+                &sink_stopped,
+                &next_end,
+            );
+            cur_step_sz = @intCast(step_sz);
+            switch (long_act) {
+                .cont => cursor_end = next_end,
+                .stopped => break,
+                .jump_back => |target| {
+                    rev_ctx.pending_before = 0;
+                    const clamped = @max(start_off, target);
+                    if (clamped < next_end) {
+                        cur_last_ln = null;
+                        cursor_end = clamped;
+                    } else {
+                        cursor_end = next_end;
+                    }
+                },
+            }
+            continue;
+        }
+
+        // If the reverse scan reached offset 0 on a large UTF-8 BOM file, strip the 3-byte BOM from line 1.
+        if (resolved_enc == .auto and read_lo == 0 and rel_overlap == 0 and raw_window.len >= 3 and
+            raw_window[0] == 0xEF and raw_window[1] == 0xBB and raw_window[2] == 0xBF)
+        {
+            rel_overlap = 3;
+            if (rel_commit < 3) rel_commit = 3;
         }
 
         cur_step_sz = @intCast(step_sz);
         const chunk = raw_window[rel_overlap..];
+        const eff_overlap_lo = read_lo + @as(u64, rel_overlap);
         var commit_lo_u64 = read_lo + @as(u64, rel_commit);
         const act = try processReverseWindow(
             S,
             sink,
             matcher,
             chunk,
-            aligned_overlap_lo,
+            eff_overlap_lo,
             &commit_lo_u64,
             &cur_last_ln,
             &state,
@@ -1464,11 +1941,12 @@ pub fn searchReverseAt(
             &heap_cands,
             &rev_ctx,
             line_src,
+            &sink_stopped,
         );
         bytes_scanned += cursor_end -| commit_lo_u64;
         switch (act) {
             .cont => {
-                cursor_end = commit_lo_u64;
+                cursor_end = if (read_lo == 0 and commit_lo_u64 == 3 and rel_overlap == 3) 0 else commit_lo_u64;
             },
             .stopped => break,
             .jump_back => |target| {
@@ -1484,8 +1962,18 @@ pub fn searchReverseAt(
         }
     }
 
-    if (!state.stopped and rev_ctx.pending_before > 0) {
+    const can_flush_before = rev_ctx.pending_before > 0 and
+        !state.paused and
+        !state.output_blocked and
+        state.soft_error == null and
+        !(state.nul_offset != null and config.binary == .quit) and
+        (state.limit_hit == .none or state.limit_hit == .max_results) and
+        !sink_stopped;
+    if (can_flush_before) {
+        const was_stopped = state.stopped;
+        state.stopped = false;
         _ = try rev_ctx.flushPendingBefore(S, sink, &state, config, line_src, start_off);
+        if (was_stopped) state.stopped = true;
     }
 
     const reached_start = (cursor_end <= start_off) and !state.stopped and state.soft_error == null;

@@ -258,6 +258,7 @@ pub fn searchSourceSlice(
 }
 
 /// Resumes searching the same in-memory slice from where it was previously paused, without re-emitting `begin`.
+/// If `previous` was neither paused nor stopped with a `resume_at` cursor, returns `previous` immediately without rescanning.
 pub fn resumeSourceSlice(
     comptime S: type,
     sink: *S,
@@ -267,6 +268,11 @@ pub fn resumeSourceSlice(
     config: SearchConfig,
     previous: Result,
 ) SliceError!Result {
+    if (!previous.paused and !previous.resume_state.paused and previous.resume_at == null) {
+        var done = previous;
+        done.paused = false;
+        return done;
+    }
     var saved = previous.resume_state;
     saved.skip_begin = true;
     var cfg = config;
@@ -303,6 +309,9 @@ pub fn searchSource(
 }
 
 /// Resumes searching from a reader after a previous pause, without re-emitting `begin`.
+/// Note: because `searchSource` reads ahead into its chunk buffer, callers resuming an unseekable `std.Io.Reader`
+/// must pass a fresh reader positioned at offset 0 (or provide `read_at`/`seek_input`/`stream_offset`, or use `openReaderPull`).
+/// If `previous` was neither paused nor stopped with a `resume_at` cursor, returns `previous` immediately without rescanning.
 pub fn resumeSource(
     comptime S: type,
     allocator: std.mem.Allocator,
@@ -313,6 +322,11 @@ pub fn resumeSource(
     config: SearchConfig,
     previous: Result,
 ) ReadError!Result {
+    if (!previous.paused and !previous.resume_state.paused and previous.resume_at == null) {
+        var done = previous;
+        done.paused = false;
+        return done;
+    }
     var saved = previous.resume_state;
     saved.skip_begin = true;
     var cfg = config;

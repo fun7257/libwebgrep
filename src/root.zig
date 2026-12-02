@@ -75,9 +75,10 @@ pub const ByteRange = searcher.ByteRange;
 pub const LineNumberMode = searcher.LineNumberMode;
 /// Candidate line inspected by `SearchConfig.line_filter` strictly before consuming `max_count`, `max_results`, or match counters.
 pub const LineFilterCandidate = searcher.LineFilterCandidate;
-/// Input character encoding (`auto` sniffs UTF-8/UTF-16 BOM or uses `charset` hint; also `utf8`, `utf16le`, `utf16be`, `gbk`, `latin1`, `none`).
+/// Input character encoding (`auto` sniffs UTF-8/UTF-16/UTF-32 BOM or uses `charset` hint; `detect` heuristically detects BOM-less encodings;
+/// also `utf8`, `utf16le`, `utf16be`, `utf32le`, `utf32be`, `gbk`, `gb18030`, `shift_jis`, `euc_jp`, `big5`, `euc_kr`, `windows1251`, `windows1252`, `latin1`, `none`).
 pub const Encoding = searcher.Encoding;
-/// In-process streaming decompression mode: `none`, `auto`, `gzip`, `zstd`, or `xz`.
+/// In-process streaming decompression mode: `none`, `auto`, `gzip`, `zstd`, `xz`, `bzip2`, `lz4`, `brotli`, or `zlib`.
 pub const Compression = searcher.Compression;
 /// In-process bomb-safe streaming decompression and raw offset mapping module.
 pub const decompress = @import("codec/decompress.zig");
@@ -123,7 +124,10 @@ pub const searchSourceParallelAt = searcher.searchSourceParallelAt;
 pub const countSliceParallel = searcher.countSliceParallel;
 /// Counts matching lines of a handle-free `RandomAccess` source on multiple cores without delivering line events.
 pub const countParallelAt = searcher.countParallelAt;
-/// Owned event structure yielded by `SourcePull.next()` and `ReaderPull.next()`.
+/// Event structure yielded by `SourcePull.next()` and `ReaderPull.next()`.
+/// Events returned by `SourcePull.next()` are owned by the iterator and remain valid until `SourcePull.deinit()`.
+/// Events returned by `ReaderPull.next()` are owned by the iterator and remain valid until the next `next()` or `deinit()` call.
+/// Callers must not free iterator-owned events unless detaching; `PullEvent.deinit()` zeroes freed slices so it is idempotent.
 pub const PullEvent = searcher.PullEvent;
 /// Pull-based iterator type over service events for an in-memory slice.
 pub const SourcePull = searcher.SourcePull;
@@ -336,9 +340,9 @@ pub const NgramBloom = bloom.NgramBloom;
 
 /// Abstract in-memory tree source interface for archive or virtual tree inputs.
 pub const source = @import("source.zig");
-/// Zero-disk-landing in-memory archive unpacking module (`.tar`, `.tar.gz`, `.tar.zst`, `.tar.xz`, `.zip`).
+/// Zero-disk-landing in-memory archive unpacking module (`.tar`, `.tar.gz`, `.tar.zst`, `.tar.xz`, `.tar.bz2`, `.tar.lz4`, `.zip`).
 pub const archive = @import("codec/archive.zig");
-/// Archive container format selector (`auto`, `tar`, `tar_gz`, `tar_zst`, `tar_xz`, `zip`).
+/// Archive container format selector (`auto`, `tar`, `tar_gz`, `tar_zst`, `tar_xz`, `tar_bz2`, `tar_lz4`, `zip`).
 pub const ArchiveFormat = archive.ArchiveFormat;
 /// Entry metadata (`path`, `kind`, `size`, `compressed_size`, `mtime`) passed to `ArchiveOptions.entry_filter` before decompression.
 pub const ArchiveEntryMeta = archive.ArchiveEntryMeta;

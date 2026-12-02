@@ -47,9 +47,10 @@ const nextMatch = line_matcher_mod.nextMatch;
 const matchBuffer = line_matcher_mod.matchBuffer;
 
 pub fn longTail(buf: []const u8, eof: bool, config: SearchConfig) bool {
-    if (eof or buf.len <= config.max_line_len) return false;
+    const limit = cfg_mod.effectiveMaxLineLen(config);
+    if (eof or buf.len <= limit) return false;
     const end = lastComplete(buf, config);
-    return buf.len - end > config.max_line_len;
+    return buf.len - end > limit;
 }
 
 
@@ -106,6 +107,7 @@ pub fn noteLong(
     config: SearchConfig,
     commit: bool,
 ) error{OutOfMemory}!void {
+    const scan_start: usize = if (state.long_has_prefix) @min(bytes.len, 1) else 0;
     if (!state.long_excluded) {
         for (config.excludes) |pat| {
             if (sliceContainsFilter(bytes, pat, config.filter_case_insensitive, config.filter_smart_case)) {
@@ -115,7 +117,7 @@ pub fn noteLong(
         }
         if (!state.long_excluded and config.excludes_regexes.len > 0) {
             for (config.excludes_regexes) |*re| {
-                if (re.findReadOnly(bytes, 0, .earliest) != null) {
+                if (re.findReadOnly(bytes, scan_start, .earliest) != null) {
                     state.long_excluded = true;
                     break;
                 }
@@ -129,7 +131,7 @@ pub fn noteLong(
         }
         for (config.contains_regexes, 0..) |*re, i| {
             const idx = config.contains.len + i;
-            if (!seen.*[idx] and re.findReadOnly(bytes, 0, .earliest) != null) {
+            if (!seen.*[idx] and re.findReadOnly(bytes, scan_start, .earliest) != null) {
                 seen.*[idx] = true;
             }
         }
@@ -138,7 +140,7 @@ pub fn noteLong(
     const keep = if (commit) 0 else overlapKeep(matcher, config);
     const left_ctx: usize = if (!commit and config.whole_word) (if (config.whole_word_unicode) @as(usize, 4) else @as(usize, 1)) else 0;
     const stable = if (bytes.len > keep) @min(bytes.len, (bytes.len - keep) + left_ctx) else 0;
-    var pos: usize = 0;
+    var pos: usize = scan_start;
     while (pos < stable) {
         const hit = nextMatch(matcher, bytes, pos, config) orelse break;
         if (hit.start >= stable) break;
@@ -174,8 +176,7 @@ pub fn saveMatchWindow(
     state: *State,
     config: SearchConfig,
 ) error{OutOfMemory}!void {
-    const limit = config.max_line_len;
-    if (limit == 0) return;
+    const limit = cfg_mod.effectiveMaxLineLen(config);
     try ensureHold(allocator, hold, limit);
     const avail = bytes.len;
     const local = windowOrigin(avail, limit, hit.start, @min(hit.end, avail));
@@ -199,8 +200,8 @@ pub fn savePrefix(
     state: *State,
     config: SearchConfig,
 ) error{OutOfMemory}!void {
-    const limit = config.max_line_len;
-    if (limit == 0 or state.long_hold_kind == 2) return;
+    const limit = cfg_mod.effectiveMaxLineLen(config);
+    if (state.long_hold_kind == 2) return;
     const n = @min(limit, bytes.len);
     if (n == 0) return;
     try ensureHold(allocator, hold, limit);
@@ -212,11 +213,15 @@ pub fn savePrefix(
 
 fn slideLongWithBacking(buf: *[]u8, filled: *usize, matcher: anytype, state: *State, config: SearchConfig, backing: ?BufBacking) void {
     const keep = overlapKeep(matcher, config);
-    if (filled.* <= keep) return;
-    var drop = filled.* - keep;
+    // Retain 1 byte of already-scanned left context before `keep` so `^`, `\A`, and `\b`
+    // evaluate against the true preceding byte on subsequent windows (`scan_start = 1`).
+    const with_prefix = filled.* > keep +| 1;
+    const target_keep = if (with_prefix) keep + 1 else keep;
+    if (filled.* <= target_keep) return;
+    var drop = filled.* - target_keep;
     if (config.whole_word and config.whole_word_unicode) {
         var back: usize = 0;
-        while (drop > 0 and back < 3 and (buf.*[drop] & 0xC0) == 0x80) : (back += 1) {
+        while (drop > 1 and back < 3 and (buf.*[drop] & 0xC0) == 0x80) : (back += 1) {
             drop -= 1;
         }
         if (drop == 0) return;
@@ -237,6 +242,7 @@ fn slideLongWithBacking(buf: *[]u8, filled: *usize, matcher: anytype, state: *St
     }
     filled.* = actual_keep;
     state.long_dropped += drop;
+    state.long_has_prefix = with_prefix and actual_keep > 0;
     state.abs_base += drop;
 }
 
@@ -260,15 +266,19 @@ pub fn emitHold(
     };
     if (!try sinkBreakAt(S, sink, state.long_origin, state, config)) return false;
     const bytes = if (withheld) raw[0..0] else raw;
+    const charged = @max(bytes.len, 1);
     if (!try guardLine(state, config, bytes.len)) return false;
-    const truncated = state.long_line_len > config.max_line_len and !withheld;
+    const eff_limit = cfg_mod.effectiveMaxLineLen(config);
+    const truncated = state.long_line_len > eff_limit and !withheld;
     const window = if (withheld) 0 else state.long_window_start;
     var none: [0]Span = .{};
     const repl = if (withheld) null else config.replacement;
+    state_mod.prepareReplaceBudgets(state, config, charged);
     const action = if (as_match)
         sinkLineAction(S, "matched", sink, state, bytes, bytes, 0, bytes.len, config.match_mode, span, &none, state.long_origin, state.long_number, truncated, state.long_line_len, window, repl)
     else
         sinkLineAction(S, "context", sink, state, bytes, bytes, 0, bytes.len, config.match_mode, span, &none, state.long_origin, state.long_number, truncated, state.long_line_len, window, repl);
+    if (!try state_mod.finishReplaceBudgets(state, config, charged)) return false;
     releaseQueue(state);
     if (as_match) {
         state.matched_lines += 1;
@@ -357,6 +367,7 @@ fn finishLongWithBacking(
                     state.remembered_until = 0;
                     state.long_active = false;
                     state.long_hold_kind = 0;
+                    state.long_has_prefix = false;
                     state.long_has_match = false;
                     state.long_match_pid = null;
                     return !state.stopped;
@@ -380,7 +391,7 @@ fn finishLongWithBacking(
         const preview = Preview{
             .start = 0,
             .end = raw.len,
-            .truncated = state.long_line_len > config.max_line_len,
+            .truncated = state.long_line_len > cfg_mod.effectiveMaxLineLen(config),
             .line_len = state.long_line_len,
             .window_start = state.long_window_start,
             .span = if (state.long_hold_kind == 2) .{
@@ -398,6 +409,7 @@ fn finishLongWithBacking(
     state.remembered_until = 0;
     state.long_active = false;
     state.long_hold_kind = 0;
+    state.long_has_prefix = false;
     state.long_has_match = false;
     state.long_match_pid = null;
     return !state.stopped;
@@ -418,6 +430,7 @@ fn beginLongWithMatchBacking(
     state.long_active = true;
     state.long_origin = state.abs_base;
     state.long_dropped = 0;
+    state.long_has_prefix = false;
     state.long_has_match = false;
     state.long_excluded = false;
     state.long_hold_kind = 0;
@@ -492,7 +505,7 @@ fn transitionToLong(
                     countLines(buf.*, drop, state, config);
                     compactBufAligned(buf, filled, drop, state, backing);
                     search_end = lastComplete(buf.*[0..filled.*], config);
-                    if (filled.* - search_end <= config.max_line_len) return !state.stopped;
+                    if (filled.* - search_end <= cfg_mod.effectiveMaxLineLen(config)) return !state.stopped;
                 }
             }
             var bridged = false;
@@ -616,12 +629,12 @@ fn makeRoomWithBacking(
                 return filled.* < buf.len;
             }
         }
-        if (filled.* - end > config.max_line_len) {
+        if (filled.* - end > cfg_mod.effectiveMaxLineLen(config)) {
             if (!try transitionToLong(S, allocator, sink, matcher, buf, filled, end, hold, seen, state, config, backing)) return false;
             return filled.* < buf.len;
         }
     }
-    if (filled.* > config.max_line_len) {
+    if (filled.* > cfg_mod.effectiveMaxLineLen(config)) {
         try beginLongWithMatchBacking(allocator, matcher, buf, filled, hold, seen, state, config, null, backing);
         return filled.* < buf.len;
     }
@@ -710,7 +723,7 @@ fn pumpLongWithBacking(
     if (!state.long_active) {
         if (eof) return true;
         const search_end = lastComplete(buf.*[0..filled.*], config);
-        if (filled.* - search_end <= config.max_line_len) return true;
+        if (filled.* - search_end <= cfg_mod.effectiveMaxLineLen(config)) return true;
         return transitionToLong(S, allocator, sink, matcher, buf, filled, search_end, hold, seen, state, config, backing);
     }
     const sep = recordSep(config);
@@ -725,7 +738,7 @@ fn pumpLongWithBacking(
         return finishLongWithBacking(S, sink, buf, filled, hold.*, seen.*, state, config, filled.*, filled.*, backing);
     }
     try noteLong(allocator, matcher, buf.*[0..filled.*], hold, seen, state, config, false);
-    if (filled.* > config.max_line_len) slideLongWithBacking(buf, filled, matcher, state, config, backing);
+    if (filled.* > cfg_mod.effectiveMaxLineLen(config)) slideLongWithBacking(buf, filled, matcher, state, config, backing);
     return !state.stopped;
 }
 

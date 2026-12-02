@@ -3,7 +3,9 @@
 //! [Role] Defines `SearchConfig`, `BinaryPolicy`, `SliceError`, `ReadError`, and multi-tenant
 //!        budget/context limit validation helpers.
 //! [Invariants]
-//!   1. Caller-supplied caps can only tighten limits below server hard caps; exceeding a hard cap returns `BudgetExceeded` or `ContextLinesExceeded`.
+//!   1. `validateBudgets` validates structural constraints (`context <= contextLineLimit`, `max_line_len < maxInt`,
+//!      `max_compression_ratio > 0`, and `before * max_line_len <= max_before_bytes`). Callers may explicitly override
+//!      budget fields above the `*_hard_cap` recommended ceilings (e.g. `std.math.maxInt(u64)` for full-file scans).
 //!   2. Service entry points (`serviceConfig`) populate default multi-tenant budgets when left null.
 
 const builtin = @import("builtin");
@@ -75,21 +77,27 @@ pub const SearchConfig = struct {
         };
     }
     /// Single-line byte limit. The read buffer does not exceed this value plus one newline byte; longer lines use a sliding window.
+    /// Setting `max_line_len = 0` normalizes to `default_max_line_len` across both slice and streaming paths.
     pub const default_max_line_len: usize = 2 * 1024 * 1024;
-    /// Hard cap on context line count. Callers may lower the effective limit, but cannot exceed this value.
+    /// Default context line cap when `max_context_lines` is null. Explicit `max_context_lines` overrides this default.
     pub const context_lines_hard_cap: u32 = 10;
-    /// Hard cap on single-line byte length. Callers may override `max_line_len` up to this value.
+    /// Recommended upper ceiling for multi-tenant `max_line_len` budgets (not enforced against explicit caller overrides).
     pub const max_line_len_hard_cap: usize = 8 * 1024 * 1024;
     /// Default scan limit for service entry points when unspecified. Legacy entry points remain unlimited unless specified by the caller.
     pub const default_max_source_bytes: u64 = 16 * 1024 * 1024;
+    /// Recommended multi-tenant ceiling for `max_source_bytes` (explicit caller overrides, including `maxInt(u64)`, are permitted).
     pub const max_source_bytes_hard_cap: u64 = 64 * 1024 * 1024;
     pub const default_max_request_bytes: u64 = 16 * 1024 * 1024;
+    /// Recommended multi-tenant ceiling for `max_request_bytes` (explicit caller overrides, including `maxInt(u64)`, are permitted).
     pub const max_request_bytes_hard_cap: u64 = 64 * 1024 * 1024;
     pub const default_time_budget_ns: u64 = 30 * std.time.ns_per_s;
+    /// Recommended multi-tenant ceiling for `time_budget_ns` (explicit caller overrides are permitted).
     pub const max_time_budget_ns: u64 = 120 * std.time.ns_per_s;
     pub const default_max_output_bytes: u64 = 1024 * 1024;
+    /// Recommended multi-tenant ceiling for `max_output_bytes` (explicit caller overrides are permitted).
     pub const max_output_bytes_hard_cap: u64 = 8 * 1024 * 1024;
     pub const default_max_decode_bytes: usize = 4 * 1024 * 1024;
+    /// Default decode cap when `max_decode_bytes` is null on non-service entry points (explicit caller overrides are permitted).
     pub const max_decode_bytes_hard_cap: usize = 8 * 1024 * 1024;
     pub const default_max_queued_event_bytes: usize = default_max_line_len;
     pub const max_queued_event_bytes_hard_cap: usize = max_line_len_hard_cap;
@@ -104,7 +112,7 @@ pub const SearchConfig = struct {
     before: ?u32 = null,
     /// Null means fall back to `context`.
     after: ?u32 = null,
-    /// The service layer may set a context line limit lower than the hard cap. Values above the hard cap are clamped to the hard cap.
+    /// Explicit context line limit. When null, defaults to `context_lines_hard_cap` (10).
     max_context_lines: ?u32 = null,
     /// Maximum number of matching lines to report for this input. Null means unlimited.
     /// Only hits found by the main loop count toward this limit. Additional matching lines promoted inside an `-A` after-context window do not consume quota,
@@ -356,8 +364,18 @@ pub const ReadError = error{
 pub const width = memchr.native_width;
 
 
-pub fn serviceConfig(config: SearchConfig) SearchConfig {
+pub fn effectiveMaxLineLen(config: SearchConfig) usize {
+    return if (config.max_line_len == 0) SearchConfig.default_max_line_len else config.max_line_len;
+}
+
+pub fn normalizeConfig(config: SearchConfig) SearchConfig {
     var cfg = config;
+    if (cfg.max_line_len == 0) cfg.max_line_len = SearchConfig.default_max_line_len;
+    return cfg;
+}
+
+pub fn serviceConfig(config: SearchConfig) SearchConfig {
+    var cfg = normalizeConfig(config);
     cfg.line_numbers = (cfg.line_number_mode != .unknown);
     if (cfg.max_source_bytes == null) cfg.max_source_bytes = SearchConfig.default_max_source_bytes;
     if (cfg.max_request_bytes == null) cfg.max_request_bytes = SearchConfig.default_max_request_bytes;
@@ -392,7 +410,8 @@ pub fn validateBudgets(config: SearchConfig) error{ ContextLinesExceeded, Budget
     try rejectWideContext(config);
     if (config.max_line_len == std.math.maxInt(usize)) return error.BudgetExceeded;
     if (config.max_compression_ratio) |r| if (r == 0) return error.BudgetExceeded;
-    const need_before = std.math.mul(usize, @as(usize, beforeCount(config)), config.max_line_len) catch return error.BufferLimit;
+    const line_len = effectiveMaxLineLen(config);
+    const need_before = std.math.mul(usize, @as(usize, beforeCount(config)), line_len) catch return error.BufferLimit;
     if (config.max_before_bytes) |before_cap| {
         if (need_before > before_cap) return error.BufferLimit;
     }
@@ -440,10 +459,10 @@ pub fn afterCount(config: SearchConfig) u32 {
 }
 
 pub fn beforeContextCapacity(config: SearchConfig) usize {
-    return std.math.mul(usize, @as(usize, beforeCount(config)), config.max_line_len) catch std.math.maxInt(usize);
+    return std.math.mul(usize, @as(usize, beforeCount(config)), effectiveMaxLineLen(config)) catch std.math.maxInt(usize);
 }
 
 pub fn lineHoldLimit(config: SearchConfig) usize {
-    return config.max_line_len + 1;
+    return effectiveMaxLineLen(config) + 1;
 }
 

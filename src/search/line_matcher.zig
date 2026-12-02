@@ -83,12 +83,14 @@ pub fn applyInBufferSkip(buf: []const u8, limit: usize, state: *State, config: S
         const buf_end_abs = state.abs_base + @as(u64, buf.len);
         if (target <= buf_end_abs) {
             const new_pos: usize = @intCast(target - state.abs_base);
-            state_mod.countLines(buf, new_pos, state, config);
-            state.pos = new_pos;
-            state.last_line_visited = new_pos;
-            state.remembered_until = new_pos;
+            const line_s = state_mod.lineStart(buf, new_pos, config);
+            const visit_pos = if (line_s >= state.last_line_visited) line_s else state_mod.lineEnd(buf, new_pos, config);
+            state_mod.countLines(buf, visit_pos, state, config);
+            state.pos = if (config.invert) visit_pos else new_pos;
+            state.last_line_visited = visit_pos;
+            state.remembered_until = visit_pos;
             state.pending_skip_to = null;
-            return new_pos < limit;
+            return state.pos < limit;
         }
         state_mod.countLines(buf, buf.len, state, config);
         state.pos = buf.len;
@@ -99,12 +101,14 @@ pub fn applyInBufferSkip(buf: []const u8, limit: usize, state: *State, config: S
     const lim_abs = state.abs_base + @as(u64, limit);
     if (target <= lim_abs) {
         const new_pos: usize = @intCast(target - state.abs_base);
-        state_mod.countLines(buf, new_pos, state, config);
-        state.pos = new_pos;
-        state.last_line_visited = new_pos;
-        state.remembered_until = new_pos;
+        const line_s = state_mod.lineStart(buf, new_pos, config);
+        const visit_pos = if (line_s >= state.last_line_visited) line_s else state_mod.lineEnd(buf, new_pos, config);
+        state_mod.countLines(buf, visit_pos, state, config);
+        state.pos = if (config.invert) visit_pos else new_pos;
+        state.last_line_visited = visit_pos;
+        state.remembered_until = visit_pos;
         state.pending_skip_to = null;
-        return new_pos < limit;
+        return state.pos < limit;
     }
     state_mod.countLines(buf, limit, state, config);
     state.pos = limit;
@@ -796,7 +800,7 @@ fn scanRegexEndAnchoredLoop(
         }
 
         // Exact `.end_line` semantics: matches before `\r\n`, `\n`, or EOF.
-        const end_pos: usize = if (nl < buf.len and nl > hit.end and buf[nl - 1] == '\r') nl - 1 else nl;
+        var end_pos: usize = if (nl < buf.len and nl > hit.end and buf[nl - 1] == '\r') nl - 1 else nl;
         var matched_ok = false;
         if (end_pos >= hit.end + suffix.len) {
             const suf_start = end_pos - suffix.len;
@@ -812,6 +816,14 @@ fn scanRegexEndAnchoredLoop(
                 } else if (suf_start - hit.end >= plan.min_any) {
                     matched_ok = countCodepointsAny(buf[hit.end..suf_start]) >= plan.min_any;
                 }
+            }
+        }
+        if (!matched_ok and suffix.len == 0 and nl < buf.len and nl > hit.end and buf[nl - 1] == '\r' and end_pos == nl - 1) {
+            end_pos = nl;
+            if (plan.min_any == 0) {
+                matched_ok = true;
+            } else if (end_pos - hit.end >= plan.min_any) {
+                matched_ok = countCodepointsAny(buf[hit.end..end_pos]) >= plan.min_any;
             }
         }
 
@@ -2296,7 +2308,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
                 const cand_ce = contentEnd(buf, .{ .start = start, .end = cand_le }, config);
                 if (ml_win > 0 and cand_ce - start > ml_win) break;
                 if (matchWholeLine(matcher, buf, start, cand_ce, config)) |wl| {
-                    if (linePassesFilters(buf, start, cand_ce, config)) {
+                    if (config.invert or linePassesFilters(buf, start, cand_ce, config)) {
                         const first_sp = cfg_mod.Span{
                             .start = 0,
                             .end = cand_ce - start,
@@ -2354,7 +2366,7 @@ fn findLineLimitInternal(matcher: anytype, buf: []const u8, state: *State, limit
             };
             wl_pid = wl.pattern_id;
         }
-        if (!linePassesFilters(buf, start, content_end, config)) {
+        if (!config.invert and !linePassesFilters(buf, start, content_end, config)) {
             pos = end;
             continue;
         }

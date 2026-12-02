@@ -256,8 +256,8 @@ fn planRandomAccess(
         if (offset >= sz) return null;
     }
 
-    var chunk_buf: [4096]u8 = undefined;
-    const raw_step = if (options.window_chunk_bytes == 0) @as(usize, 4096) else options.window_chunk_bytes;
+    var chunk_buf: [16384]u8 = undefined;
+    const raw_step = if (options.window_chunk_bytes == 0) @as(usize, 16384) else options.window_chunk_bytes;
     const step: usize = @max(@as(usize, 1), @min(raw_step, chunk_buf.len));
     const fwd_budget: u64 = @as(u64, max_cap) +| 2;
 

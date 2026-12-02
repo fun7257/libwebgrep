@@ -238,7 +238,8 @@ pub fn materialize(haystack: []const u8, config: SearchConfig) SliceError!Prepar
     } else null;
 
     const cap = decodeCap(config);
-    const bom_kind = encoding.sniff(current, true);
+    var bom_kind = encoding.sniff(current, true);
+    if (resolved == .utf16le and bom_kind == .utf32le) bom_kind = .utf16le;
     switch (bom_kind) {
         .raw, .need_more => {
             const target: encoding.Sniff = switch (resolved) {
@@ -412,8 +413,9 @@ pub fn searchPrepared(
     prepared: *const Prepared,
     name: []const u8,
     matcher: anytype,
-    config: SearchConfig,
+    raw_config: SearchConfig,
 ) SliceError!Result {
+    const config = cfg_mod.normalizeConfig(raw_config);
     const haystack = prepared.bytes;
     validateBudgets(config) catch |err| {
         logDetail(config, name, err);
@@ -1019,11 +1021,12 @@ pub fn drive(
     allocator: std.mem.Allocator,
     sink: *S,
     matcher: anytype,
-    config: SearchConfig,
+    raw_config: SearchConfig,
     name: []const u8,
     comptime readFn: anytype,
     read_ctx: *anyopaque,
 ) ReadError!Result {
+    const config = cfg_mod.normalizeConfig(raw_config);
     validateBudgets(config) catch |err| {
         logDetail(config, name, err);
         return err;
@@ -1557,14 +1560,12 @@ pub fn drive(
             var prev_b: u8 = sep;
             while (cur_decoded < eff_start and !stopForBudget(&state, config)) {
                 var max_skip = buf.len;
-                if (!state.is_range_search) {
-                    if (scanRemaining(&state, config)) |left| {
-                        if (left == 0) {
-                            noteLimit(&state, .max_bytes);
-                            break;
-                        }
-                        if (max_skip > left) max_skip = left;
+                if (scanRemaining(&state, config)) |left| {
+                    if (left == 0) {
+                        noteLimit(&state, .max_bytes);
+                        break;
                     }
+                    if (max_skip > left) max_skip = left;
                 }
                 var skip_read_bytes: u64 = 0;
                 const pulled_skip = if (gzip_stream) |*gs| blk: {
@@ -1597,12 +1598,11 @@ pub fn drive(
                     state.need_close = true;
                     return finishSink(S, sink, &state, config);
                 };
-                if (!state.is_range_search and gzip_stream == null) state.bytes_read += skip_read_bytes;
+                if (gzip_stream == null) state.bytes_read += skip_read_bytes;
                 if (cur_decoded + pulled_skip.n >= eff_start) {
                     const cut: usize = @intCast(eff_start - cur_decoded);
                     if (cut > 0) prev_b = buf[cut - 1];
                     filled = realignSlice(buf_storage, &buf, cut, pulled_skip.n, upstream.raw_cursor, slack);
-                    if (state.is_range_search) state.bytes_read += filled;
                     cur_decoded = eff_start;
                     if (pulled_skip.eof and filled == 0) range_eof = true;
                     break;
@@ -1640,6 +1640,14 @@ pub fn drive(
                     filled = 0;
                     _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
                     if (stopForBudget(&state, config)) break;
+                    var max_al = buf.len;
+                    if (scanRemaining(&state, config)) |left| {
+                        if (left == 0) {
+                            noteLimit(&state, .max_bytes);
+                            break;
+                        }
+                        if (max_al > left) max_al = left;
+                    }
                     var align_read: u64 = 0;
                     const p_al = if (gzip_stream) |*gs| blk: {
                         var gctx = GzipPullCtx{
@@ -1650,7 +1658,7 @@ pub fn drive(
                             .config = config,
                             .offset_map = if (sink_skips_offset_map) null else &decompress_map,
                         };
-                        break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf, &align_read) catch |err| {
+                        break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf[0..max_al], &align_read) catch |err| {
                             if (err == error.OutOfMemory or gctx.err_kind == .oom) return error.OutOfMemory;
                             if (err == error.DecodeLimit) return error.DecodeLimit;
                             if (gctx.err_kind == .limit) return finishSink(S, sink, &state, config);
@@ -1663,7 +1671,7 @@ pub fn drive(
                         fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
                             return readUpstream(S, readFn, ctx, out);
                         }
-                    }.read, &upstream, bufferWindow(config), buf, &align_read) catch |err| {
+                    }.read, &upstream, bufferWindow(config), buf[0..max_al], &align_read) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         if (err == error.DecodeLimit) return error.DecodeLimit;
                         state.soft_error = .read_failed;
@@ -1711,15 +1719,17 @@ pub fn drive(
                 }
                 const cur_buf_end = state.abs_base + @as(u64, filled);
                 if (skip_target <= cur_buf_end) {
-                    const drop: usize = @intCast(skip_target - state.abs_base);
-                    countLines(buf[0..filled], drop, &state, config);
-                    filled = realignSlice(buf_storage, &buf, drop, filled, upstream.raw_cursor, slack);
-                    state.pos = 0;
+                    const rel_target: usize = @intCast(skip_target - state.abs_base);
+                    const ls = state_mod.lineStart(buf[0..filled], rel_target, config);
+                    countLines(buf[0..filled], ls, &state, config);
+                    filled = realignSlice(buf_storage, &buf, ls, filled, upstream.raw_cursor, slack);
+                    const new_pos = rel_target - ls;
+                    state.pos = if (config.invert) 0 else new_pos;
                     state.last_line_visited = 0;
                     state.last_line_counted = 0;
                     state.remembered_until = 0;
-                    state.abs_base = skip_target;
-                    state.bytes_searched = @max(state.bytes_searched, state_mod.searchedSpanAt(&state, config, state.abs_base));
+                    state.abs_base += @as(u64, ls);
+                    state.bytes_searched = @max(state.bytes_searched, state_mod.searchedSpanAt(&state, config, skip_target));
                 } else {
                     countLines(buf[0..filled], filled, &state, config);
                     filled = 0;
@@ -1729,22 +1739,73 @@ pub fn drive(
                     state.remembered_until = 0;
                     if (decompressed_stream) |ds| {
                         const clamped_t: usize = @intCast(@min(skip_target, @as(u64, decompressed_end)));
-                        if (clamped_t > decompressed_pos) {
+                        const ls = if (clamped_t < decompressed_end) state_mod.lineStart(ds[0..decompressed_end], clamped_t, config) else clamped_t;
+                        if (ls > decompressed_pos) {
                             if (state.line_number) |ln| {
-                                state.line_number = ln + memchr.count(width, ds, decompressed_pos, clamped_t, sep);
+                                state.line_number = ln + memchr.count(width, ds, decompressed_pos, ls, sep);
                             }
                         }
-                        decompressed_pos = clamped_t;
-                        state.abs_base = @intCast(clamped_t);
                         setDecoderRawMidStream(&decoder, config);
-                        if (clamped_t >= decompressed_end) range_eof = true;
+                        if (clamped_t > ls and clamped_t - ls < buf.len) {
+                            const avail = @min(buf.len, decompressed_end - ls);
+                            @memcpy(buf[0..avail], ds[ls .. ls + avail]);
+                            filled = avail;
+                            decompressed_pos = ls + avail;
+                            state.abs_base = @intCast(ls);
+                            state.pos = if (config.invert) 0 else (clamped_t - ls);
+                        } else {
+                            decompressed_pos = clamped_t;
+                            state.abs_base = @intCast(clamped_t);
+                        }
+                        if (clamped_t >= decompressed_end and filled == 0) range_eof = true;
                     } else if (gzip_stream == null and config.read_at != null) {
+                        const ra_fn = config.read_at.?;
                         state.line_number = null;
                         state.resume_line = 0;
                         setDecoderRawMidStream(&decoder, config);
+                        _ = realignSlice(buf_storage, &buf, 0, 0, skip_target, slack);
+                        var line_start_abs: u64 = skip_target;
+                        var prefix_len: usize = 0;
+                        if (skip_target > 0 and buf.len > 1) {
+                            var prev_b: [1]u8 = undefined;
+                            const pn = ra_fn(config.read_at_ctx, skip_target - 1, &prev_b) catch 0;
+                            if (pn == 1 and prev_b[0] != sep) {
+                                const max_back: usize = @intCast(@min(skip_target, @as(u64, @min(buf.len / 2, cfg_mod.effectiveMaxLineLen(config)))));
+                                if (max_back == 1) {
+                                    buf[0] = prev_b[0];
+                                    prefix_len = 1;
+                                    line_start_abs = skip_target - 1;
+                                } else if (max_back > 1) {
+                                    var probed: usize = 0;
+                                    var want: usize = @min(max_back, 64);
+                                    var found_nl = false;
+                                    while (probed < max_back) {
+                                        const lo = skip_target - @as(u64, want);
+                                        const got = ra_fn(config.read_at_ctx, lo, buf[0..want]) catch 0;
+                                        if (got == 0) break;
+                                        if (memchr.findLast(width, buf[0..got], 0, got, sep)) |nl_idx| {
+                                            const start_rel = nl_idx + 1;
+                                            prefix_len = got - start_rel;
+                                            if (prefix_len > 0) @memmove(buf[0..prefix_len], buf[start_rel..got]);
+                                            line_start_abs = lo + @as(u64, start_rel);
+                                            found_nl = true;
+                                            break;
+                                        }
+                                        probed = got;
+                                        if (got < want or want >= max_back) break;
+                                        want = @min(max_back, want * 2);
+                                    }
+                                    if (!found_nl and probed == max_back and skip_target == @as(u64, max_back)) {
+                                        line_start_abs = 0;
+                                        prefix_len = max_back;
+                                    }
+                                }
+                            }
+                        }
+                        filled = prefix_len;
                         upstream.raw_cursor = skip_target;
-                        state.abs_base = skip_target;
-                        _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
+                        state.abs_base = line_start_abs;
+                        state.pos = if (config.invert) 0 else prefix_len;
                     } else if (gzip_stream == null and config.seek_input != null) {
                         const seek_fn = config.seek_input.?;
                         state.line_number = null;
@@ -1761,8 +1822,17 @@ pub fn drive(
                         _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
                     } else {
                         var cur_off = cur_buf_end;
+                        var carry: usize = 0;
                         _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
-                        while (cur_off < skip_target and !stopForBudget(&state, config)) {
+                        while (cur_off + @as(u64, carry) < skip_target and !stopForBudget(&state, config)) {
+                            var max_sk = buf.len - carry;
+                            if (scanRemaining(&state, config)) |left| {
+                                if (left == 0) {
+                                    noteLimit(&state, .max_bytes);
+                                    break;
+                                }
+                                if (max_sk > left) max_sk = left;
+                            }
                             var sk_bytes: u64 = 0;
                             const p_sk = if (gzip_stream) |*gs| blk: {
                                 var gctx = GzipPullCtx{
@@ -1773,7 +1843,7 @@ pub fn drive(
                                     .config = config,
                                     .offset_map = if (sink_skips_offset_map) null else &decompress_map,
                                 };
-                                break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf, &sk_bytes) catch |err| {
+                                break :blk decoder.pull(pool_alloc, GzipPullCtx.read, &gctx, bufferWindow(config), buf[carry .. carry + max_sk], &sk_bytes) catch |err| {
                                     if (err == error.OutOfMemory or gctx.err_kind == .oom) return error.OutOfMemory;
                                     if (err == error.DecodeLimit) return error.DecodeLimit;
                                     if (gctx.err_kind == .limit) break;
@@ -1786,7 +1856,7 @@ pub fn drive(
                                 fn read(ctx: *anyopaque, out: []u8) anyerror!usize {
                                     return readUpstream(S, readFn, ctx, out);
                                 }
-                            }.read, &upstream, bufferWindow(config), buf, &sk_bytes) catch |err| {
+                            }.read, &upstream, bufferWindow(config), buf[carry .. carry + max_sk], &sk_bytes) catch |err| {
                                 if (err == error.OutOfMemory) return error.OutOfMemory;
                                 if (err == error.DecodeLimit) return error.DecodeLimit;
                                 state.soft_error = .read_failed;
@@ -1794,32 +1864,48 @@ pub fn drive(
                                 state.need_close = true;
                                 break;
                             };
-                            if (!state.is_range_search and gzip_stream == null) state.bytes_read += sk_bytes;
-                            if (cur_off + p_sk.n >= skip_target) {
+                            if (gzip_stream == null) state.bytes_read += sk_bytes;
+                            const total = carry + p_sk.n;
+                            if (cur_off + @as(u64, total) >= skip_target) {
                                 const cut: usize = @intCast(skip_target - cur_off);
+                                const ls = state_mod.lineStart(buf[0..total], cut, config);
                                 if (state.line_number) |ln| {
-                                    state.line_number = ln + memchr.count(width, buf, 0, cut, sep);
+                                    state.line_number = ln + memchr.count(width, buf, 0, ls, sep);
                                 }
-                                filled = realignSlice(buf_storage, &buf, cut, p_sk.n, upstream.raw_cursor, slack);
-                                if (state.is_range_search) state.bytes_read += filled;
-                                cur_off = skip_target;
+                                filled = realignSlice(buf_storage, &buf, ls, total, upstream.raw_cursor, slack);
+                                cur_off += @as(u64, ls);
+                                state.pos = if (config.invert) 0 else (cut - ls);
                                 if (p_sk.eof and filled == 0) range_eof = true;
                                 break;
                             }
-                            if (state.line_number) |ln| {
-                                state.line_number = ln + memchr.count(width, buf, 0, p_sk.n, sep);
+                            const last_nl = state_mod.lastComplete(buf[0..total], config);
+                            const rem_tail = total - last_nl;
+                            if (rem_tail > 0 and rem_tail < buf.len / 2) {
+                                if (state.line_number) |ln| {
+                                    state.line_number = ln + memchr.count(width, buf, 0, last_nl, sep);
+                                }
+                                if (last_nl > 0) @memmove(buf[0..rem_tail], buf[last_nl..total]);
+                                cur_off += @as(u64, last_nl);
+                                carry = rem_tail;
+                            } else {
+                                if (state.line_number) |ln| {
+                                    state.line_number = ln + memchr.count(width, buf, 0, total, sep);
+                                }
+                                cur_off += @as(u64, total);
+                                carry = 0;
+                                _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
                             }
-                            cur_off += p_sk.n;
                             if (p_sk.eof) {
+                                cur_off += @as(u64, carry);
+                                carry = 0;
                                 range_eof = true;
                                 break;
                             }
-                            _ = realignSlice(buf_storage, &buf, 0, 0, upstream.raw_cursor, slack);
                         }
                         if (state.soft_error != null or state.limit_hit != .none) break;
                         state.abs_base = cur_off;
                     }
-                    state.bytes_searched = @max(state.bytes_searched, state_mod.searchedSpanAt(&state, config, state.abs_base));
+                    state.bytes_searched = @max(state.bytes_searched, state_mod.searchedSpanAt(&state, config, skip_target));
                 }
             }
         }

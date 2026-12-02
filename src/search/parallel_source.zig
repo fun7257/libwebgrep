@@ -142,7 +142,6 @@ fn configEligible(matcher: anytype, config: SearchConfig) bool {
     // Inverted search advances past the next matching line (possibly chunks later) before emitting a gap.
     if (config.invert) return false;
     if (config.passthru or config.files_without_match or config.stop_on_nonmatch) return false;
-    if (config.line_filter != null) return false;
     if (config.live or config.continuation != null or config.resume_from != 0 or config.stream_offset != null) return false;
     if (config.progress_interval) |p| if (p != 0) return false;
     if (config.binary == .report) return false;
@@ -222,21 +221,11 @@ const Slot = struct {
     head_hit_open: bool = false,
     tail_hit_open: bool = false,
     nul_before_sep: bool = false,
-    /// Slot-owned read buffer for RandomAccess match mode so recorded lines borrow zero-copy.
-    buf: []u8 = &.{},
     recs: std.ArrayList(Rec) = .empty,
     arena: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(Span) = .empty,
     /// Populated 1:1 with `spans` only when `config.replacement != null`.
     span_repls: std.ArrayList(?Ref) = .empty,
-
-    fn ensureBuf(self: *Slot, allocator: std.mem.Allocator, n: usize) error{OutOfMemory}![]u8 {
-        if (self.buf.len >= n) return self.buf;
-        if (self.buf.len != 0) allocator.free(self.buf);
-        self.buf = &.{};
-        self.buf = try allocator.alloc(u8, n);
-        return self.buf;
-    }
 
     fn reset(self: *Slot) void {
         self.start = 0;
@@ -260,8 +249,6 @@ const Slot = struct {
     }
 
     fn deinit(self: *Slot, allocator: std.mem.Allocator) void {
-        if (self.buf.len != 0) allocator.free(self.buf);
-        self.buf = &.{};
         self.recs.deinit(allocator);
         self.arena.deinit(allocator);
         self.spans.deinit(allocator);
@@ -490,6 +477,11 @@ const Worker = struct {
 
 const Term = enum { stop, nul };
 
+const NoSepSpan = struct {
+    lo: u64 = 0,
+    next: u64 = 0,
+};
+
 fn Run(comptime B: type, comptime MT: type) type {
     return struct {
         const Self = @This();
@@ -503,6 +495,7 @@ fn Run(comptime B: type, comptime MT: type) type {
         matcher: MT,
         config: SearchConfig,
         wcfg: SearchConfig,
+        worker_cont: sink_mod.ResumeState = .{},
         input: Input,
         vs: u64,
         ve: u64,
@@ -516,12 +509,51 @@ fn Run(comptime B: type, comptime MT: type) type {
         sep: u8,
         fixed_count_overlap: ?usize,
         mu: std.Io.Mutex = .init,
-        cv: std.Io.Condition = .init,
+        work_cv: std.Io.Condition = .init,
+        done_cv: std.Io.Condition = .init,
+        waiting_chunk: usize = std.math.maxInt(usize),
         next_chunk: usize = 0,
         consumed: usize = 0,
         abort: std.atomic.Value(bool) = .init(false),
         total_read: platform.AtomicU64 = .init(0),
         span_tmp: std.ArrayList(Span) = .empty,
+        no_sep_cache: [16]NoSepSpan = @splat(.{}),
+        no_sep_len: u8 = 0,
+        no_sep_ring: u8 = 0,
+
+        inline fn isAborted(self: *const Self) bool {
+            return self.abort.load(.acquire) or state_mod.flagIsSet(self.config) or state_mod.cancelIsSet(self.config);
+        }
+
+        fn lookupNoSep(self: *Self, pos: u64) ?u64 {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const n: usize = self.no_sep_len;
+            for (self.no_sep_cache[0..n]) |sp| {
+                if (pos >= sp.lo and pos < sp.next) return sp.next;
+            }
+            return null;
+        }
+
+        fn recordNoSep(self: *Self, lo: u64, next: u64) void {
+            if (next <= lo) return;
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const n: usize = self.no_sep_len;
+            for (self.no_sep_cache[0..n]) |*sp| {
+                if (sp.next == next) {
+                    if (lo < sp.lo) sp.lo = lo;
+                    return;
+                }
+            }
+            if (self.no_sep_len < self.no_sep_cache.len) {
+                self.no_sep_cache[self.no_sep_len] = .{ .lo = lo, .next = next };
+                self.no_sep_len += 1;
+            } else {
+                self.no_sep_cache[self.no_sep_ring] = .{ .lo = lo, .next = next };
+                self.no_sep_ring = @intCast((@as(usize, self.no_sep_ring) + 1) % self.no_sep_cache.len);
+            }
+        }
 
         // ---------------- scheduling ----------------
 
@@ -539,7 +571,7 @@ fn Run(comptime B: type, comptime MT: type) type {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             while (true) {
-                if (self.abort.load(.acquire)) return null;
+                if (self.isAborted()) return null;
                 const j = self.next_chunk;
                 if (j >= self.n_chunks) return null;
                 if (j < self.consumed + self.window) {
@@ -549,14 +581,16 @@ fn Run(comptime B: type, comptime MT: type) type {
                     slot.chunk = j;
                     return j;
                 }
-                self.cv.waitUncancelable(self.io, &self.mu);
+                self.work_cv.waitUncancelable(self.io, &self.mu);
             }
         }
 
         fn publish(self: *Self, k: usize) void {
             self.mu.lockUncancelable(self.io);
             self.slots[k % self.window].state = .done;
-            self.cv.broadcast(self.io);
+            if (self.waiting_chunk == k) {
+                self.done_cv.signal(self.io);
+            }
             self.mu.unlock(self.io);
         }
 
@@ -566,7 +600,7 @@ fn Run(comptime B: type, comptime MT: type) type {
             self.mu.lockUncancelable(self.io);
             while (!(slot.state == .done and slot.chunk == k)) {
                 const j = self.next_chunk;
-                if (j < self.n_chunks and j < self.consumed + self.window) {
+                if (j < self.n_chunks and j < self.consumed + self.window and !self.isAborted()) {
                     self.next_chunk = j + 1;
                     const s = &self.slots[j % self.window];
                     s.state = .busy;
@@ -575,10 +609,17 @@ fn Run(comptime B: type, comptime MT: type) type {
                     self.scanChunk(ew, j);
                     self.mu.lockUncancelable(self.io);
                     s.state = .done;
-                    self.cv.broadcast(self.io);
                     continue;
                 }
-                self.cv.waitUncancelable(self.io, &self.mu);
+                if (self.isAborted() and !(slot.state == .busy and slot.chunk == k) and !(slot.state == .done and slot.chunk == k)) {
+                    slot.reset();
+                    slot.chunk = k;
+                    slot.state = .done;
+                    break;
+                }
+                self.waiting_chunk = k;
+                self.done_cv.waitUncancelable(self.io, &self.mu);
+                self.waiting_chunk = std.math.maxInt(usize);
             }
             self.mu.unlock(self.io);
             return slot;
@@ -588,32 +629,39 @@ fn Run(comptime B: type, comptime MT: type) type {
             self.mu.lockUncancelable(self.io);
             self.slots[k % self.window].state = .free;
             self.consumed = k + 1;
-            self.cv.broadcast(self.io);
+            self.work_cv.signal(self.io);
             self.mu.unlock(self.io);
         }
 
         fn stopAll(self: *Self) void {
             self.mu.lockUncancelable(self.io);
             self.abort.store(true, .release);
-            self.cv.broadcast(self.io);
+            self.work_cv.broadcast(self.io);
+            self.done_cv.broadcast(self.io);
             self.mu.unlock(self.io);
         }
 
         // ---------------- chunk geometry ----------------
 
-        fn alignSlice(self: *const Self, hay: []const u8, nom: u64) u64 {
+        fn alignSlice(self: *Self, hay: []const u8, nom: u64) u64 {
             if (nom <= self.vs) return self.vs;
             if (nom >= self.ve) return self.ve;
             const n: usize = @intCast(nom);
             if (hay[n - 1] == self.sep) return nom;
+            if (self.lookupNoSep(nom)) |cached_next| return cached_next;
             const end: usize = @intCast(self.ve);
-            const i = std.mem.findScalarPos(u8, hay[0..end], n, self.sep) orelse return self.ve;
-            return @as(u64, i) + 1;
+            const res: u64 = if (std.mem.findScalarPos(u8, hay[0..end], n, self.sep)) |i|
+                @as(u64, i) + 1
+            else
+                self.ve;
+            if (res - nom >= 64 * 1024) self.recordNoSep(nom, res);
+            return res;
         }
 
         fn alignRa(self: *Self, ra: RandomAccess, nom: u64) anyerror!u64 {
             if (nom <= self.vs) return self.vs;
             if (nom >= self.ve) return self.ve;
+            if (self.lookupNoSep(nom)) |cached_next| return cached_next;
             var one: [1]u8 = undefined;
             const n1 = try ra.readAtFull(nom - 1, &one);
             _ = self.total_read.fetchAdd(n1, .monotonic);
@@ -637,22 +685,36 @@ fn Run(comptime B: type, comptime MT: type) type {
         }
 
         fn alignRaFrom(self: *Self, ra: RandomAccess, from: u64) anyerror!u64 {
+            if (self.lookupNoSep(from)) |cached_next| return cached_next;
             var probe_raw: [64 * 1024 + ra_align_slack]u8 = undefined;
             var cur = from;
             while (cur < self.ve) {
+                if (self.isAborted()) return self.ve;
+                if (self.lookupNoSep(cur)) |cached_next| {
+                    if (cached_next - from >= 64 * 1024) self.recordNoSep(from, cached_next);
+                    return cached_next;
+                }
                 const want: usize = @intCast(@min(@as(u64, 64 * 1024), self.ve - cur));
                 const pad = alignPad(@intFromPtr(&probe_raw), cur);
                 const probe = probe_raw[pad .. pad + want];
                 const got = try ra.readAtFull(cur, probe);
                 _ = self.total_read.fetchAdd(got, .monotonic);
-                if (got == 0) return self.ve;
-                if (std.mem.findScalar(u8, probe[0..got], self.sep)) |i| return cur + i + 1;
+                if (got == 0) {
+                    if (self.ve - from >= 64 * 1024) self.recordNoSep(from, self.ve);
+                    return self.ve;
+                }
+                if (std.mem.findScalar(u8, probe[0..got], self.sep)) |i| {
+                    const res = cur + i + 1;
+                    if (res - from >= 64 * 1024) self.recordNoSep(from, res);
+                    return res;
+                }
                 cur += got;
             }
+            if (self.ve - from >= 64 * 1024) self.recordNoSep(from, self.ve);
             return self.ve;
         }
 
-        fn sliceBounds(self: *const Self, hay: []const u8, k: usize) struct { u64, u64 } {
+        fn sliceBounds(self: *Self, hay: []const u8, k: usize) struct { u64, u64 } {
             const nom_s = self.vs + @as(u64, k) * self.chunk;
             const nom_e = @min(self.ve, nom_s + self.chunk);
             const last = k + 1 == self.n_chunks;
@@ -709,7 +771,7 @@ fn Run(comptime B: type, comptime MT: type) type {
         // ---------------- scanning ----------------
 
         fn scanFixedChunkCount(self: *Self, slot: *Slot, data: []const u8, owned_len: usize) void {
-            if (self.abort.load(.acquire)) return;
+            if (self.isAborted()) return;
             const watch_nul = cfg_mod.watchesBinary(self.wcfg);
             var nul_in_owned: ?usize = null;
             var first_hit: ?matcher_mod.Match = null;
@@ -836,7 +898,7 @@ fn Run(comptime B: type, comptime MT: type) type {
                     slot.start = ab[0];
                     slot.end = ab[1];
                     if (slot.start >= slot.end) return;
-                    if (self.abort.load(.acquire)) return;
+                    if (self.isAborted()) return;
                     self.scanData(w, slot, hay[@intCast(slot.start)..@intCast(slot.end)], hay, .hay);
                 },
                 .ra => |ra| self.scanChunkRa(w, slot, ra, k),
@@ -880,7 +942,7 @@ fn Run(comptime B: type, comptime MT: type) type {
             const read_hi: u64 = if (last) self.ve else @min(self.ve, nom_e + ra_probe_overhang);
             const want: usize = @intCast(read_hi - read_lo);
 
-            const raw_buf = (if (count_mode) w.ensureBuf(self.allocator, want + ra_align_slack) else slot.ensureBuf(self.allocator, want + ra_align_slack)) catch {
+            const raw_buf = w.ensureBuf(self.allocator, want + ra_align_slack) catch {
                 slot.err = error.OutOfMemory;
                 return;
             };
@@ -936,16 +998,12 @@ fn Run(comptime B: type, comptime MT: type) type {
             slot.start = a;
             slot.end = b;
             if (a >= b) return;
-            if (self.abort.load(.acquire)) return;
+            if (self.isAborted()) return;
 
             if (b <= read_hi) {
                 const off_a: usize = @intCast(a - read_lo);
                 const off_b: usize = @intCast(b - read_lo);
-                if (count_mode) {
-                    self.scanData(w, slot, buf[off_a..off_b], null, .none);
-                } else {
-                    self.scanData(w, slot, buf[off_a..off_b], slot.buf, .slot);
-                }
+                self.scanData(w, slot, buf[off_a..off_b], null, .none);
                 return;
             }
 
@@ -955,7 +1013,7 @@ fn Run(comptime B: type, comptime MT: type) type {
                 slot.oversized = true;
                 return;
             }
-            const raw_full = (if (count_mode) w.ensureBuf(self.allocator, len + ra_align_slack) else slot.ensureBuf(self.allocator, len + ra_align_slack)) catch {
+            const raw_full = w.ensureBuf(self.allocator, len + ra_align_slack) catch {
                 slot.err = error.OutOfMemory;
                 return;
             };
@@ -970,11 +1028,7 @@ fn Run(comptime B: type, comptime MT: type) type {
                 slot.read_failed = true;
                 return;
             }
-            if (count_mode) {
-                self.scanData(w, slot, full_buf, null, .none);
-            } else {
-                self.scanData(w, slot, full_buf, slot.buf, .slot);
-            }
+            self.scanData(w, slot, full_buf, null, .none);
         }
 
         fn scanData(self: *Self, w: *Worker, slot: *Slot, data: []const u8, borrow: ?[]const u8, borrow_tag: Ref.Tag) void {
@@ -1030,9 +1084,8 @@ fn Run(comptime B: type, comptime MT: type) type {
 
         fn resolve(self: *const Self, slot: *const Slot, r: Ref) []const u8 {
             return switch (r.tag) {
-                .none => &.{},
+                .none, .slot => &.{},
                 .hay => self.input.slice[r.off..][0..r.len],
-                .slot => slot.buf[r.off..][0..r.len],
                 .arena => slot.arena.items[r.off..][0..r.len],
             };
         }
@@ -1076,11 +1129,31 @@ fn Run(comptime B: type, comptime MT: type) type {
                 .window_start = rec.window_start,
             };
 
+            if (self.config.line_filter) |cb| {
+                const first_sp: Span = line.match orelse .{ .start = 0, .end = 0 };
+                const raw_for_filter: []const u8 = switch (self.input) {
+                    .slice => |hay| hay[@intCast(rec.offset)..@intCast(rec.line_end)],
+                    .ra => line.raw,
+                };
+                if (!cb(self.config.line_filter_ctx, .{
+                    .bytes = line.bytes,
+                    .raw_bytes = raw_for_filter,
+                    .absolute_offset = rec.offset,
+                    .first_match = first_sp,
+                    .is_inverted = false,
+                })) {
+                    G.pos = @intCast(rec.line_end - self.vs);
+                    G.line_number = if (num) |n| n + @intFromBool(rec.ends_sep) else null;
+                    return null;
+                }
+            }
+
             // Mirrors `matchBuffer` + `sinkMatched` for sinks that implement `matched`.
+            const guard_len = if (line.replaced) |rep| @max(line.bytes.len, rep.len) else line.bytes.len;
             G.limit_count += 1;
             G.pos = @intCast(rec.line_end - self.vs);
             G.line_number = num;
-            if (!try state_mod.guardLine(G, self.config, line.bytes.len)) return .stop;
+            if (!try state_mod.guardLine(G, self.config, guard_len)) return .stop;
             const action = state_mod.callSinkAction(B, "matched", sink, .{line});
             state_mod.releaseQueue(G);
             G.last_abs_end = rec.line_end;
@@ -1244,6 +1317,11 @@ fn Run(comptime B: type, comptime MT: type) type {
         }
 
         fn processChunk(self: *Self, sink: *B, G: *State, slot: *Slot, line_base: ?u64, ew: *Worker, open_matched_line: *bool) ReadError!?Term {
+            if (state_mod.flagIsSet(self.config)) {
+                G.stopped = true;
+                return .stop;
+            }
+            if (state_mod.stopForBudget(G, self.config)) return .stop;
             if (self.fixed_count_overlap != null) {
                 if (slot.read_failed) {
                     G.soft_error = .read_failed;
@@ -1267,7 +1345,17 @@ fn Run(comptime B: type, comptime MT: type) type {
                 }
                 const r = slot.result;
                 if (!r.scanned_all and r.nul_offset == null) {
-                    G.stopped = true;
+                    if (r.limit_hit == .deadline) {
+                        state_mod.noteLimit(G, .deadline);
+                    } else if (r.limit_hit == .cancelled) {
+                        if (state_mod.cancelIsSet(self.config)) {
+                            state_mod.noteLimit(G, .cancelled);
+                        } else {
+                            G.stopped = true;
+                        }
+                    } else {
+                        G.stopped = true;
+                    }
                     return .stop;
                 }
                 var add_lines = r.matched_lines;
@@ -1427,6 +1515,18 @@ fn Run(comptime B: type, comptime MT: type) type {
                 return .nul;
             }
             if (!r.scanned_all) {
+                if (r.limit_hit == .deadline) {
+                    state_mod.noteLimit(G, .deadline);
+                    return .stop;
+                }
+                if (r.limit_hit == .cancelled) {
+                    if (state_mod.cancelIsSet(self.config)) {
+                        state_mod.noteLimit(G, .cancelled);
+                    } else {
+                        G.stopped = true;
+                    }
+                    return .stop;
+                }
                 // The worker stopped early (local limit or abort); continue sequentially after its last record.
                 const resume_at = if (slot.recs.items.len > 0) slot.recs.items[slot.recs.items.len - 1].line_end else slot.start;
                 const ln: ?u64 = if (line_base) |b| b + (self.countSeps(slot.start, resume_at) catch 0) else null;
@@ -1561,10 +1661,13 @@ fn tryParallel(
     input: Input,
     name: []const u8,
     matcher: anytype,
-    config: SearchConfig,
+    raw_config: SearchConfig,
     opts: ParallelOptions,
 ) ReadError!?Result {
+    const config = cfg_mod.normalizeConfig(raw_config);
     if (!configEligible(matcher, config)) return null;
+    const R = Run(B, @TypeOf(matcher));
+    if (R.count_mode and config.line_filter != null) return null;
     const workers = resolveWorkers(opts, config);
     if (workers <= 1) return null;
     const sep = cfg_mod.recordSep(config);
@@ -1595,7 +1698,10 @@ fn tryParallel(
 
     const n_chunks: usize = @intCast(std.math.divCeil(u64, view_len, chunk) catch unreachable);
     const window: usize = @max(2, @min(n_chunks, @as(usize, opts.max_inflight orelse 2 * workers)));
-    const R = Run(B, @TypeOf(matcher));
+
+    state_mod.armClock(&G, config);
+    state_mod.initLineNumber(&G, config, state_mod.effectiveRangeStart(config));
+    const numbering = G.line_number != null;
 
     var wcfg = config;
     wcfg.byte_range = null;
@@ -1609,9 +1715,9 @@ fn tryParallel(
     wcfg.initial_line_number = null;
     wcfg.max_source_bytes = null;
     wcfg.max_request_bytes = null;
-    wcfg.time_budget_ns = null;
-    wcfg.clock = null;
-    wcfg.clock_ctx = null;
+    wcfg.time_budget_ns = config.time_budget_ns;
+    wcfg.clock = config.clock;
+    wcfg.clock_ctx = config.clock_ctx;
     wcfg.log = null;
     wcfg.log_ctx = null;
     wcfg.close_input = null;
@@ -1623,6 +1729,13 @@ fn tryParallel(
     wcfg.seek_ctx = null;
     wcfg.read_at = null;
     wcfg.read_at_ctx = null;
+    wcfg.line_filter = null;
+    wcfg.line_filter_ctx = null;
+    if (config.line_filter != null) {
+        wcfg.max_count = null;
+        wcfg.max_results = null;
+        wcfg.exists = false;
+    }
     if (R.count_mode) {
         // Count-mode workers keep exact output accounting but never block; the emitter applies the real cap.
         if (config.max_output_bytes != null) wcfg.max_output_bytes = std.math.maxInt(u64);
@@ -1632,9 +1745,6 @@ fn tryParallel(
         wcfg.max_queued_event_bytes = null;
     }
 
-    state_mod.armClock(&G, config);
-    state_mod.initLineNumber(&G, config, state_mod.effectiveRangeStart(config));
-    const numbering = G.line_number != null;
     wcfg.line_numbers = numbering;
     wcfg.line_number_mode = if (numbering) .from_one else .unknown;
 
@@ -1664,6 +1774,12 @@ fn tryParallel(
         .matcher = matcher,
         .config = config,
         .wcfg = wcfg,
+        .worker_cont = .{
+            .line_number = 1,
+            .started_ns = G.started_ns,
+            .deadline_armed = G.deadline_armed,
+            .skip_begin = true,
+        },
         .input = input,
         .vs = view.vs,
         .ve = view.ve,
@@ -1678,6 +1794,8 @@ fn tryParallel(
         .fixed_count_overlap = fixed_count_overlap,
     };
     run.wcfg.stop = &run.abort;
+    if (run.wcfg.cancel == null and config.stop != null) run.wcfg.cancel = config.stop;
+    if (G.deadline_armed) run.wcfg.continuation = &run.worker_cont;
     defer run.span_tmp.deinit(allocator);
 
     var ew = Worker.init(allocator);
@@ -1729,6 +1847,15 @@ fn tryParallel(
     var term: ?Term = null;
     var k: usize = 0;
     while (k < n_chunks) : (k += 1) {
+        if (state_mod.flagIsSet(config)) {
+            G.stopped = true;
+            term = .stop;
+            break;
+        }
+        if (state_mod.stopForBudget(&G, config)) {
+            term = .stop;
+            break;
+        }
         const slot = run.waitChunk(k, &ew);
         const t = run.processChunk(sink, &G, slot, line_base, &ew, &open_matched_line) catch |err| {
             run.release(k);

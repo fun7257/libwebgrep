@@ -1295,8 +1295,6 @@ inline fn copyAsciiPrefix(dst: []u8, src: []const u8) usize {
 
 /// Packed little-endian UTF-8 for Euro sign `U+20AC` (`0x80` in GBK/GB18030): `\xE2\x82\xAC` (len 3).
 const gbk_euro_packed: u32 = (@as(u32, 3) << 24) | (@as(u32, 0xAC) << 16) | (@as(u32, 0x82) << 8) | 0xE2;
-/// Packed little-endian UTF-8 for replacement character `U+FFFD`: `\xEF\xBF\xBD` (len 3).
-const gbk_fffd_packed: u32 = (@as(u32, 3) << 24) | (@as(u32, 0xBD) << 16) | (@as(u32, 0xBF) << 8) | 0xEF;
 
 inline fn lookupGbkOrGb18030(comptime is_gb18030: bool, lead: u8, b1: u8, b2: u8) u32 {
     if (comptime is_gb18030) {
@@ -1306,10 +1304,7 @@ inline fn lookupGbkOrGb18030(comptime is_gb18030: bool, lead: u8, b1: u8, b2: u8
             if (extra != 0) return extra;
         }
     }
-    const enc = gbk_table.utf8_direct[(@as(usize, lead) << 8) | b2];
-    // Per WHATWG GBK/GB18030 error recovery, an unmapped lead+ASCII pair consumes only 1 byte.
-    if (b2 < 0x80 and enc == gbk_fffd_packed) return 0;
-    return enc;
+    return gbk_table.utf8_direct[(@as(usize, lead) << 8) | b2];
 }
 
 const FastDecodeCount = struct { in_n: usize, out_n: usize };
@@ -1829,10 +1824,9 @@ fn convertedLenMode(comptime mode: coded_mode, input: []const u8) usize {
                     if (lead >= 0x7E or i + 2 > input.len) break;
                     const b2 = input[i + 1];
                     if (b2 < 0x40 or b2 == 0x7F or b2 == 0xFF) break;
-                    // Fast 126-byte L1 check: for non-ASCII trail bytes (b2 >= 0x80), all 115+ pure-Hanzi rows
-                    // always consume 2 bytes and emit 3 UTF-8 bytes without touching utf8_direct.
-                    // (ASCII trail bytes b2 < 0x80 must consult lookupGbkOrGb18030 for 1-byte U+FFFD recovery.)
-                    if (b2 >= 0x80 and gbk_table.row_all_3bytes[lead]) {
+                    // Fast 126-byte L1 check: `row_all_3bytes` is true only when every valid trail byte
+                    // in the row (including `0x40..0x7E`) maps to a 3-byte UTF-8 sequence in `utf8_direct`.
+                    if (gbk_table.row_all_3bytes[lead]) {
                         n += 3;
                         i += 2;
                         continue;

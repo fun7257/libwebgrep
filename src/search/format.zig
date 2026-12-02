@@ -666,16 +666,21 @@ fn extractMatchCaptures(
         const abs_from = buf_offset + from;
         var abs_to = buf_offset + to;
         const bytes_end_in_raw = @min(buf_offset +| bytes.len, raw_slice.len);
-        const max_allowed_end = if (isLineEndingSuffix(raw_slice[bytes_end_in_raw..])) raw_slice.len else bytes_end_in_raw;
-        if (re.multiline and to == bytes.len and abs_to < max_allowed_end) {
-            const bounded_raw = raw_slice[0..max_allowed_end];
-            if (re.findReadOnly(bounded_raw, abs_from, match_mode)) |full_m| {
-                if (full_m.start == abs_from and full_m.end >= abs_to) {
-                    abs_to = @min(full_m.end, max_allowed_end);
-                } else if (match_mode != .leftmost_first) {
-                    if (re.findReadOnly(bounded_raw, abs_from, .leftmost_first)) |lm| {
-                        if (lm.start == abs_from and lm.end >= abs_to) {
-                            abs_to = @min(lm.end, max_allowed_end);
+        var max_allowed_end = bytes_end_in_raw;
+        if (re.multiline and to == bytes.len and abs_to < raw_slice.len) {
+            if (isLineEndingSuffix(raw_slice[bytes_end_in_raw..])) {
+                max_allowed_end = raw_slice.len;
+            }
+            if (abs_to < max_allowed_end) {
+                const bounded_raw = raw_slice[0..max_allowed_end];
+                if (re.findReadOnly(bounded_raw, abs_from, match_mode)) |full_m| {
+                    if (full_m.start == abs_from and full_m.end >= abs_to) {
+                        abs_to = @min(full_m.end, max_allowed_end);
+                    } else if (match_mode != .leftmost_first) {
+                        if (re.findReadOnly(bounded_raw, abs_from, .leftmost_first)) |lm| {
+                            if (lm.start == abs_from and lm.end >= abs_to) {
+                                abs_to = @min(lm.end, max_allowed_end);
+                            }
                         }
                     }
                 }
@@ -722,8 +727,10 @@ inline fn expandCompiledOps(
             .group => |g| {
                 if (caps) |c| {
                     if (c.group(g)) |sp| {
-                        const gfrom = @min(sp.start, cap_source.len);
-                        const gto = @min(@max(sp.end, gfrom), cap_source.len);
+                        const m_lo = @min(c.match.start, cap_source.len);
+                        const m_hi = @min(@max(c.match.end, m_lo), cap_source.len);
+                        const gfrom = @min(@max(sp.start, m_lo), m_hi);
+                        const gto = @min(@max(sp.end, gfrom), m_hi);
                         const seg = cap_source[gfrom..gto];
                         if (dest) |d| if (seg.len > 0) @memcpy(d[written .. written + seg.len], seg);
                         written += seg.len;
@@ -937,6 +944,37 @@ fn buildReplacedCompiled(
             null;
         const cap_src = if (used_fb) bytes else raw_slice;
         const tail_len = bytes.len - to;
+        const max_cap_len = if (caps) |c| @max(to - from, c.match.end -| c.match.start) else (to - from);
+        const max_exp = compiled.lit_len +| (@as(usize, compiled.var_count) *| max_cap_len);
+        const max_need = from +| max_exp +| tail_len;
+        if (max_need <= scratch.len) {
+            if (from > 0) @memcpy(scratch[0..from], bytes[0..from]);
+            const written = expandCompiledOps(ops, bytes, cap_src, from, to, caps, scratch[from..]);
+            const exp_end = from + written;
+            const need = exp_end + tail_len;
+            if (state.replace_queued_cap) |qcap| {
+                if (need > qcap) {
+                    state.replace_budget_hit = .buffer_limit;
+                    return null;
+                }
+            }
+            if (state.replace_output_cap) |ocap| {
+                if (need > ocap) {
+                    state.replace_budget_hit = .output_bytes;
+                    return null;
+                }
+            }
+            matches[0].replacement = scratch[from..exp_end];
+            if (match_out.*) |*m| {
+                if (m.start == matches[0].start and m.end == matches[0].end) {
+                    m.replacement = matches[0].replacement;
+                }
+            }
+            if (tail_len > 0) {
+                @memcpy(scratch[exp_end..need], bytes[to..]);
+            }
+            return scratch[0..need];
+        }
         const exp_len = expandCompiledOps(ops, bytes, cap_src, from, to, caps, null);
         const need = std.math.add(usize, std.math.add(usize, from, exp_len) catch return null, tail_len) catch return null;
         const dest = replaceDest(state, scratch, need) orelse return null;
@@ -1396,16 +1434,21 @@ pub fn sinkMatched(
             var match_span = preview.span;
             var replaced: ?[]const u8 = null;
             if (config.replacement) |repl| {
-                state_mod.prepareReplaceBudgets(state, config, raw_charged);
+                const has_rep_budgets = config.max_output_bytes != null or config.max_queued_event_bytes != null;
+                if (has_rep_budgets) state_mod.prepareReplaceBudgets(state, config, raw_charged);
                 var replace_scratch: [4096]u8 = undefined;
                 const eff_le = if (preview.truncated) preview.start +| bytes.len else line.end;
                 if (comptime @hasDecl(S, "only_matching_replace") and S.only_matching_replace) {
                     buildOnlyMatchingReplacements(state, &replace_scratch, bytes, buf, preview.start, eff_le, config.match_mode, multi, &match_span, repl);
                 } else if (multi.len > 0) {
                     replaced = buildReplaced(state, &replace_scratch, bytes, buf, preview.start, eff_le, config.match_mode, multi, &match_span, repl);
-                    if (replaced) |r| state.last_replaced_len = r.len;
+                    if (has_rep_budgets) {
+                        if (replaced) |r| state.last_replaced_len = r.len;
+                    }
                 }
-                if (!try state_mod.finishReplaceBudgets(state, config, raw_charged)) return false;
+                if (has_rep_budgets) {
+                    if (!try state_mod.finishReplaceBudgets(state, config, raw_charged)) return false;
+                }
             }
             const raw_line = Line{
                 .bytes = bytes,

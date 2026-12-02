@@ -158,6 +158,7 @@ const Shared = struct {
     results_used: platform.AtomicU64 = .init(0),
     max_output_bytes_cap: ?u64 = null,
     output_bytes_used: platform.AtomicU64 = .init(0),
+    has_run_budgets: bool = false,
     errors: std.atomic.Value(u32) = .init(0),
     any_match: std.atomic.Value(bool) = .init(false),
     write_failed: std.atomic.Value(bool) = .init(false),
@@ -198,8 +199,9 @@ const Shared = struct {
         return false;
     }
 
-    fn isStopped(self: *const Shared) bool {
+    inline fn isStopped(self: *const Shared) bool {
         if (self.stop.load(.acquire)) return true;
+        if (!self.has_run_budgets) return false;
         if (self.isCancelled()) return true;
         return self.isBudgetExhausted();
     }
@@ -447,6 +449,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, req: Run) !Stats {
         .started_ns = searcher.state_mod.readClock(budgets.search),
         .max_results_cap = budgets.search.max_results,
         .max_output_bytes_cap = budgets.search.max_output_bytes,
+        .has_run_budgets = (req.search.cancel != null or
+            req.search.stop != null or
+            budgets.request_cap != std.math.maxInt(u64) or
+            budgets.search.max_results != null or
+            budgets.search.max_output_bytes != null or
+            budgets.search.time_budget_ns != null),
         .emit = req.emit,
         .use_mmap = req.use_mmap,
         .count_lines_only = req.count_lines_only,
@@ -784,9 +792,11 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
         return .cont;
     }
 
-    // Open with explicit symlink policy (`O_NOFOLLOW` when `!follow_symlinks`) and verify
-    // the opened fd via `fstat` so TOCTOU swaps to symlinks, directories, FIFOs, or device
-    // nodes are rejected and subsequent `mmap` / sizing uses live size rather than stale `known_size`.
+    // Open with explicit symlink policy (`O_NOFOLLOW` when `!follow_symlinks`) and reject
+    // directories directly in `openat`. Small regular files with `known_size != null` read via
+    // `pread` (`ESPIPE`/`error.Unseekable` rejects TOCTOU-swapped FIFOs/sockets without an extra
+    // `fstat` syscall); `--mmap`, compressed, and sequential `searchFile` paths verify `fstat`
+    // `.kind == .file` before mapping or streaming.
     const file = visit.dir.openFile(shared.io, visit.name, .{
         .allow_directory = false,
         .follow_symlinks = shared.walk.follow_symlinks,
@@ -795,12 +805,7 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
         return .cont;
     };
     defer file.close(shared.io);
-    const live_stat = file.stat(shared.io) catch |err| {
-        shared.note(visit.path, err);
-        return .cont;
-    };
-    if (live_stat.kind != .file) return .cont;
-    searchOpen(worker, file, visit.path, live_stat.size) catch |err| {
+    searchOpen(worker, file, visit.path, visit.known_size) catch |err| {
         shared.note(visit.path, err);
         switch (err) {
             error.OutOfMemory, error.ContextLinesExceeded, error.BudgetExceeded => {
@@ -1017,8 +1022,14 @@ fn runFileOrMmap(
 ) !searcher.Result {
     const shared = worker.shared;
     const max_whole_mmap_bytes: u64 = 512 * 1024 * 1024;
+    var verified_regular = false;
+    var effective_size = known_size;
     if (cfg.compression != .none) {
-        if (try tryStreamCompressed(S, worker, sink, file, path, engine, cfg, known_size)) |res| {
+        const st = try file.stat(shared.io);
+        if (st.kind != .file) return .{};
+        verified_regular = true;
+        effective_size = st.size;
+        if (try tryStreamCompressed(S, worker, sink, file, path, engine, cfg, effective_size)) |res| {
             return res;
         }
     }
@@ -1029,7 +1040,10 @@ fn runFileOrMmap(
     {
         const regular_size: ?u64 = blk: {
             const st = file.stat(shared.io) catch break :blk null;
-            break :blk if (st.kind == .file) st.size else null;
+            if (st.kind != .file) return .{};
+            verified_regular = true;
+            effective_size = st.size;
+            break :blk st.size;
         };
         if (regular_size) |file_size| {
             if (file_size > 0 and file_size <= std.math.maxInt(usize)) {
@@ -1057,9 +1071,12 @@ fn runFileOrMmap(
             }
         }
     } else if (shared.on_event == null) {
-        const regular_size: ?u64 = known_size orelse blk: {
+        const regular_size: ?u64 = effective_size orelse blk: {
             const st = file.stat(shared.io) catch break :blk null;
-            break :blk if (st.kind == .file) st.size else null;
+            if (st.kind != .file) return .{};
+            verified_regular = true;
+            effective_size = st.size;
+            break :blk st.size;
         };
         if (regular_size) |file_size| {
             if (shared.workers > 1 and
@@ -1081,6 +1098,12 @@ fn runFileOrMmap(
                 const claimed = claimExtraWorkers(shared);
                 if (claimed >= 1) {
                     defer _ = shared.extra_workers.fetchSub(claimed, .acq_rel);
+                    const live_file_size: u64 = if (verified_regular) file_size else blk: {
+                        const st = try file.stat(shared.io);
+                        if (st.kind != .file) return .{};
+                        verified_regular = true;
+                        break :blk st.size;
+                    };
                     if (cfg.byte_range == null and cfg.resume_from == 0) {
                         platform.adviseSequentialFile(file);
                     }
@@ -1089,7 +1112,7 @@ fn runFileOrMmap(
                     const ra = probe.RandomAccess{
                         .ctx = &fra,
                         .read_at = platform.ParallelFileReader.readAtCallback,
-                        .size = file_size,
+                        .size = live_file_size,
                     };
                     return searcher.searchParallelAt(
                         S,
@@ -1104,10 +1127,11 @@ fn runFileOrMmap(
                     );
                 }
             }
-            // Small regular file fast path: read until true EOF (`n == 0`) up to `small_cap`
-            // into reusable `worker.scratch` and invoke `searchSlice` directly. Propagate I/O
-            // errors rather than swallowing them, and fall through to streaming `searchFile` if
-            // a growing file exceeds `small_cap`.
+            // Small regular file fast path: read via positional `pread` into reusable
+            // `worker.scratch` and invoke `searchSlice` directly. `error.Unseekable` (`ESPIPE`)
+            // immediately rejects TOCTOU-swapped FIFOs/pipes/sockets without an `fstat` syscall;
+            // once `got >= file_size` and a short read (`n < req_len`) hits live EOF, break in a
+            // single syscall while still capturing bytes appended up to `small_cap`.
             const small_cap: u64 = 256 * 1024;
             if (file_size <= small_cap and
                 cfg.byte_range == null and
@@ -1126,10 +1150,15 @@ fn runFileOrMmap(
                 }
                 var got: usize = 0;
                 while (got < buf_cap) {
+                    const req_len = buf_cap - got;
                     var iov = [_][]u8{worker.scratch[got..buf_cap]};
-                    const n = try file.readPositional(shared.io, &iov, got);
+                    const n = file.readPositional(shared.io, &iov, got) catch |err| switch (err) {
+                        error.Unseekable => return .{},
+                        else => return err,
+                    };
                     if (n == 0) break;
                     got += n;
+                    if (got >= file_size and n < req_len) break;
                 }
                 if (got <= small_cap) {
                     var slice_cfg = cfg;
@@ -1138,6 +1167,10 @@ fn runFileOrMmap(
                 }
             }
         }
+    }
+    if (!verified_regular) {
+        const st = try file.stat(shared.io);
+        if (st.kind != .file) return .{};
     }
     return searcher.searchFile(S, shared.allocator, shared.io, sink, file, path, engine, cfg);
 }

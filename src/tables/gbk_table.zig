@@ -1279,6 +1279,10 @@ pub const utf8_direct: [126 * 256]u32 = blk: {
             if (b2 == 0x7F) continue;
             const trail_idx = if (b2 > 0x7F) b2 - 0x41 else b2 - 0x40;
             const raw_cp: u16 = table[row_base + trail_idx];
+            // Per WHATWG GBK/GB18030 error recovery, an unmapped lead + ASCII (`b2 < 0x80`)
+            // pair consumes only 1 byte instead of 2; leave `out[out_base | b2] = 0` at comptime
+            // so hot fast loops fall back cleanly to 1-byte scalar recovery with zero runtime branch.
+            if (b2 < 0x80 and raw_cp == 0xFFFD) continue;
             const cp: u16 = if (raw_cp >= 0xD800 and raw_cp <= 0xDFFF) 0xFFFD else raw_cp;
             const packed_utf8: u32 = if (cp >= 0x0800)
                 (@as(u32, 3) << 24) |

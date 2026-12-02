@@ -65,6 +65,7 @@ const CliArgs = struct {
     pattern_file_bufs: std.ArrayList([]u8) = .empty,
     paths: std.ArrayList([]const u8) = .empty,
     saw_pattern_flag: bool = false,
+    stdin_used_for_patterns: bool = false,
 
     pub fn deinit(self: *CliArgs, allocator: std.mem.Allocator) void {
         self.globs.deinit(allocator);
@@ -801,6 +802,7 @@ fn searchSingleFileWithSink(
     const is_coded = (cfg.encoding != .none and cfg.encoding != .auto) or cfg.charset != null;
     const can_parallel = threads > 1 and cfg.compression == .none and !is_coded;
     const can_mmap = io_mode == .mmap and cfg.compression == .none;
+    const max_whole_mmap_bytes: u64 = 512 * 1024 * 1024;
 
     if (can_mmap) {
         const st = file.stat(io) catch null;
@@ -812,38 +814,41 @@ fn searchSingleFileWithSink(
                         .fallback => {},
                     }
                 }
-                var mm = std.Io.File.MemoryMap.create(io, file, .{
-                    .len = @intCast(info.size),
-                    .offset = 0,
-                    .protection = .{ .read = true, .write = false },
-                    .populate = false,
-                }) catch null;
-                if (mm) |*mapped| {
-                    defer mapped.destroy(io);
-                    if (is_coded) {
-                        internal.platform.adviseMappedSequential(mapped.memory);
-                        var mem_reader = std.Io.Reader.fixed(mapped.memory);
-                        var stream_cfg = cfg;
-                        stream_cfg.buffer_size = @min(cfg.buffer_size, 64 * 1024);
-                        return searchReaderCompiled(S, gpa, sink, &mem_reader, path, cm, stream_cfg);
+                if (info.size <= max_whole_mmap_bytes) {
+                    var mm = std.Io.File.MemoryMap.create(io, file, .{
+                        .len = @intCast(info.size),
+                        .offset = 0,
+                        .protection = .{ .read = true, .write = false },
+                        .populate = false,
+                    }) catch null;
+                    if (mm) |*mapped| {
+                        defer mapped.destroy(io);
+                        if (is_coded) {
+                            internal.platform.adviseMappedSequential(mapped.memory);
+                            var mem_reader = std.Io.Reader.fixed(mapped.memory);
+                            var stream_cfg = cfg;
+                            stream_cfg.buffer_size = @min(cfg.buffer_size, 64 * 1024);
+                            return searchReaderCompiled(S, gpa, sink, &mem_reader, path, cm, stream_cfg);
+                        }
+                        if (cfg.binary != .quit or std.mem.findScalar(u8, mapped.memory[0..@min(mapped.memory.len, 4096)], 0) == null) {
+                            internal.platform.adviseMappedSequential(mapped.memory);
+                        }
+                        if (can_parallel and mapped.memory.len >= 512 * 1024) {
+                            return switch (cm.*) {
+                                .finder => |*f| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, f, cfg, .{ .workers = threads }),
+                                .multi => |*m| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, m, cfg, .{ .workers = threads }),
+                                .regex => |*r| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, r, cfg, .{ .workers = threads }),
+                                .regex_set => |*rs| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, rs, cfg, .{ .workers = threads }),
+                                .none => unreachable,
+                            };
+                        }
+                        return searchSliceCompiled(S, sink, mapped.memory, path, cm, cfg);
                     }
-                    if (cfg.binary != .quit or std.mem.findScalar(u8, mapped.memory[0..@min(mapped.memory.len, 4096)], 0) == null) {
-                        internal.platform.adviseMappedSequential(mapped.memory);
-                    }
-                    if (can_parallel and mapped.memory.len >= 512 * 1024) {
-                        return switch (cm.*) {
-                            .finder => |*f| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, f, cfg, .{ .workers = threads }),
-                            .multi => |*m| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, m, cfg, .{ .workers = threads }),
-                            .regex => |*r| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, r, cfg, .{ .workers = threads }),
-                            .regex_set => |*rs| internal.searchSliceParallel(S, gpa, io, sink, mapped.memory, path, rs, cfg, .{ .workers = threads }),
-                            .none => unreachable,
-                        };
-                    }
-                    return searchSliceCompiled(S, sink, mapped.memory, path, cm, cfg);
                 }
             }
         }
-    } else if (can_parallel) {
+    }
+    if (can_parallel) {
         const st = file.stat(io) catch null;
         if (st) |info| {
             if (info.kind == .file and info.size >= 512 * 1024) {
@@ -878,7 +883,22 @@ fn searchSingleFileWithSink(
 }
 
 fn loadPatternFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, cli: *CliArgs) !void {
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024));
+    const max_pattern_bytes: usize = 64 * 1024 * 1024;
+    const data: []u8 = if (std.mem.eql(u8, path, "-")) blk: {
+        cli.stdin_used_for_patterns = true;
+        var stdin_buf: [16 * 1024]u8 = undefined;
+        var stdin_fr = std.Io.File.stdin().readerStreaming(io, &stdin_buf);
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(gpa);
+        var tmp: [8192]u8 = undefined;
+        while (true) {
+            const n = try stdin_fr.interface.readSliceShort(&tmp);
+            if (n == 0) break;
+            if (buf.items.len + n > max_pattern_bytes) return error.StreamTooLong;
+            try buf.appendSlice(gpa, tmp[0..n]);
+        }
+        break :blk try buf.toOwnedSlice(gpa);
+    } else try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_pattern_bytes));
     var transferred = false;
     errdefer if (!transferred) gpa.free(data);
     try cli.pattern_file_bufs.append(gpa, data);
@@ -1813,7 +1833,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (cli.paths.items.len == 0) {
         if (cli.files_only) {
             try cli.paths.append(gpa, ".");
-        } else if (!isStdinTty(io)) {
+        } else if (!cli.stdin_used_for_patterns and !isStdinTty(io)) {
             try cli.paths.append(gpa, "-");
         } else {
             try cli.paths.append(gpa, ".");
@@ -2074,11 +2094,13 @@ pub fn main(init: std.process.Init) !u8 {
                 .hidden = cli.hidden,
                 .read_ignore = !cli.no_ignore,
                 .scoped_ignores = anc_ignores.scoped.items,
-                .max_depth = cli.max_depth,
+                .max_depth = cli.max_depth orelse std.math.maxInt(u32),
+                .max_entries = std.math.maxInt(u64),
                 .max_filesize = cli.max_filesize,
                 .globs = cli.globs.items,
                 .types = cli.types.items,
                 .types_not = cli.types_not.items,
+                .one_file_system = false,
                 .follow_symlinks = cli.follow_symlinks,
                 .sort_by = cli.sort_by,
             },

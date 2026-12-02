@@ -183,8 +183,14 @@ const WindowsParallelFileReader = struct {
         const w = std.os.windows;
         var handle: w.HANDLE = undefined;
         var iosb: w.IO_STATUS_BLOCK = undefined;
+        var empty_name: w.UNICODE_STRING = .{
+            .Length = 0,
+            .MaximumLength = 0,
+            .Buffer = null,
+        };
         const obj_attr = w.OBJECT.ATTRIBUTES{
             .RootDirectory = orig,
+            .ObjectName = &empty_name,
         };
         const status = w.ntdll.NtCreateFile(
             &handle,
@@ -259,6 +265,20 @@ pub const AtomicU64 = if (builtin.single_threaded) struct {
         const prev = self.raw;
         self.raw +%= delta;
         return prev;
+    }
+
+    pub inline fn cmpxchgWeak(
+        self: *@This(),
+        expected: u64,
+        new_val: u64,
+        _: std.builtin.AtomicOrder,
+        _: std.builtin.AtomicOrder,
+    ) ?u64 {
+        if (self.raw == expected) {
+            self.raw = new_val;
+            return null;
+        }
+        return self.raw;
     }
 } else std.atomic.Value(u64);
 

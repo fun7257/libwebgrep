@@ -93,19 +93,16 @@ pub fn expandBracesWithOptions(
 
 fn checkBraceDepth(pattern: []const u8, max_brace: usize) GlobError!void {
     var depth: usize = 0;
-    var in_class = false;
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
         if (pattern[i] == '\\' and i + 1 < pattern.len) {
             i += 1;
             continue;
         }
-        if (in_class) {
-            if (pattern[i] == ']') in_class = false;
-            continue;
-        }
         if (pattern[i] == '[') {
-            in_class = true;
+            if (findClassEnd(pattern, i)) |close| {
+                i = close;
+            }
             continue;
         }
         if (pattern[i] == '{') {
@@ -123,38 +120,32 @@ const BraceSpan = struct {
 };
 
 fn findExpandableBrace(pattern: []const u8) ?BraceSpan {
-    var in_class = false;
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
         if (pattern[i] == '\\' and i + 1 < pattern.len) {
             i += 1;
             continue;
         }
-        if (in_class) {
-            if (pattern[i] == ']') in_class = false;
-            continue;
-        }
         if (pattern[i] == '[') {
-            in_class = true;
+            if (findClassEnd(pattern, i)) |close| {
+                i = close;
+            }
             continue;
         }
         if (pattern[i] != '{') continue;
 
         var depth: usize = 1;
         var has_comma = false;
-        var class_inner = false;
         var j: usize = i + 1;
         while (j < pattern.len) : (j += 1) {
             if (pattern[j] == '\\' and j + 1 < pattern.len) {
                 j += 1;
                 continue;
             }
-            if (class_inner) {
-                if (pattern[j] == ']') class_inner = false;
-                continue;
-            }
             if (pattern[j] == '[') {
-                class_inner = true;
+                if (findClassEnd(pattern, j)) |close| {
+                    j = close;
+                }
                 continue;
             }
             if (pattern[j] == '{') {
@@ -198,7 +189,6 @@ fn expandBracesInner(
 
     var part_start: usize = 0;
     var sub_depth: usize = 0;
-    var in_class = false;
     var i: usize = 0;
     while (i <= body.len) : (i += 1) {
         if (i < body.len) {
@@ -206,12 +196,10 @@ fn expandBracesInner(
                 i += 1;
                 continue;
             }
-            if (in_class) {
-                if (body[i] == ']') in_class = false;
-                continue;
-            }
             if (body[i] == '[') {
-                in_class = true;
+                if (findClassEnd(body, i)) |close| {
+                    i = close;
+                }
                 continue;
             }
             if (body[i] == '{') {
@@ -306,6 +294,8 @@ pub fn matchGlobs(globs: []const Glob, rel: []const u8, base: []const u8, is_dir
 }
 
 fn classifyClass(text: []const u8) Class {
+    // Patterns containing `\` escapes always use `matchSegment` so escaped metacharacters match literally.
+    if (std.mem.findScalar(u8, text, '\\') != null) return .general;
     const meta = std.mem.findAny(u8, text, "*?[") != null;
     if (!meta) return .exact;
     if (text.len >= 2 and text[0] == '*' and std.mem.findAny(u8, text[1..], "*?[") == null) {
@@ -387,19 +377,29 @@ fn matchSegment(pat: []const u8, text: []const u8, case_insensitive: bool) bool 
             continue;
         }
         if (pi < pat.len and ti < text.len) {
-            if (pat[pi] == '?') {
+            if (pat[pi] == '\\' and pi + 1 < pat.len) {
+                if (byteEqual(pat[pi + 1], text[ti], case_insensitive)) {
+                    pi += 2;
+                    ti += 1;
+                    continue;
+                }
+            } else if (pat[pi] == '?') {
                 if (text[ti] != '/') {
                     pi += 1;
                     ti += 1;
                     continue;
                 }
             } else if (pat[pi] == '[') {
-                if (std.mem.findScalarPos(u8, pat, pi + 1, ']')) |close| {
+                if (findClassEnd(pat, pi)) |close| {
                     if (classMatch(pat[pi + 1 .. close], text[ti], case_insensitive)) {
                         pi = close + 1;
                         ti += 1;
                         continue;
                     }
+                } else if (byteEqual('[', text[ti], case_insensitive)) {
+                    pi += 1;
+                    ti += 1;
+                    continue;
                 }
             } else if (byteEqual(pat[pi], text[ti], case_insensitive)) {
                 pi += 1;
@@ -446,6 +446,33 @@ fn byteEqual(a: u8, b: u8, case_insensitive: bool) bool {
     return std.ascii.toLower(a) == std.ascii.toLower(b);
 }
 
+fn findClassEnd(pat: []const u8, open: usize) ?usize {
+    var i = open + 1;
+    if (i >= pat.len) return null;
+    if (pat[i] == '!' or pat[i] == '^') i += 1;
+    if (i >= pat.len) return null;
+    // POSIX bracket expression: a leading `]` immediately after `[` or `[!]`/`[^]` is a literal member.
+    if (pat[i] == ']') i += 1;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\\' and i + 1 < pat.len) {
+            i += 1;
+            continue;
+        }
+        if (pat[i] == ']') return i;
+    }
+    return null;
+}
+
+fn nextClassByte(spec: []const u8, idx: *usize) u8 {
+    if (spec[idx.*] == '\\' and idx.* + 1 < spec.len) {
+        idx.* += 2;
+        return spec[idx.* - 1];
+    }
+    const b = spec[idx.*];
+    idx.* += 1;
+    return b;
+}
+
 fn classMatch(spec: []const u8, byte: u8, case_insensitive: bool) bool {
     if (byte == '/' or spec.len == 0) return false;
     var neg = false;
@@ -454,19 +481,22 @@ fn classMatch(spec: []const u8, byte: u8, case_insensitive: bool) bool {
         neg = true;
         i = 1;
     }
+    if (i >= spec.len) return false;
     const target = if (case_insensitive) std.ascii.toLower(byte) else byte;
     var ok = false;
-    while (i < spec.len) : (i += 1) {
-        if (i + 2 < spec.len and spec[i + 1] == '-') {
-            const raw_lo = if (case_insensitive) std.ascii.toLower(spec[i]) else spec[i];
-            const raw_hi = if (case_insensitive) std.ascii.toLower(spec[i + 2]) else spec[i + 2];
+    while (i < spec.len) {
+        const start_raw = nextClassByte(spec, &i);
+        if (i < spec.len and spec[i] == '-' and i + 1 < spec.len) {
+            i += 1;
+            const end_raw = nextClassByte(spec, &i);
+            const raw_lo = if (case_insensitive) std.ascii.toLower(start_raw) else start_raw;
+            const raw_hi = if (case_insensitive) std.ascii.toLower(end_raw) else end_raw;
             const lo = @min(raw_lo, raw_hi);
             const hi = @max(raw_lo, raw_hi);
             if (target >= lo and target <= hi) ok = true;
-            i += 2;
             continue;
         }
-        const cand = if (case_insensitive) std.ascii.toLower(spec[i]) else spec[i];
+        const cand = if (case_insensitive) std.ascii.toLower(start_raw) else start_raw;
         if (cand == target) ok = true;
     }
     return if (neg) !ok else ok;
@@ -602,5 +632,22 @@ test "pathological wildcard pattern runs in linear time without exponential blow
     const hay: [256]u8 = @splat('a');
     try std.testing.expect(!matchText(pat, &hay));
     try std.testing.expect(!matchText("**/a/**/a/**/a/**/b", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c"));
+}
+
+test "glob supports backslash escapes and POSIX leading ] in character classes" {
+    try std.testing.expectEqual(Class.general, classify("a\\*b").class);
+    try std.testing.expect(matchText("a\\*b", "a*b"));
+    try std.testing.expect(!matchText("a\\*b", "axxb"));
+    try std.testing.expect(matchText("a\\?b", "a?b"));
+    try std.testing.expect(!matchText("a\\?b", "axb"));
+    try std.testing.expect(matchText("a\\[b", "a[b"));
+    try std.testing.expect(matchText("foo\\{a,b\\}", "foo{a,b}"));
+    try std.testing.expect(matchText("[]a]", "]"));
+    try std.testing.expect(matchText("[]a]", "a"));
+    try std.testing.expect(!matchText("[]a]", "b"));
+    try std.testing.expect(matchText("[!]]", "a"));
+    try std.testing.expect(!matchText("[!]]", "]"));
+    try std.testing.expect(matchText("[a\\-z]", "-"));
+    try std.testing.expect(!matchText("[a\\-z]", "m"));
 }
 

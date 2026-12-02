@@ -152,11 +152,97 @@ const Shared = struct {
     bytes_printed: platform.AtomicU64 = .init(0),
     request_cap: u64 = 0,
     request_used: platform.AtomicU64 = .init(0),
+    caller_stop: ?*const std.atomic.Value(bool) = null,
+    started_ns: i128 = 0,
+    max_results_cap: ?u64 = null,
+    results_used: platform.AtomicU64 = .init(0),
+    max_output_bytes_cap: ?u64 = null,
+    output_bytes_used: platform.AtomicU64 = .init(0),
     errors: std.atomic.Value(u32) = .init(0),
     any_match: std.atomic.Value(bool) = .init(false),
     write_failed: std.atomic.Value(bool) = .init(false),
     on_event: ?*const fn (*anyopaque, sink_mod.Event) sink_mod.Flow = null,
     event_ctx: ?*anyopaque = null,
+
+    fn isCancelled(self: *const Shared) bool {
+        if (self.search.cancel) |c| {
+            if (c.load(.acquire)) return true;
+        }
+        if (self.caller_stop) |s| {
+            if (s.load(.acquire)) return true;
+        }
+        return false;
+    }
+
+    fn remainingTimeNs(self: *const Shared) ?u64 {
+        const budget = self.search.time_budget_ns orelse return null;
+        const now = searcher.state_mod.readClock(self.search);
+        const elapsed: u64 = if (now > self.started_ns) @intCast(now - self.started_ns) else 0;
+        if (elapsed >= budget) return 0;
+        return budget - elapsed;
+    }
+
+    fn isBudgetExhausted(self: *const Shared) bool {
+        if (self.request_cap != std.math.maxInt(u64) and self.request_used.load(.monotonic) >= self.request_cap) {
+            return true;
+        }
+        if (self.max_results_cap) |mr| {
+            if (self.results_used.load(.monotonic) >= mr) return true;
+        }
+        if (self.max_output_bytes_cap) |mo| {
+            if (self.output_bytes_used.load(.monotonic) >= mo) return true;
+        }
+        if (self.remainingTimeNs()) |rem| {
+            if (rem == 0) return true;
+        }
+        return false;
+    }
+
+    fn isStopped(self: *const Shared) bool {
+        if (self.stop.load(.acquire)) return true;
+        if (self.isCancelled()) return true;
+        return self.isBudgetExhausted();
+    }
+
+    const ResultReservation = enum { allow, allow_last, deny };
+
+    fn reserveResult(self: *Shared) ResultReservation {
+        const cap = self.max_results_cap orelse return .allow;
+        if (cap == 0) {
+            requestStop(self);
+            return .deny;
+        }
+        while (true) {
+            const cur = self.results_used.load(.acquire);
+            if (cur >= cap) {
+                requestStop(self);
+                return .deny;
+            }
+            if (self.results_used.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) {
+                if (cur + 1 >= cap) {
+                    requestStop(self);
+                    return .allow_last;
+                }
+                return .allow;
+            }
+        }
+    }
+
+    fn reserveOutputBytes(self: *Shared, nbytes: u64) bool {
+        const cap = self.max_output_bytes_cap orelse return true;
+        const charge = @max(nbytes, 1);
+        while (true) {
+            const cur = self.output_bytes_used.load(.acquire);
+            if (cur >= cap or charge > cap - cur) {
+                requestStop(self);
+                return false;
+            }
+            if (self.output_bytes_used.cmpxchgWeak(cur, cur + charge, .acq_rel, .acquire) == null) {
+                if (cur + charge >= cap) requestStop(self);
+                return true;
+            }
+        }
+    }
 
     fn emitEvent(self: *Shared, ev: sink_mod.Event) bool {
         const cb = self.on_event orelse return true;
@@ -357,6 +443,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, req: Run) !Stats {
         .walk = walk_cfg,
         .search = budgets.search,
         .request_cap = budgets.request_cap,
+        .caller_stop = req.search.stop,
+        .started_ns = searcher.state_mod.readClock(budgets.search),
+        .max_results_cap = budgets.search.max_results,
+        .max_output_bytes_cap = budgets.search.max_output_bytes,
         .emit = req.emit,
         .use_mmap = req.use_mmap,
         .count_lines_only = req.count_lines_only,
@@ -452,6 +542,7 @@ fn pushRoots(worker: *Worker, roots: []const []const u8) !void {
 fn workerMain(shared: *Shared, index: u32) std.Io.Cancelable!void {
     if (shared.workers > 1) platform.setSearchThreadQos();
     errdefer requestStop(shared);
+    defer if (shared.isStopped()) requestStop(shared);
     var worker = Worker{
         .shared = shared,
         .index = index,
@@ -470,7 +561,10 @@ fn workerLoop(worker: *Worker) !void {
     const index = worker.index;
     while (true) {
         try shared.io.checkCancel();
-        if (shared.stop.load(.acquire)) return;
+        if (shared.isStopped()) {
+            requestStop(shared);
+            return;
+        }
         if (popLocalJob(shared, index)) |job| {
             runJob(worker, job);
             continue;
@@ -503,24 +597,29 @@ fn park(worker: *Worker) !?*walker.Job {
     try shared.idle_mu.lock(shared.io);
     defer shared.idle_mu.unlock(shared.io);
 
+    if (shared.isStopped()) {
+        shared.stop.store(true, .release);
+        shared.idle_cv.broadcast(shared.io);
+        return null;
+    }
     if (popLocalJob(shared, index)) |job| return job;
     if (stealJob(shared, index)) |job| return job;
 
     var announced = false;
     errdefer if (announced) {
-        _ = shared.idle.fetchSub(1, .acq_rel);
+        _ = shared.idle.fetchSub(1, .seq_cst);
     };
-    const idle_now = shared.idle.fetchAdd(1, .acq_rel) + 1;
+    const idle_now = shared.idle.fetchAdd(1, .seq_cst) + 1;
     announced = true;
 
     if (idle_now == shared.workers) {
         if (popLocalJob(shared, index)) |job| {
-            _ = shared.idle.fetchSub(1, .acq_rel);
+            _ = shared.idle.fetchSub(1, .seq_cst);
             announced = false;
             return job;
         }
         if (stealJob(shared, index)) |job| {
-            _ = shared.idle.fetchSub(1, .acq_rel);
+            _ = shared.idle.fetchSub(1, .seq_cst);
             announced = false;
             return job;
         }
@@ -529,19 +628,21 @@ fn park(worker: *Worker) !?*walker.Job {
         return null;
     }
 
-    while (!shared.stop.load(.acquire)) {
+    while (!shared.isStopped()) {
         if (popLocalJob(shared, index)) |job| {
-            _ = shared.idle.fetchSub(1, .acq_rel);
+            _ = shared.idle.fetchSub(1, .seq_cst);
             announced = false;
             return job;
         }
         if (stealJob(shared, index)) |job| {
-            _ = shared.idle.fetchSub(1, .acq_rel);
+            _ = shared.idle.fetchSub(1, .seq_cst);
             announced = false;
             return job;
         }
         try shared.idle_cv.wait(shared.io, &shared.idle_mu);
     }
+    shared.stop.store(true, .release);
+    shared.idle_cv.broadcast(shared.io);
     return null;
 }
 
@@ -593,8 +694,8 @@ fn pushJob(ctx: *anyopaque, job: *walker.Job) anyerror!void {
     const slot: *Slot = @ptrCast(@alignCast(ctx));
     const shared = slot.worker.shared;
     try shared.deques[slot.worker.index].push(job);
-    _ = shared.pending_jobs.fetchAdd(1, .release);
-    if (shared.idle.load(.acquire) == 0) return;
+    _ = shared.pending_jobs.fetchAdd(1, .seq_cst);
+    if (shared.idle.load(.seq_cst) == 0) return;
     shared.idle_mu.lockUncancelable(shared.io);
     defer shared.idle_mu.unlock(shared.io);
     shared.idle_cv.signal(shared.io);
@@ -613,13 +714,13 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
         requestStop(shared);
         return .stop;
     };
-    if (shared.stop.load(.acquire)) return .stop;
-    if (shared.request_cap != std.math.maxInt(u64) and shared.request_used.load(.monotonic) >= shared.request_cap) {
+    if (shared.isStopped()) {
         requestStop(shared);
         return .stop;
     }
     if (shared.emit == .files_only) {
         if (shared.write_output and shared.on_event == null) {
+            if (!shared.reserveOutputBytes(visit.path.len + 1)) return .stop;
             if (shared.search.max_results) |max_res| {
                 const count = shared.searches.fetchAdd(1, .monotonic) + 1;
                 if (count > max_res) {
@@ -662,6 +763,7 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
             }
             return .cont;
         }
+        if (!shared.reserveOutputBytes(visit.path.len + 1)) return .stop;
         const count = shared.searches.fetchAdd(1, .monotonic) + 1;
         _ = shared.searches_with_match.fetchAdd(1, .monotonic);
         shared.any_match.store(true, .release);
@@ -682,31 +784,23 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
         return .cont;
     }
 
-    if (visit.known_size) |ks| {
-        if (ks == 0 and
-            shared.on_event == null and
-            shared.search.compression == .none and
-            (shared.search.encoding == .none or shared.search.encoding == .auto) and
-            shared.search.charset == null and
-            !shared.search.invert and
-            !shared.search.passthru and
-            !shared.search.files_without_match and
-            shared.search.byte_range == null and
-            shared.search.resume_from == 0)
-        {
-            worker.recordSearch(.{ .outcome = .complete, .scanned_all = true }, 0, 0);
-            return .cont;
-        }
-    }
-
-    // `walker.zig` already verified `visit.name` is a regular file; `allow_directory = true`
-    // avoids a redundant hidden `fstat` inside Zig's `dirOpenFilePosix` on every file.
-    const file = visit.dir.openFile(shared.io, visit.name, .{ .allow_directory = true }) catch |err| {
+    // Open with explicit symlink policy (`O_NOFOLLOW` when `!follow_symlinks`) and verify
+    // the opened fd via `fstat` so TOCTOU swaps to symlinks, directories, FIFOs, or device
+    // nodes are rejected and subsequent `mmap` / sizing uses live size rather than stale `known_size`.
+    const file = visit.dir.openFile(shared.io, visit.name, .{
+        .allow_directory = false,
+        .follow_symlinks = shared.walk.follow_symlinks,
+    }) catch |err| {
         shared.note(visit.path, err);
         return .cont;
     };
     defer file.close(shared.io);
-    searchOpen(worker, file, visit.path, visit.known_size) catch |err| {
+    const live_stat = file.stat(shared.io) catch |err| {
+        shared.note(visit.path, err);
+        return .cont;
+    };
+    if (live_stat.kind != .file) return .cont;
+    searchOpen(worker, file, visit.path, live_stat.size) catch |err| {
         shared.note(visit.path, err);
         switch (err) {
             error.OutOfMemory, error.ContextLinesExceeded, error.BudgetExceeded => {
@@ -723,7 +817,10 @@ fn onFile(ctx: *anyopaque, visit: walker.Visit) anyerror!walker.Control {
             },
         }
     };
-    if (shared.stop.load(.acquire)) return .stop;
+    if (shared.isStopped()) {
+        requestStop(shared);
+        return .stop;
+    }
     return .cont;
 }
 
@@ -919,6 +1016,7 @@ fn runFileOrMmap(
     known_size: ?u64,
 ) !searcher.Result {
     const shared = worker.shared;
+    const max_whole_mmap_bytes: u64 = 512 * 1024 * 1024;
     if (cfg.compression != .none) {
         if (try tryStreamCompressed(S, worker, sink, file, path, engine, cfg, known_size)) |res| {
             return res;
@@ -929,7 +1027,7 @@ fn runFileOrMmap(
         (cfg.encoding == .none or cfg.encoding == .auto) and
         cfg.charset == null)
     {
-        const regular_size: ?u64 = known_size orelse blk: {
+        const regular_size: ?u64 = blk: {
             const st = file.stat(shared.io) catch break :blk null;
             break :blk if (st.kind == .file) st.size else null;
         };
@@ -941,18 +1039,20 @@ fn runFileOrMmap(
                         .fallback => {},
                     }
                 }
-                var mm = std.Io.File.MemoryMap.create(shared.io, file, .{
-                    .len = @intCast(file_size),
-                    .offset = 0,
-                    .protection = .{ .read = true, .write = false },
-                    .populate = false,
-                }) catch null;
-                if (mm) |*mapped| {
-                    defer mapped.destroy(shared.io);
-                    if (cfg.binary != .quit or std.mem.findScalar(u8, mapped.memory[0..@min(mapped.memory.len, 4096)], 0) == null) {
-                        platform.adviseMappedSequential(mapped.memory);
+                if (file_size <= max_whole_mmap_bytes) {
+                    var mm = std.Io.File.MemoryMap.create(shared.io, file, .{
+                        .len = @intCast(file_size),
+                        .offset = 0,
+                        .protection = .{ .read = true, .write = false },
+                        .populate = false,
+                    }) catch null;
+                    if (mm) |*mapped| {
+                        defer mapped.destroy(shared.io);
+                        if (cfg.binary != .quit or std.mem.findScalar(u8, mapped.memory[0..@min(mapped.memory.len, 4096)], 0) == null) {
+                            platform.adviseMappedSequential(mapped.memory);
+                        }
+                        return searcher.searchSlice(S, sink, mapped.memory, path, engine, cfg);
                     }
-                    return searcher.searchSlice(S, sink, mapped.memory, path, engine, cfg);
                 }
             }
         }
@@ -962,17 +1062,16 @@ fn runFileOrMmap(
             break :blk if (st.kind == .file) st.size else null;
         };
         if (regular_size) |file_size| {
-            if (file_size == 0) {
-                return searcher.searchSlice(S, sink, &.{}, path, engine, cfg);
-            }
             if (shared.workers > 1 and
                 file_size >= 16 * 1024 * 1024 and
-                !cfg.multiline and
+                !searcher.state_mod.effectiveMultiline(engine, cfg) and
                 cfg.binary != .report and
                 cfg.compression == .none and
                 (cfg.encoding == .none or cfg.encoding == .auto) and
                 cfg.charset == null and
                 cfg.max_count == null and
+                cfg.max_results == null and
+                cfg.max_output_bytes == null and
                 !cfg.exists)
             {
                 // Escalate huge regular files (>= 16 MiB) to intra-source parallel scanning
@@ -1005,9 +1104,10 @@ fn runFileOrMmap(
                     );
                 }
             }
-            // Small regular file fast path: read exact size in one `pread` into reusable
-            // `worker.scratch` and invoke `searchSlice` directly (avoiding EOF second `pread`
-            // and `drive()` streaming state-machine overhead).
+            // Small regular file fast path: read until true EOF (`n == 0`) up to `small_cap`
+            // into reusable `worker.scratch` and invoke `searchSlice` directly. Propagate I/O
+            // errors rather than swallowing them, and fall through to streaming `searchFile` if
+            // a growing file exceeds `small_cap`.
             const small_cap: u64 = 256 * 1024;
             if (file_size <= small_cap and
                 cfg.byte_range == null and
@@ -1018,23 +1118,24 @@ fn runFileOrMmap(
                 (cfg.encoding == .none or cfg.encoding == .auto) and
                 cfg.charset == null)
             {
-                const need: usize = @intCast(file_size);
-                if (worker.scratch.len < need) {
-                    const alloc_sz = @max(need, @as(usize, 64 * 1024));
+                const buf_cap: usize = @intCast(small_cap + 1);
+                if (worker.scratch.len < buf_cap) {
                     if (worker.scratch.len != 0) shared.allocator.free(worker.scratch);
                     worker.scratch = &.{};
-                    worker.scratch = try shared.allocator.alloc(u8, alloc_sz);
+                    worker.scratch = try shared.allocator.alloc(u8, buf_cap);
                 }
                 var got: usize = 0;
-                while (got < need) {
-                    var iov = [_][]u8{worker.scratch[got..need]};
-                    const n = file.readPositional(shared.io, &iov, got) catch break;
+                while (got < buf_cap) {
+                    var iov = [_][]u8{worker.scratch[got..buf_cap]};
+                    const n = try file.readPositional(shared.io, &iov, got);
                     if (n == 0) break;
                     got += n;
                 }
-                var slice_cfg = cfg;
-                if (slice_cfg.decode_allocator == null) slice_cfg.decode_allocator = shared.allocator;
-                return searcher.searchSlice(S, sink, worker.scratch[0..got], path, engine, slice_cfg);
+                if (got <= small_cap) {
+                    var slice_cfg = cfg;
+                    if (slice_cfg.decode_allocator == null) slice_cfg.decode_allocator = shared.allocator;
+                    return searcher.searchSlice(S, sink, worker.scratch[0..got], path, engine, slice_cfg);
+                }
             }
         }
     }
@@ -1098,11 +1199,13 @@ fn FastLineSink(comptime mode: FastLineMode) type {
         max_seen_offset: u64 = 0,
         last_line_number: u64 = 0,
         last_line_offset: u64 = 0,
+        accepted_lines: u64 = 0,
 
         const mid_file_flush_threshold: usize = 256 * 1024;
         const binary_probe_cap: u64 = 64 * 1024;
 
         fn writeBytes(self: *@This(), bytes: []const u8, base_line_num: ?u64, base_offset: u64, sep: u8) bool {
+            if (!self.worker.shared.reserveOutputBytes(bytes.len)) return false;
             const alloc = self.worker.shared.allocator;
             const buf = &self.worker.out_buf;
             if (self.multiline and std.mem.findScalar(u8, bytes, '\n') != null) {
@@ -1134,6 +1237,8 @@ fn FastLineSink(comptime mode: FastLineMode) type {
 
         pub fn matched(self: *@This(), line: searcher.Line) bool {
             if (line.binary_status == .detected) return false;
+            const res = self.worker.shared.reserveResult();
+            if (res == .deny) return false;
             if (line.offset > self.max_seen_offset) self.max_seen_offset = line.offset;
             if (self.line_numbers) {
                 if (line.number) |n| {
@@ -1171,6 +1276,8 @@ fn FastLineSink(comptime mode: FastLineMode) type {
                     }
                 },
             }
+            self.accepted_lines += 1;
+            if (res == .allow_last) return false;
             return self.maybeFlush();
         }
 
@@ -1223,10 +1330,36 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
     }
     if (shared.request_cap != std.math.maxInt(u64)) {
         const used = shared.request_used.load(.monotonic);
-        if (used >= shared.request_cap) return;
+        if (used >= shared.request_cap) {
+            requestStop(shared);
+            return;
+        }
         const room = shared.request_cap - used;
         if (cfg.max_source_bytes) |n| cfg.max_source_bytes = @min(n, room) else cfg.max_source_bytes = room;
         cfg.max_request_bytes = if (cfg.max_request_bytes) |n| @min(n, room) else room;
+    }
+    if (shared.remainingTimeNs()) |rem_ns| {
+        if (rem_ns == 0) {
+            requestStop(shared);
+            return;
+        }
+        cfg.time_budget_ns = rem_ns;
+    }
+    if (shared.max_results_cap) |mr| {
+        const used = shared.results_used.load(.acquire);
+        if (used >= mr) {
+            requestStop(shared);
+            return;
+        }
+        cfg.max_results = mr - used;
+    }
+    if (shared.max_output_bytes_cap) |mo| {
+        const used = shared.output_bytes_used.load(.acquire);
+        if (used >= mo) {
+            requestStop(shared);
+            return;
+        }
+        cfg.max_output_bytes = mo - used;
     }
 
     const direct_out = shared.write_output and shared.on_event == null;
@@ -1235,6 +1368,10 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
     if (!direct_out and shared.on_event != null) {
         _ = shared.emitEvent(.{ .begin = .{ .source_id = path } });
     }
+
+    const is_count_tally = (shared.emit == .count and shared.count_lines_only) or (direct_out and shared.emit == .files_with_matches);
+    const is_multiline = searcher.state_mod.effectiveMultiline(engine, cfg);
+    const enforce_sink_budget = shared.max_results_cap != null or shared.max_output_bytes_cap != null;
 
     var result = if (shared.emit == .count and shared.count_lines_only) blk: {
         var count_sink = CountTally{};
@@ -1253,10 +1390,12 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .null_filename = shared.null_filename,
                 .line_numbers = cfg.line_numbers,
                 .byte_offset = shared.byte_offset,
-                .multiline = cfg.multiline,
+                .multiline = is_multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.only_matching_replace), worker, &text_sink, file, path, engine, cfg, known_size);
+            var r = try runFileOrMmap(FastLineSink(.only_matching_replace), worker, &text_sink, file, path, engine, cfg, known_size);
+            if (enforce_sink_budget) r.matched_lines = @min(r.matched_lines, text_sink.accepted_lines);
+            break :blk r;
         } else if (shared.only_matching) {
             var text_sink = FastLineSink(.only_matching){
                 .worker = worker,
@@ -1265,10 +1404,12 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .null_filename = shared.null_filename,
                 .line_numbers = cfg.line_numbers,
                 .byte_offset = shared.byte_offset,
-                .multiline = cfg.multiline,
+                .multiline = is_multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.only_matching), worker, &text_sink, file, path, engine, cfg, known_size);
+            var r = try runFileOrMmap(FastLineSink(.only_matching), worker, &text_sink, file, path, engine, cfg, known_size);
+            if (enforce_sink_budget) r.matched_lines = @min(r.matched_lines, text_sink.accepted_lines);
+            break :blk r;
         } else if (cfg.replacement != null) {
             var text_sink = FastLineSink(.replace){
                 .worker = worker,
@@ -1277,10 +1418,12 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .null_filename = shared.null_filename,
                 .line_numbers = cfg.line_numbers,
                 .byte_offset = shared.byte_offset,
-                .multiline = cfg.multiline,
+                .multiline = is_multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.replace), worker, &text_sink, file, path, engine, cfg, known_size);
+            var r = try runFileOrMmap(FastLineSink(.replace), worker, &text_sink, file, path, engine, cfg, known_size);
+            if (enforce_sink_budget) r.matched_lines = @min(r.matched_lines, text_sink.accepted_lines);
+            break :blk r;
         } else {
             var text_sink = FastLineSink(.line){
                 .worker = worker,
@@ -1289,10 +1432,12 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
                 .null_filename = shared.null_filename,
                 .line_numbers = cfg.line_numbers,
                 .byte_offset = shared.byte_offset,
-                .multiline = cfg.multiline,
+                .multiline = is_multiline,
                 .defer_binary_flush = defer_bin_flush,
             };
-            break :blk try runFileOrMmap(FastLineSink(.line), worker, &text_sink, file, path, engine, cfg, known_size);
+            var r = try runFileOrMmap(FastLineSink(.line), worker, &text_sink, file, path, engine, cfg, known_size);
+            if (enforce_sink_budget) r.matched_lines = @min(r.matched_lines, text_sink.accepted_lines);
+            break :blk r;
         }
     } else blk: {
         var sink = Tally{
@@ -1300,7 +1445,9 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
             .stop_file = shared.emit == .files_with_matches,
             .source_id = path,
         };
-        break :blk try runFileOrMmap(Tally, worker, &sink, file, path, engine, cfg, known_size);
+        var r = try runFileOrMmap(Tally, worker, &sink, file, path, engine, cfg, known_size);
+        if (enforce_sink_budget) r.matched_lines = @min(r.matched_lines, sink.accepted_lines);
+        break :blk r;
     };
 
     // Match ripgrep binary-quit parity on directory walks: when binary-quit triggers
@@ -1388,14 +1535,44 @@ fn searchWith(worker: *Worker, engine: anytype, file: std.Io.File, path: []const
         const charged = shared.request_used.fetchAdd(result.bytes_read, .monotonic);
         if (charged + result.bytes_read >= shared.request_cap) requestStop(shared);
     }
+    if (is_count_tally) {
+        if (shared.max_results_cap) |mr| {
+            const delta: u64 = if (shared.emit == .files_with_matches)
+                (if (result.matched_lines > 0) 1 else 0)
+            else
+                result.matched_lines;
+            if (delta > 0) {
+                const prev = shared.results_used.fetchAdd(delta, .acq_rel);
+                if (prev + delta >= mr) requestStop(shared);
+            }
+        }
+        if (shared.max_output_bytes_cap) |mo| {
+            const delta = result.output_bytes;
+            if (delta > 0) {
+                const prev = shared.output_bytes_used.fetchAdd(delta, .acq_rel);
+                if (prev + delta >= mo) requestStop(shared);
+            }
+        }
+    }
+    if (result.limit_hit == .deadline or result.limit_hit == .max_results or
+        result.limit_hit == .cancelled or shared.isStopped())
+    {
+        requestStop(shared);
+    }
 }
 
 const Tally = struct {
     shared: *Shared,
     stop_file: bool,
     source_id: []const u8 = "",
+    accepted_lines: u64 = 0,
 
     pub fn matched(self: *Tally, line: searcher.Line) bool {
+        const res = self.shared.reserveResult();
+        if (res == .deny) return false;
+        const out_len = (line.replaced orelse line.bytes).len;
+        if (!self.shared.reserveOutputBytes(out_len)) return false;
+        self.accepted_lines += 1;
         if (self.shared.on_event != null) {
             if (!self.shared.emitEvent(.{ .match = .{
                 .source_id = self.source_id,
@@ -1420,6 +1597,7 @@ const Tally = struct {
             requestStop(self.shared);
             return false;
         }
+        if (res == .allow_last) return false;
         if (line.binary_status == .detected and self.shared.emit != .count) return false;
         if (self.stop_file) return false;
         return true;
@@ -1861,6 +2039,103 @@ test "directory walk skips opening zero-byte files cleanly and supports mmap on 
         try testing.expectEqual(@as(u64, 1), stats.searches_with_match);
         try testing.expectEqual(@as(u64, 1), stats.matched_lines);
         try testing.expectEqual(@as(u32, 0), stats.errors);
+    }
+}
+
+test "parallel: multi-worker max_entries, run-wide budgets, cancel, and inline (?m) FastLineSink" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "f_{d:0>2}.txt", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "needle 1\nneedle 2\nneedle 3\n" });
+    }
+    const root = try tempRoot(tmp.dir);
+    defer testing.allocator.free(root);
+
+    // 1. Multi-worker max_entries cap exits cleanly without idle_cv deadlock
+    if (!builtin.single_threaded) {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var saw = false;
+        const stats = try run(testing.allocator, io, .{
+            .pattern = "needle",
+            .roots = &.{root},
+            .walk = .{ .threads = 4, .max_entries = 3 },
+            .stdout = &out.writer,
+            .saw_output = &saw,
+        });
+        try testing.expect(stats.searches <= 3);
+    }
+
+    // 2. Run-wide max_results caps total emitted results across multiple files
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var saw = false;
+        const stats = try run(testing.allocator, io, .{
+            .pattern = "needle",
+            .roots = &.{root},
+            .search = .{ .max_results = 4 },
+            .walk = .{ .threads = 2 },
+            .emit = .text,
+            .write_output = true,
+            .stdout = &out.writer,
+            .saw_output = &saw,
+        });
+        try testing.expect(stats.matched_lines <= 4);
+        var line_count: usize = 0;
+        for (out.written()) |b| if (b == '\n') {
+            line_count += 1;
+        };
+        try testing.expect(line_count <= 4);
+    }
+
+    // 3. Pre-set cancel token stops run immediately before opening files
+    {
+        var cancel = std.atomic.Value(bool).init(true);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var saw = false;
+        const stats = try run(testing.allocator, io, .{
+            .pattern = "needle",
+            .roots = &.{root},
+            .search = .{ .cancel = &cancel },
+            .walk = .{ .threads = 2 },
+            .stdout = &out.writer,
+            .saw_output = &saw,
+        });
+        try testing.expectEqual(@as(u64, 0), stats.searches);
+    }
+
+    // 4. Inline (?m) regex with cfg.multiline == false still prefixes every line in FastLineSink
+    {
+        var ml_tmp = testing.tmpDir(.{});
+        defer ml_tmp.cleanup();
+        try ml_tmp.dir.writeFile(io, .{ .sub_path = "ml.txt", .data = "alpha\nbeta\n" });
+        const ml_root = try tempRoot(ml_tmp.dir);
+        defer testing.allocator.free(ml_root);
+
+        var re = try regex_mod.Regex.init(testing.allocator, "(?m)alpha\\nbeta", .{});
+        defer re.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var saw = false;
+        _ = try run(testing.allocator, io, .{
+            .regex = &re,
+            .roots = &.{ml_root},
+            .search = .{ .line_numbers = true, .multiline = false },
+            .walk = .{ .threads = 1 },
+            .emit = .text,
+            .write_output = true,
+            .stdout = &out.writer,
+            .saw_output = &saw,
+        });
+        try testing.expect(std.mem.find(u8, out.written(), "ml.txt:1:alpha\n") != null);
+        try testing.expect(std.mem.find(u8, out.written(), "ml.txt:2:beta\n") != null);
     }
 }
 

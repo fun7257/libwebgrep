@@ -293,10 +293,11 @@ fn openRoot(io: std.Io, path: []const u8, follow: bool) !std.Io.Dir {
 }
 
 /// Opens a search root without reading ignore rules above it. The caller pushes the returned job into the queue.
+/// Explicit root paths always follow symlinks (e.g. `/tmp` or `./symlink_dir`); descendants obey `config.follow_symlinks`.
 pub fn createRoot(host: *Host, root_path: []const u8) !*Job {
     try host.session.prepareConfig(host.io, host.config);
     const shown = trimSlash(root_path);
-    const dir = try openRoot(host.io, shown, host.config.follow_symlinks);
+    const dir = try openRoot(host.io, shown, true);
     errdefer dir.close(host.io);
     const root_id: ?file_id.Id = if (host.config.one_file_system or host.config.follow_symlinks)
         (file_id.fromDir(dir) catch null)
@@ -349,15 +350,35 @@ fn hasAncestor(ancestors: ?*const AncestorNode, id: file_id.Id) bool {
 
 fn openJobDir(host: *Host, job: *const Job) !std.Io.Dir {
     const follow = host.config.follow_symlinks;
-    if (job.rel.len == 0) return openRoot(host.io, job.root, follow);
-    if (job.root.len == 0) return openRoot(host.io, job.rel, follow);
-    var stack_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (joinRootRel(&stack_path, job.root, job.rel)) |joined| {
-        return openRoot(host.io, joined, follow);
+    if (job.rel.len == 0) return openRoot(host.io, job.root, true);
+    if (job.root.len == 0) return openRelativeStepped(host.io, std.Io.Dir.cwd(), job.rel, follow);
+    var root_dir = try openRoot(host.io, job.root, true);
+    defer root_dir.close(host.io);
+    return openRelativeStepped(host.io, root_dir, job.rel, follow);
+}
+
+/// Steps component-by-component from `base` applying `follow` (`O_NOFOLLOW` when false)
+/// to every intermediate directory segment so a swapped intermediate symlink cannot escape `base`.
+fn openRelativeStepped(io: std.Io, base: std.Io.Dir, rel: []const u8, follow: bool) !std.Io.Dir {
+    const trimmed = std.mem.trimEnd(u8, rel, "/");
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    var cur: ?std.Io.Dir = null;
+    errdefer if (cur) |d| d.close(io);
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) return error.AccessDenied;
+        const is_last = it.rest().len == 0;
+        const parent = cur orelse base;
+        const opts = withLinkResolve(std.Io.Dir.OpenOptions{
+            .iterate = is_last,
+            .access_sub_paths = true,
+        }, follow);
+        const next = try parent.openDir(io, seg, opts);
+        if (cur) |old| old.close(io);
+        cur = next;
     }
-    const heap_path = try displayPath(host.allocator, job.root, job.rel);
-    defer host.allocator.free(heap_path);
-    return openRoot(host.io, heap_path, follow);
+    if (cur) |d| return d;
+    return base.openDir(io, ".", withLinkResolve(std.Io.Dir.OpenOptions{ .iterate = true }, follow));
 }
 
 const DirContext = struct {
@@ -850,6 +871,22 @@ fn dispatchOrVisitFile(
     visitCheckedFile(host, job, dir, name, rel, known_size);
 }
 
+inline fn isGitDirName(name: []const u8) bool {
+    if (comptime builtin.os.tag.isDarwin() or builtin.os.tag == .windows) {
+        return name.len == 4 and std.ascii.eqlIgnoreCase(name, ".git");
+    }
+    return std.mem.eql(u8, name, ".git");
+}
+
+fn symlinkFileSameFs(host: *Host, job: *const Job, dir: std.Io.Dir, name: []const u8) bool {
+    if (!host.config.one_file_system or job.dev == 0) return true;
+    const f = dir.openFile(host.io, name, .{ .allow_directory = false, .follow_symlinks = true }) catch return true;
+    defer f.close(host.io);
+    const id = file_id.fromFile(host.io, f) catch return true;
+    if (id.dev == 0) return true;
+    return id.dev == job.dev;
+}
+
 fn handleEntry(
     host: *Host,
     job: *Job,
@@ -861,7 +898,7 @@ fn handleEntry(
     batch: *FileBatch,
 ) void {
     if (name.len == 0) return;
-    if (host.config.skip_git and std.mem.eql(u8, name, ".git")) return;
+    if (host.config.skip_git and isGitDirName(name)) return;
     if (name[0] == '.' and !host.config.hidden) return;
 
     var rel_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -874,11 +911,11 @@ fn handleEntry(
     switch (kind) {
         .directory => {
             if (job.depth >= host.config.effectiveMaxDepth()) return;
-            if (ignore.isIgnored(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return;
+            if (ignore.isIgnoredDirect(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return;
             descendDeferred(host, job, dir_ctx, name, rel);
         },
         .file => {
-            if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return;
+            if (ignore.isIgnoredDirect(job.ignore, rel, false, &scratch)) return;
             if (!allowFile(host, rel)) return;
             if (!allowType(host, name)) return;
             if (host.config.max_filesize) |limit| {
@@ -897,13 +934,14 @@ fn handleEntry(
             switch (st.kind) {
                 .directory => {
                     if (job.depth >= host.config.effectiveMaxDepth()) return;
-                    if (ignore.isIgnored(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return;
                     descendDeferred(host, job, dir_ctx, name, rel);
                 },
                 .file => {
-                    if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, false, &scratch)) return;
                     if (!allowFile(host, rel)) return;
                     if (!allowType(host, name)) return;
+                    if (!symlinkFileSameFs(host, job, dir, name)) return;
                     if (host.config.max_filesize) |limit| {
                         if (st.size > limit) return;
                     }
@@ -924,13 +962,14 @@ fn handleEntry(
             switch (st.kind) {
                 .directory => {
                     if (job.depth >= host.config.effectiveMaxDepth()) return;
-                    if (ignore.isIgnored(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return;
                     descendDeferred(host, job, dir_ctx, name, rel);
                 },
                 .file => {
-                    if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, false, &scratch)) return;
                     if (!allowFile(host, rel)) return;
                     if (!allowType(host, name)) return;
+                    if (host.config.follow_symlinks and !symlinkFileSameFs(host, job, dir, name)) return;
                     if (host.config.max_filesize) |limit| {
                         if (st.size > limit) return;
                     }
@@ -955,7 +994,7 @@ noinline fn handleSortedEntry(
     known_size: ?u64,
 ) ?*Job {
     if (name.len == 0) return null;
-    if (host.config.skip_git and std.mem.eql(u8, name, ".git")) return null;
+    if (host.config.skip_git and isGitDirName(name)) return null;
     if (name[0] == '.' and !host.config.hidden) return null;
 
     var rel_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -968,11 +1007,11 @@ noinline fn handleSortedEntry(
     switch (kind) {
         .directory => {
             if (job.depth >= host.config.effectiveMaxDepth()) return null;
-            if (ignore.isIgnored(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return null;
+            if (ignore.isIgnoredDirect(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return null;
             return makeChildDirJob(host, job, dir_ctx, name, rel);
         },
         .file => {
-            if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return null;
+            if (ignore.isIgnoredDirect(job.ignore, rel, false, &scratch)) return null;
             if (!allowFile(host, rel)) return null;
             if (!allowType(host, name)) return null;
             visitCheckedFile(host, job, dir, name, rel, known_size);
@@ -987,13 +1026,14 @@ noinline fn handleSortedEntry(
             switch (st.kind) {
                 .directory => {
                     if (job.depth >= host.config.effectiveMaxDepth()) return null;
-                    if (ignore.isIgnored(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return null;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return null;
                     return makeChildDirJob(host, job, dir_ctx, name, rel);
                 },
                 .file => {
-                    if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return null;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, false, &scratch)) return null;
                     if (!allowFile(host, rel)) return null;
                     if (!allowType(host, name)) return null;
+                    if (!symlinkFileSameFs(host, job, dir, name)) return null;
                     visitCheckedFile(host, job, dir, name, rel, st.size);
                     return null;
                 },
@@ -1012,13 +1052,14 @@ noinline fn handleSortedEntry(
             switch (st.kind) {
                 .directory => {
                     if (job.depth >= host.config.effectiveMaxDepth()) return null;
-                    if (ignore.isIgnored(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return null;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, true, &scratch) or blockDirectory(host, rel)) return null;
                     return makeChildDirJob(host, job, dir_ctx, name, rel);
                 },
                 .file => {
-                    if (ignore.isIgnored(job.ignore, rel, false, &scratch)) return null;
+                    if (ignore.isIgnoredDirect(job.ignore, rel, false, &scratch)) return null;
                     if (!allowFile(host, rel)) return null;
                     if (!allowType(host, name)) return null;
+                    if (host.config.follow_symlinks and !symlinkFileSameFs(host, job, dir, name)) return null;
                     visitCheckedFile(host, job, dir, name, rel, st.size);
                     return null;
                 },
@@ -1234,22 +1275,32 @@ fn loadRulesFiltered(
         (rg != null and rg.?.len > 0);
     if (!has_any) return parent;
 
-    host.session.lock.lockUncancelable(host.io);
-    defer host.session.lock.unlock(host.io);
-    const arena = host.session.arena.allocator();
-    var globs: std.ArrayList(glob.Glob) = .empty;
-    try ignore.parseLayerInto(arena, .{
+    // Parse ignore rules outside `session.lock` so concurrent workers do not serialize on text parsing.
+    var tmp_globs: std.ArrayList(glob.Glob) = .empty;
+    defer {
+        for (tmp_globs.items) |g| host.allocator.free(g.text);
+        tmp_globs.deinit(host.allocator);
+    }
+    try ignore.parseLayerInto(host.allocator, .{
         .git_exclude = git_excl,
         .gitignore = git,
         .ignore = local,
         .rgignore = rg,
-    }, sw, &globs);
-    if (globs.items.len == 0) {
-        globs.deinit(arena);
-        return parent;
+    }, sw, &tmp_globs);
+    if (tmp_globs.items.len == 0) return parent;
+
+    host.session.lock.lockUncancelable(host.io);
+    defer host.session.lock.unlock(host.io);
+    const arena = host.session.arena.allocator();
+    const owned = try arena.alloc(glob.Glob, tmp_globs.items.len);
+    for (tmp_globs.items, 0..) |g, i| {
+        const text_copy = try arena.dupe(u8, g.text);
+        var item = glob.classifyWithCase(text_copy, g.case_insensitive);
+        item.anchored = g.anchored;
+        item.dir_only = g.dir_only;
+        item.negated = g.negated;
+        owned[i] = item;
     }
-    const owned = try arena.dupe(glob.Glob, globs.items);
-    globs.deinit(arena);
     const set = try arena.create(ignore.Set);
     set.* = try ignore.build(arena, host.allocator, parent, prefix, &.{}, owned);
     return set;
@@ -1264,7 +1315,7 @@ fn allowFile(host: *Host, rel: []const u8) bool {
     var any_positive = false;
     var decision: ?bool = null;
     for (host.session.user_globs) |item| {
-        if (!item.negated) any_positive = true;
+        if (!item.negated and !item.dir_only) any_positive = true;
         if (glob.matches(item, rel, base, false)) decision = !item.negated;
     }
     if (decision) |kept| return kept;
@@ -2017,4 +2068,60 @@ test "trimSlash preserves Windows drive roots and POSIX root; large directory sp
     try std.testing.expect(sawBase(found.items, "keep_005.log"));
     try std.testing.expect(!sawBase(found.items, "drop_001.log"));
     try std.testing.expect(!sawBase(found.items, "drop_139.log"));
+}
+
+test "walker: positive dir-only glob allows files, createRoot follows explicit symlink root, and openRelativeStepped blocks intermediate symlink" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.createDirPath(io, "real/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/src/a.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/top.txt", .data = "ok" });
+
+    var base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base_path = base_buf[0..base_len];
+
+    const real_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/real", .{base_path});
+    defer std.testing.allocator.free(real_path);
+
+    // 1. Positive directory-only glob ("src/") must not exclude regular files
+    {
+        var found: std.ArrayList([]u8) = .empty;
+        defer freeFound(&found);
+        try collectWalk(real_path, .{ .globs = &.{"src/"} }, &found);
+        try std.testing.expectEqual(@as(usize, 2), found.items.len);
+        try std.testing.expect(sawBase(found.items, "a.txt"));
+        try std.testing.expect(sawBase(found.items, "top.txt"));
+    }
+
+    // 2. Explicit symlink root succeeds even when follow_symlinks == false;
+    //    intermediate symlink component is rejected by openRelativeStepped when follow_symlinks == false.
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        tmp.dir.symLink(io, "real", "link_root", .{ .is_directory = true }) catch return;
+        const link_root = try std.fmt.allocPrint(std.testing.allocator, "{s}/link_root", .{base_path});
+        defer std.testing.allocator.free(link_root);
+
+        var found: std.ArrayList([]u8) = .empty;
+        defer freeFound(&found);
+        try collectWalk(link_root, .{ .follow_symlinks = false }, &found);
+        try std.testing.expectEqual(@as(usize, 2), found.items.len);
+
+        // Create outside target and intermediate symlink `real/mid_link -> outside`
+        try tmp.dir.createDirPath(io, "outside/sub");
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside/sub/secret.txt", .data = "secret" });
+        const outside_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/outside", .{base_path});
+        defer std.testing.allocator.free(outside_path);
+        tmp.dir.symLink(io, outside_path, "real/mid_link", .{ .is_directory = true }) catch return;
+
+        var root_dir = try openRoot(io, real_path, true);
+        defer root_dir.close(io);
+        if (openRelativeStepped(io, root_dir, "mid_link/sub", false)) |escaped| {
+            escaped.close(io);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err == error.SymLinkLoop or err == error.NotDir);
+        }
+    }
 }

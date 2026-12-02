@@ -42,45 +42,82 @@ pub const webgrep_allocator_t = extern struct {
     ctx: ?*anyopaque = null,
 };
 
-var custom_alloc_lock: std.atomic.Value(u32) = .init(0);
-var custom_alloc_enabled: std.atomic.Value(bool) = .init(false);
-var custom_alloc_cfg: webgrep_allocator_t = .{};
+const CustomAllocEntry = struct {
+    alloc_fn: *const fn (ctx: ?*anyopaque, size: usize, alignment: usize) callconv(.c) ?*anyopaque,
+    free_fn: *const fn (ctx: ?*anyopaque, ptr: ?*anyopaque, size: usize, alignment: usize) callconv(.c) void,
+    ctx: ?*anyopaque,
+};
 
-fn loadCustomAlloc() ?webgrep_allocator_t {
-    if (!custom_alloc_enabled.load(.acquire)) return null;
-    while (custom_alloc_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
+var custom_alloc_lock: std.atomic.Value(u32) = .init(0);
+var custom_alloc_slots: [64]CustomAllocEntry = undefined;
+var custom_alloc_count: usize = 0;
+var active_custom_alloc: std.atomic.Value(?*const CustomAllocEntry) = .init(null);
+
+fn customEntryAlloc(raw_ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+    const entry: *const CustomAllocEntry = @ptrCast(@alignCast(raw_ctx));
+    const align_bytes = @as(usize, 1) << @intFromEnum(alignment);
+    const raw = entry.alloc_fn(entry.ctx, len, align_bytes) orelse return null;
+    if ((@intFromPtr(raw) & (align_bytes - 1)) != 0) {
+        entry.free_fn(entry.ctx, raw, len, align_bytes);
+        return null;
     }
-    defer custom_alloc_lock.store(0, .release);
-    if (custom_alloc_cfg.alloc != null and custom_alloc_cfg.free != null) {
-        return custom_alloc_cfg;
-    }
+    return @ptrCast(raw);
+}
+
+fn customEntryResize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+    return false;
+}
+
+fn customEntryRemap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
     return null;
 }
 
+fn customEntryFree(raw_ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+    const entry: *const CustomAllocEntry = @ptrCast(@alignCast(raw_ctx));
+    const align_bytes = @as(usize, 1) << @intFromEnum(alignment);
+    entry.free_fn(entry.ctx, @ptrCast(memory.ptr), memory.len, align_bytes);
+}
+
+const custom_entry_vtable: std.mem.Allocator.VTable = .{
+    .alloc = customEntryAlloc,
+    .resize = customEntryResize,
+    .remap = customEntryRemap,
+    .free = customEntryFree,
+};
+
+/// Returns an immutable, lock-free snapshot of the currently active C ABI allocator.
+/// Handles snapshot this at creation time so subsequent `webgrep_set_allocator` calls
+/// never free an existing handle with a mismatched allocator.
+pub fn activeAllocator() std.mem.Allocator {
+    if (active_custom_alloc.load(.acquire)) |entry| {
+        return .{
+            .ptr = @constCast(entry),
+            .vtable = &custom_entry_vtable,
+        };
+    }
+    return default_c_alloc;
+}
+
 fn cAllocAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-    if (loadCustomAlloc()) |cb| {
-        const align_bytes = @as(usize, 1) << @intFromEnum(alignment);
-        const raw = cb.alloc.?(cb.ctx, len, align_bytes) orelse return null;
-        return @ptrCast(raw);
+    if (active_custom_alloc.load(.acquire)) |entry| {
+        return customEntryAlloc(@constCast(entry), len, alignment, ret_addr);
     }
     return default_c_alloc.rawAlloc(len, alignment, ret_addr);
 }
 
 fn cAllocResize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-    if (custom_alloc_enabled.load(.acquire)) return false;
+    if (active_custom_alloc.load(.acquire) != null) return false;
     return default_c_alloc.rawResize(memory, alignment, new_len, ret_addr);
 }
 
 fn cAllocRemap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-    if (custom_alloc_enabled.load(.acquire)) return null;
+    if (active_custom_alloc.load(.acquire) != null) return null;
     return default_c_alloc.rawRemap(memory, alignment, new_len, ret_addr);
 }
 
 fn cAllocFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-    if (loadCustomAlloc()) |cb| {
-        const align_bytes = @as(usize, 1) << @intFromEnum(alignment);
-        cb.free.?(cb.ctx, @ptrCast(memory.ptr), memory.len, align_bytes);
+    if (active_custom_alloc.load(.acquire)) |entry| {
+        customEntryFree(@constCast(entry), memory, alignment, ret_addr);
         return;
     }
     default_c_alloc.rawFree(memory, alignment, ret_addr);
@@ -104,14 +141,31 @@ pub export fn webgrep_set_allocator(alloc: ?*const webgrep_allocator_t) callconv
     }
     defer custom_alloc_lock.store(0, .release);
     if (alloc) |a| {
-        if (a.alloc != null and a.free != null) {
-            custom_alloc_cfg = a.*;
-            custom_alloc_enabled.store(true, .release);
-            return;
+        if (a.alloc) |alloc_fn| {
+            if (a.free) |free_fn| {
+                const candidate = CustomAllocEntry{
+                    .alloc_fn = alloc_fn,
+                    .free_fn = free_fn,
+                    .ctx = a.ctx,
+                };
+                for (custom_alloc_slots[0..custom_alloc_count]) |*slot| {
+                    if (slot.alloc_fn == candidate.alloc_fn and slot.free_fn == candidate.free_fn and slot.ctx == candidate.ctx) {
+                        active_custom_alloc.store(slot, .release);
+                        return;
+                    }
+                }
+                const idx = if (custom_alloc_count < custom_alloc_slots.len) blk: {
+                    const i = custom_alloc_count;
+                    custom_alloc_count += 1;
+                    break :blk i;
+                } else custom_alloc_slots.len - 1;
+                custom_alloc_slots[idx] = candidate;
+                active_custom_alloc.store(&custom_alloc_slots[idx], .release);
+                return;
+            }
         }
     }
-    custom_alloc_cfg = .{};
-    custom_alloc_enabled.store(false, .release);
+    active_custom_alloc.store(null, .release);
 }
 
 // ============================================================================
@@ -390,7 +444,14 @@ pub const MatcherPayload = union(enum) {
     regex_set: regex_mod.RegexSet,
 };
 
+pub inline fn safePatternId(pid: ?u32) i32 {
+    const v = pid orelse return -1;
+    const max_i32: u32 = @intCast(std.math.maxInt(i32));
+    return if (v <= max_i32) @intCast(v) else std.math.maxInt(i32);
+}
+
 pub const MatcherBox = struct {
+    allocator: std.mem.Allocator,
     payload: MatcherPayload,
     any_matcher: matcher_mod.AnyMatcher = undefined,
 
@@ -404,17 +465,18 @@ pub const MatcherBox = struct {
     }
 
     pub fn deinit(self: *MatcherBox) void {
+        const alloc = self.allocator;
         switch (self.payload) {
             .literal => |*lit| {
-                if (lit.owned_pattern.len > 0) c_alloc.free(lit.owned_pattern);
+                if (lit.owned_pattern.len > 0) alloc.free(lit.owned_pattern);
             },
             .multi => |*m| {
                 m.engine.deinit();
                 for (m.owned_patterns) |p| {
-                    if (p.len > 0) c_alloc.free(p);
+                    if (p.len > 0) alloc.free(p);
                 }
-                if (m.owned_patterns.len > 0) c_alloc.free(m.owned_patterns);
-                if (m.pattern_slices.len > 0) c_alloc.free(m.pattern_slices);
+                if (m.owned_patterns.len > 0) alloc.free(m.owned_patterns);
+                if (m.pattern_slices.len > 0) alloc.free(m.pattern_slices);
             },
             .regex => |*re| re.deinit(),
             .regex_set => |*rs| rs.deinit(),
@@ -423,11 +485,13 @@ pub const MatcherBox = struct {
 };
 
 pub const ScratchBox = struct {
+    allocator: std.mem.Allocator,
     scratch: searcher.Scratch,
     regex_scratch: regex_mod.RegexScratch,
 };
 
 pub const CancelBox = struct {
+    allocator: std.mem.Allocator,
     flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
@@ -511,15 +575,15 @@ pub const CLineFilterBridge = struct {
     pub fn invoke(raw_ctx: ?*anyopaque, z_cand: config_mod.LineFilterCandidate) bool {
         const self: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
         const c_cand = webgrep_line_filter_candidate_t{
-            .bytes_ptr = z_cand.bytes.ptr,
+            .bytes_ptr = if (z_cand.bytes.len > 0) z_cand.bytes.ptr else null,
             .bytes_len = z_cand.bytes.len,
-            .raw_bytes_ptr = z_cand.raw_bytes.ptr,
+            .raw_bytes_ptr = if (z_cand.raw_bytes.len > 0) z_cand.raw_bytes.ptr else null,
             .raw_bytes_len = z_cand.raw_bytes.len,
             .absolute_offset = z_cand.absolute_offset,
             .first_match = .{
                 .start = z_cand.first_match.start,
                 .end = z_cand.first_match.end,
-                .pattern_id = if (z_cand.first_match.pattern_id) |pid| @as(i32, @intCast(pid)) else -1,
+                .pattern_id = safePatternId(z_cand.first_match.pattern_id),
                 .u16_start = z_cand.first_match.u16_start,
                 .u16_end = z_cand.first_match.u16_end,
             },
@@ -554,47 +618,119 @@ pub const CArchiveFilterBridge = struct {
 };
 
 pub const ConfigGuard = struct {
+    allocator: std.mem.Allocator = default_c_alloc,
+    owned_replacement: ?[]u8 = null,
+    owned_charset: ?[]u8 = null,
+    contains_owned: [][]u8 = &.{},
     contains_slices: [][]const u8 = &.{},
+    excludes_owned: [][]u8 = &.{},
     excludes_slices: [][]const u8 = &.{},
-    contains_regex_vals: []regex_mod.Regex = &.{},
-    excludes_regex_vals: []regex_mod.Regex = &.{},
+    contains_regex_inline: [8]regex_mod.Regex = undefined,
+    contains_regex_inline_len: usize = 0,
+    contains_regex_heap: []regex_mod.Regex = &.{},
+    excludes_regex_inline: [8]regex_mod.Regex = undefined,
+    excludes_regex_inline_len: usize = 0,
+    excludes_regex_heap: []regex_mod.Regex = &.{},
+
+    fn containsRegexes(self: *const ConfigGuard) []const regex_mod.Regex {
+        if (self.contains_regex_heap.len > 0) return self.contains_regex_heap;
+        return self.contains_regex_inline[0..self.contains_regex_inline_len];
+    }
+
+    fn excludesRegexes(self: *const ConfigGuard) []const regex_mod.Regex {
+        if (self.excludes_regex_heap.len > 0) return self.excludes_regex_heap;
+        return self.excludes_regex_inline[0..self.excludes_regex_inline_len];
+    }
 
     pub fn deinit(self: *ConfigGuard) void {
-        if (self.contains_slices.len > 0) c_alloc.free(self.contains_slices);
-        if (self.excludes_slices.len > 0) c_alloc.free(self.excludes_slices);
-        if (self.contains_regex_vals.len > 0) c_alloc.free(self.contains_regex_vals);
-        if (self.excludes_regex_vals.len > 0) c_alloc.free(self.excludes_regex_vals);
+        const alloc = self.allocator;
+        if (self.owned_replacement) |r| {
+            if (r.len > 0) alloc.free(r);
+        }
+        if (self.owned_charset) |cs| {
+            if (cs.len > 0) alloc.free(cs);
+        }
+        for (self.contains_owned) |p| {
+            if (p.len > 0) alloc.free(p);
+        }
+        if (self.contains_owned.len > 0) alloc.free(self.contains_owned);
+        if (self.contains_slices.len > 0) alloc.free(self.contains_slices);
+        for (self.excludes_owned) |p| {
+            if (p.len > 0) alloc.free(p);
+        }
+        if (self.excludes_owned.len > 0) alloc.free(self.excludes_owned);
+        if (self.excludes_slices.len > 0) alloc.free(self.excludes_slices);
+        if (self.contains_regex_heap.len > 0) alloc.free(self.contains_regex_heap);
+        if (self.excludes_regex_heap.len > 0) alloc.free(self.excludes_regex_heap);
         self.* = .{};
     }
 };
 
-fn buildRegexFilterArray(ptr: ?[*]const ?*const webgrep_matcher_t, len: usize) error{ InvalidArg, OutOfMemory }![]regex_mod.Regex {
-    if (len == 0) return &.{};
+fn populateRegexFilters(
+    alloc: std.mem.Allocator,
+    ptr: ?[*]const ?*const webgrep_matcher_t,
+    len: usize,
+    inline_buf: *[8]regex_mod.Regex,
+    inline_len: *usize,
+    heap_out: *[]regex_mod.Regex,
+) error{ InvalidArg, OutOfMemory }!void {
+    if (len == 0) return;
     const items = ptr orelse return error.InvalidArg;
-    const out = try c_alloc.alloc(regex_mod.Regex, len);
-    errdefer c_alloc.free(out);
+    const dst: []regex_mod.Regex = if (len <= inline_buf.len) blk: {
+        break :blk inline_buf[0..len];
+    } else blk: {
+        const allocated = try alloc.alloc(regex_mod.Regex, len);
+        errdefer alloc.free(allocated);
+        break :blk allocated;
+    };
+    errdefer if (len > inline_buf.len) alloc.free(dst);
     for (0..len) |i| {
         const m_ptr = items[i] orelse return error.InvalidArg;
         const m_box: *const MatcherBox = @ptrCast(@alignCast(m_ptr));
         switch (m_box.payload) {
-            .regex => |re| out[i] = re,
+            .regex => |re| dst[i] = re,
             else => return error.InvalidArg,
         }
     }
-    return out;
+    if (len <= inline_buf.len) {
+        inline_len.* = len;
+    } else {
+        heap_out.* = dst;
+    }
 }
 
-fn buildPatternSliceArray(ptr: ?[*]const webgrep_pattern_t, len: usize) error{ InvalidArg, OutOfMemory }![][]const u8 {
-    if (len == 0) return &.{};
+fn buildOwnedPatternSlices(
+    alloc: std.mem.Allocator,
+    ptr: ?[*]const webgrep_pattern_t,
+    len: usize,
+    owned_out: *[][]u8,
+    slices_out: *[][]const u8,
+) error{ InvalidArg, OutOfMemory }!void {
+    if (len == 0) return;
     const items = ptr orelse return error.InvalidArg;
-    const out = try c_alloc.alloc([]const u8, len);
-    errdefer c_alloc.free(out);
+    for (0..len) |i| {
+        if (items[i].ptr == null and items[i].len > 0) return error.InvalidArg;
+    }
+    const owned = try alloc.alloc([]u8, len);
+    var filled: usize = 0;
+    errdefer {
+        for (owned[0..filled]) |p| {
+            if (p.len > 0) alloc.free(p);
+        }
+        alloc.free(owned);
+    }
+    const slices = try alloc.alloc([]const u8, len);
+    errdefer alloc.free(slices);
     for (0..len) |i| {
         const item = items[i];
-        if (item.ptr == null and item.len > 0) return error.InvalidArg;
-        out[i] = if (item.ptr) |p| p[0..item.len] else "";
+        const raw: []const u8 = if (item.ptr) |p| p[0..item.len] else "";
+        const copy: []u8 = if (raw.len > 0) try alloc.dupe(u8, raw) else &.{};
+        owned[i] = copy;
+        slices[i] = if (copy.len > 0) copy else "";
+        filled += 1;
     }
-    return out;
+    owned_out.* = owned;
+    slices_out.* = slices;
 }
 
 pub fn buildSearchConfig(
@@ -602,10 +738,20 @@ pub fn buildSearchConfig(
     filter_bridge: *CLineFilterBridge,
     guard: *ConfigGuard,
 ) error{ InvalidArg, OutOfMemory }!searcher.SearchConfig {
+    return buildSearchConfigWithAlloc(activeAllocator(), cfg, filter_bridge, guard);
+}
+
+pub fn buildSearchConfigWithAlloc(
+    alloc: std.mem.Allocator,
+    cfg: ?*const webgrep_config_t,
+    filter_bridge: *CLineFilterBridge,
+    guard: *ConfigGuard,
+) error{ InvalidArg, OutOfMemory }!searcher.SearchConfig {
+    guard.* = .{ .allocator = alloc };
     errdefer guard.deinit();
     var z_cfg: searcher.SearchConfig = .{
-        .allocator = c_alloc,
-        .decode_allocator = c_alloc,
+        .allocator = alloc,
+        .decode_allocator = alloc,
         .line_numbers = true,
     };
     const c = cfg orelse return z_cfg;
@@ -615,13 +761,23 @@ pub fn buildSearchConfig(
         z_cfg.scratch_pool = &s_box.scratch;
     }
     if (c.replacement_ptr) |rp| {
-        z_cfg.replacement = rp[0..c.replacement_len];
+        if (c.replacement_len > 0) {
+            const copy = try alloc.dupe(u8, rp[0..c.replacement_len]);
+            guard.owned_replacement = copy;
+            z_cfg.replacement = copy;
+        } else {
+            z_cfg.replacement = "";
+        }
     } else if (c.replacement_len > 0) {
         return error.InvalidArg;
     }
 
     if (c.charset_ptr) |cp| {
-        if (c.charset_len > 0) z_cfg.charset = cp[0..c.charset_len];
+        if (c.charset_len > 0) {
+            const copy = try alloc.dupe(u8, cp[0..c.charset_len]);
+            guard.owned_charset = copy;
+            z_cfg.charset = copy;
+        }
     } else if (c.charset_len > 0) {
         return error.InvalidArg;
     }
@@ -724,14 +880,28 @@ pub fn buildSearchConfig(
         z_cfg.line_filter_ctx = filter_bridge;
     }
 
-    guard.contains_slices = try buildPatternSliceArray(c.contains_ptr, c.contains_len);
+    try buildOwnedPatternSlices(alloc, c.contains_ptr, c.contains_len, &guard.contains_owned, &guard.contains_slices);
     z_cfg.contains = guard.contains_slices;
-    guard.excludes_slices = try buildPatternSliceArray(c.excludes_ptr, c.excludes_len);
+    try buildOwnedPatternSlices(alloc, c.excludes_ptr, c.excludes_len, &guard.excludes_owned, &guard.excludes_slices);
     z_cfg.excludes = guard.excludes_slices;
-    guard.contains_regex_vals = try buildRegexFilterArray(c.contains_regexes_ptr, c.contains_regexes_len);
-    z_cfg.contains_regexes = guard.contains_regex_vals;
-    guard.excludes_regex_vals = try buildRegexFilterArray(c.excludes_regexes_ptr, c.excludes_regexes_len);
-    z_cfg.excludes_regexes = guard.excludes_regex_vals;
+    try populateRegexFilters(
+        alloc,
+        c.contains_regexes_ptr,
+        c.contains_regexes_len,
+        &guard.contains_regex_inline,
+        &guard.contains_regex_inline_len,
+        &guard.contains_regex_heap,
+    );
+    z_cfg.contains_regexes = guard.containsRegexes();
+    try populateRegexFilters(
+        alloc,
+        c.excludes_regexes_ptr,
+        c.excludes_regexes_len,
+        &guard.excludes_regex_inline,
+        &guard.excludes_regex_inline_len,
+        &guard.excludes_regex_heap,
+    );
+    z_cfg.excludes_regexes = guard.excludesRegexes();
     z_cfg.filter_case_insensitive = c.filter_case_insensitive != 0;
     z_cfg.filter_smart_case = c.filter_smart_case != 0;
     if (c.cancel) |cap| {
@@ -799,9 +969,11 @@ pub fn buildTreeConfig(
 }
 
 pub const CLineEventSink = struct {
+    allocator: std.mem.Allocator = default_c_alloc,
     on_line: webgrep_line_cb,
     userdata: ?*anyopaque,
     stopped: bool = false,
+    oom: bool = false,
     binary_skipped: u64 = 0,
 
     pub fn event(self: *CLineEventSink, ev: sink_mod.Event) sink_mod.Flow {
@@ -821,23 +993,25 @@ pub const CLineEventSink = struct {
 
         var stack_spans: [64]webgrep_span_t = undefined;
         var heap_spans: ?[]webgrep_span_t = null;
-        defer if (heap_spans) |hs| c_alloc.free(hs);
+        defer if (heap_spans) |hs| self.allocator.free(hs);
 
         var c_spans: []webgrep_span_t = stack_spans[0..0];
         if (le.matches.len > 0) {
             if (le.matches.len <= stack_spans.len) {
                 c_spans = stack_spans[0..le.matches.len];
-            } else if (c_alloc.alloc(webgrep_span_t, le.matches.len)) |allocated| {
+            } else if (self.allocator.alloc(webgrep_span_t, le.matches.len)) |allocated| {
                 heap_spans = allocated;
                 c_spans = allocated;
             } else |_| {
-                c_spans = stack_spans[0..stack_spans.len];
+                self.oom = true;
+                self.stopped = true;
+                return .stop;
             }
             for (c_spans, le.matches[0..c_spans.len]) |*dst, src| {
                 dst.* = .{
                     .start = src.start,
                     .end = src.end,
-                    .pattern_id = if (src.pattern_id) |pid| @as(i32, @intCast(pid)) else -1,
+                    .pattern_id = safePatternId(src.pattern_id),
                     .u16_start = src.u16_start,
                     .u16_end = src.u16_end,
                 };
@@ -852,11 +1026,11 @@ pub const CLineEventSink = struct {
             .byte_offset = le.absolute_offset,
             .column = le.column orelse 0,
             .u16_column = le.u16_column orelse 0,
-            .text_ptr = text_slice.ptr,
+            .text_ptr = if (text_slice.len > 0) text_slice.ptr else null,
             .text_len = text_slice.len,
-            .bytes_ptr = le.bytes.ptr,
+            .bytes_ptr = if (le.bytes.len > 0) le.bytes.ptr else null,
             .bytes_len = le.bytes.len,
-            .replaced_ptr = if (le.replaced) |r| r.ptr else null,
+            .replaced_ptr = if (le.replaced) |r| (if (r.len > 0) r.ptr else null) else null,
             .replaced_len = if (le.replaced) |r| r.len else 0,
             .matches_ptr = if (c_spans.len > 0) c_spans.ptr else (&empty_spans)[0..0].ptr,
             .matches_len = c_spans.len,
@@ -927,21 +1101,23 @@ pub export fn webgrep_matcher_compile_literal(
 
     const find_opts = toFindOptions(opts) orelse return WEBGREP_ERR_INVALID_ARG;
     const pat: []const u8 = if (pattern_ptr) |p| p[0..pattern_len] else "";
+    const alloc = activeAllocator();
 
     var ok = false;
     const owned = if (pat.len > 0)
-        c_alloc.dupe(u8, pat) catch return WEBGREP_ERR_OUT_OF_MEMORY
+        alloc.dupe(u8, pat) catch return WEBGREP_ERR_OUT_OF_MEMORY
     else
         @as([]u8, &.{});
-    defer if (!ok and owned.len > 0) c_alloc.free(owned);
+    defer if (!ok and owned.len > 0) alloc.free(owned);
 
     const f = finder_mod.Finder.init(owned, find_opts) catch |err| return switch (err) {
         error.PatternHasNewline => WEBGREP_ERR_SYNTAX,
         error.PatternCountExceeded, error.PatternBytesExceeded => WEBGREP_ERR_TOO_LARGE,
     };
 
-    const box = c_alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
+    const box = alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
     box.* = .{
+        .allocator = alloc,
         .payload = .{
             .literal = .{
                 .owned_pattern = owned,
@@ -966,6 +1142,7 @@ pub export fn webgrep_matcher_compile_multi(
     if (patterns_ptr == null and patterns_len > 0) return WEBGREP_ERR_INVALID_ARG;
 
     const find_opts = toFindOptions(opts) orelse return WEBGREP_ERR_INVALID_ARG;
+    const alloc = activeAllocator();
 
     if (patterns_len > 0) {
         const c_pats = patterns_ptr.?[0..patterns_len];
@@ -976,29 +1153,29 @@ pub export fn webgrep_matcher_compile_multi(
 
     var ok = false;
     const owned_patterns = if (patterns_len > 0)
-        c_alloc.alloc([]u8, patterns_len) catch return WEBGREP_ERR_OUT_OF_MEMORY
+        alloc.alloc([]u8, patterns_len) catch return WEBGREP_ERR_OUT_OF_MEMORY
     else
         @as([][]u8, &.{});
     var initialized_count: usize = 0;
     defer if (!ok) {
         for (owned_patterns[0..initialized_count]) |p| {
-            if (p.len > 0) c_alloc.free(p);
+            if (p.len > 0) alloc.free(p);
         }
-        if (owned_patterns.len > 0) c_alloc.free(owned_patterns);
+        if (owned_patterns.len > 0) alloc.free(owned_patterns);
     };
 
     const pattern_slices = if (patterns_len > 0)
-        c_alloc.alloc([]const u8, patterns_len) catch return WEBGREP_ERR_OUT_OF_MEMORY
+        alloc.alloc([]const u8, patterns_len) catch return WEBGREP_ERR_OUT_OF_MEMORY
     else
         @as([][]const u8, &.{});
-    defer if (!ok and pattern_slices.len > 0) c_alloc.free(pattern_slices);
+    defer if (!ok and pattern_slices.len > 0) alloc.free(pattern_slices);
 
     if (patterns_len > 0) {
         const c_pats = patterns_ptr.?[0..patterns_len];
         for (c_pats, 0..) |cp, i| {
             const raw: []const u8 = if (cp.ptr) |p| p[0..cp.len] else "";
             const duped = if (raw.len > 0)
-                c_alloc.dupe(u8, raw) catch return WEBGREP_ERR_OUT_OF_MEMORY
+                alloc.dupe(u8, raw) catch return WEBGREP_ERR_OUT_OF_MEMORY
             else
                 @as([]u8, &.{});
             owned_patterns[i] = duped;
@@ -1007,15 +1184,16 @@ pub export fn webgrep_matcher_compile_multi(
         }
     }
 
-    var m = multi_mod.Multi.init(c_alloc, pattern_slices, find_opts) catch |err| return switch (err) {
+    var m = multi_mod.Multi.init(alloc, pattern_slices, find_opts) catch |err| return switch (err) {
         error.OutOfMemory => WEBGREP_ERR_OUT_OF_MEMORY,
         error.PatternHasNewline => WEBGREP_ERR_SYNTAX,
         error.PatternCountExceeded, error.PatternBytesExceeded => WEBGREP_ERR_TOO_LARGE,
     };
     defer if (!ok) m.deinit();
 
-    const box = c_alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
+    const box = alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
     box.* = .{
+        .allocator = alloc,
         .payload = .{
             .multi = .{
                 .owned_patterns = owned_patterns,
@@ -1044,17 +1222,19 @@ pub export fn webgrep_matcher_compile_regex(
 
     const re_opts = toRegexOptions(opts) orelse return WEBGREP_ERR_INVALID_ARG;
     const pat: []const u8 = if (pattern_ptr) |p| p[0..pattern_len] else "";
+    const alloc = activeAllocator();
 
     var ok = false;
     var z_diag: regex_mod.CompileDiagnostic = .{};
-    var re = regex_mod.Regex.initDiagnostic(c_alloc, pat, re_opts, &z_diag) catch |err| {
+    var re = regex_mod.Regex.initDiagnostic(alloc, pat, re_opts, &z_diag) catch |err| {
         fillCDiag(out_diag, z_diag);
         return mapRegexError(err);
     };
     defer if (!ok) re.deinit();
 
-    const box = c_alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
+    const box = alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
     box.* = .{
+        .allocator = alloc,
         .payload = .{ .regex = re },
     };
     box.bindAnyMatcher();
@@ -1076,9 +1256,10 @@ pub export fn webgrep_matcher_compile_regex_set(
     if (patterns_ptr == null and patterns_len > 0) return WEBGREP_ERR_INVALID_ARG;
 
     const re_opts = toRegexOptions(opts) orelse return WEBGREP_ERR_INVALID_ARG;
+    const alloc = activeAllocator();
 
-    const slices = c_alloc.alloc([]const u8, patterns_len) catch return WEBGREP_ERR_OUT_OF_MEMORY;
-    defer c_alloc.free(slices);
+    const slices = alloc.alloc([]const u8, patterns_len) catch return WEBGREP_ERR_OUT_OF_MEMORY;
+    defer alloc.free(slices);
 
     if (patterns_len > 0) {
         const c_pats = patterns_ptr.?[0..patterns_len];
@@ -1090,14 +1271,15 @@ pub export fn webgrep_matcher_compile_regex_set(
 
     var ok = false;
     var z_diag: regex_mod.CompileDiagnostic = .{};
-    var rs = regex_mod.RegexSet.initDiagnostic(c_alloc, slices, re_opts, &z_diag) catch |err| {
+    var rs = regex_mod.RegexSet.initDiagnostic(alloc, slices, re_opts, &z_diag) catch |err| {
         fillCDiag(out_diag, z_diag);
         return mapRegexError(err);
     };
     defer if (!ok) rs.deinit();
 
-    const box = c_alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
+    const box = alloc.create(MatcherBox) catch return WEBGREP_ERR_OUT_OF_MEMORY;
     box.* = .{
+        .allocator = alloc,
         .payload = .{ .regex_set = rs },
     };
     box.bindAnyMatcher();
@@ -1109,15 +1291,18 @@ pub export fn webgrep_matcher_compile_regex_set(
 pub export fn webgrep_matcher_free(matcher: ?*webgrep_matcher_t) callconv(.c) void {
     const ptr = matcher orelse return;
     const box: *MatcherBox = @ptrCast(@alignCast(ptr));
+    const alloc = box.allocator;
     box.deinit();
-    c_alloc.destroy(box);
+    alloc.destroy(box);
 }
 
 pub export fn webgrep_scratch_new() callconv(.c) ?*webgrep_scratch_t {
-    const box = c_alloc.create(ScratchBox) catch return null;
+    const alloc = activeAllocator();
+    const box = alloc.create(ScratchBox) catch return null;
     box.* = .{
-        .scratch = searcher.Scratch.init(c_alloc),
-        .regex_scratch = regex_mod.RegexScratch.init(c_alloc),
+        .allocator = alloc,
+        .scratch = searcher.Scratch.init(alloc),
+        .regex_scratch = regex_mod.RegexScratch.init(alloc),
     };
     return @ptrCast(box);
 }
@@ -1125,9 +1310,10 @@ pub export fn webgrep_scratch_new() callconv(.c) ?*webgrep_scratch_t {
 pub export fn webgrep_scratch_free(scratch: ?*webgrep_scratch_t) callconv(.c) void {
     const ptr = scratch orelse return;
     const box: *ScratchBox = @ptrCast(@alignCast(ptr));
+    const alloc = box.allocator;
     box.scratch.deinit();
     box.regex_scratch.deinit();
-    c_alloc.destroy(box);
+    alloc.destroy(box);
 }
 
 pub export fn webgrep_find(
@@ -1200,10 +1386,11 @@ pub export fn webgrep_search_slice(
     const m_ptr = matcher orelse return WEBGREP_ERR_INVALID_ARG;
     if (data_ptr == null and data_len > 0) return WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = activeAllocator();
     var filter_bridge: CLineFilterBridge = undefined;
     var cfg_guard: ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const z_cfg = buildSearchConfig(cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const z_cfg = buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -1211,6 +1398,7 @@ pub export fn webgrep_search_slice(
     const box: *const MatcherBox = @ptrCast(@alignCast(m_ptr));
 
     var sink = CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = userdata,
     };
@@ -1232,6 +1420,7 @@ pub export fn webgrep_search_slice(
     };
 
     populateCSummary(out_summary, res, sink.stopped);
+    if (sink.oom) return WEBGREP_ERR_OUT_OF_MEMORY;
     if (res.soft_error != null) return WEBGREP_ERR_IO;
     if (res.limit_hit == .decompressed_bytes) return WEBGREP_ERR_BUDGET_EXCEEDED;
     return WEBGREP_OK;
@@ -1250,10 +1439,11 @@ pub export fn webgrep_search_reader(
     const m_ptr = matcher orelse return WEBGREP_ERR_INVALID_ARG;
     const r_cb = read_cb orelse return WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = activeAllocator();
     var filter_bridge: CLineFilterBridge = undefined;
     var cfg_guard: ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const raw_cfg = buildSearchConfig(cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const raw_cfg = buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -1261,6 +1451,7 @@ pub export fn webgrep_search_reader(
     const box: *const MatcherBox = @ptrCast(@alignCast(m_ptr));
 
     var sink = CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = line_userdata,
     };
@@ -1296,7 +1487,7 @@ pub export fn webgrep_search_reader(
     state_mod.resetStats(&box.any_matcher);
     const res = pipeline_mod.drive(
         pull_mod.EventBridge(CLineEventSink),
-        c_alloc,
+        alloc,
         &bridge,
         &box.any_matcher,
         z_cfg,
@@ -1315,6 +1506,7 @@ pub export fn webgrep_search_reader(
 
     pull_mod.emitSummary(CLineEventSink, &sink, "", z_cfg, res);
     populateCSummary(out_summary, res, sink.stopped);
+    if (sink.oom) return WEBGREP_ERR_OUT_OF_MEMORY;
     if (rctx.failed or res.soft_error != null) return WEBGREP_ERR_IO;
     if (res.limit_hit == .decompressed_bytes) return WEBGREP_ERR_BUDGET_EXCEEDED;
     return WEBGREP_OK;
@@ -1333,11 +1525,12 @@ pub export fn webgrep_search_archive_slice(
     const m_ptr = matcher orelse return WEBGREP_ERR_INVALID_ARG;
     if (archive_ptr == null and archive_len > 0) return WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = activeAllocator();
     const c_tcfg = if (tree_cfg) |tc| tc.* else webgrep_tree_config_default();
     var filter_bridge: CLineFilterBridge = undefined;
     var cfg_guard: ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const z_search_cfg = buildSearchConfig(&c_tcfg.search, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const z_search_cfg = buildSearchConfigWithAlloc(alloc, &c_tcfg.search, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -1348,7 +1541,7 @@ pub export fn webgrep_search_archive_slice(
     const archive_bytes: []const u8 = if (archive_ptr) |p| p[0..archive_len] else "";
     const box: *const MatcherBox = @ptrCast(@alignCast(m_ptr));
 
-    var tree = archive_mod.ArchiveTree.initFromSlice(c_alloc, archive_bytes, z_tcfg.archive) catch |err| return switch (err) {
+    var tree = archive_mod.ArchiveTree.initFromSlice(alloc, archive_bytes, z_tcfg.archive) catch |err| return switch (err) {
         error.OutOfMemory => WEBGREP_ERR_OUT_OF_MEMORY,
         error.ArchiveLimit => WEBGREP_ERR_ARCHIVE_LIMIT,
         error.PathTraversal => WEBGREP_ERR_PATH_TRAVERSAL,
@@ -1358,13 +1551,14 @@ pub export fn webgrep_search_archive_slice(
     defer tree.deinit();
 
     var sink = CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = userdata,
     };
 
     const sum = tree_mod.searchTree(
         CLineEventSink,
-        c_alloc,
+        alloc,
         std.Io.failing,
         &sink,
         tree.source(),
@@ -1396,6 +1590,7 @@ pub export fn webgrep_search_archive_slice(
             .stopped = if (sink.stopped) 1 else 0,
         };
     }
+    if (sink.oom) return WEBGREP_ERR_OUT_OF_MEMORY;
     return WEBGREP_OK;
 }
 
@@ -1447,10 +1642,11 @@ pub export fn webgrep_search_reverse_slice(
     const m_ptr = matcher orelse return WEBGREP_ERR_INVALID_ARG;
     if (data_ptr == null and data_len > 0) return WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = activeAllocator();
     var filter_bridge: CLineFilterBridge = undefined;
     var cfg_guard: ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const z_cfg = buildSearchConfig(cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const z_cfg = buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -1458,6 +1654,7 @@ pub export fn webgrep_search_reverse_slice(
     const box: *const MatcherBox = @ptrCast(@alignCast(m_ptr));
 
     var sink = CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = userdata,
     };
@@ -1479,6 +1676,7 @@ pub export fn webgrep_search_reverse_slice(
     };
 
     populateCSummary(out_summary, res, sink.stopped);
+    if (sink.oom) return WEBGREP_ERR_OUT_OF_MEMORY;
     if (res.soft_error != null) return WEBGREP_ERR_IO;
     if (res.limit_hit == .decompressed_bytes) return WEBGREP_ERR_BUDGET_EXCEEDED;
     return WEBGREP_OK;
@@ -2001,4 +2199,120 @@ test "c_api: custom allocator hook, OOM injection, distinct archive errors, and 
     var bsum: webgrep_summary_t = .{};
     try std.testing.expectEqual(WEBGREP_ERR_BUDGET_EXCEEDED, webgrep_search_slice(m, &bomb_gz, bomb_gz.len, &byte_cfg, null, null, &bsum));
     try std.testing.expectEqual(@as(c_int, 4), bsum.limit_hit);
+}
+
+test "c_api: snapshotted allocator survives webgrep_set_allocator switch, misaligned allocator rejected, empty-line null ptrs, and >64 spans OOM" {
+    const TrackAlloc = struct {
+        allocs: usize = 0,
+        frees: usize = 0,
+        live_bytes: usize = 0,
+        fail_after: ?usize = null,
+        misalign: bool = false,
+
+        fn cAlloc(raw_ctx: ?*anyopaque, size: usize, alignment: usize) callconv(.c) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.fail_after) |lim| {
+                if (self.allocs >= lim) return null;
+            }
+            if (self.misalign and alignment >= 2) {
+                const backing = std.testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(64), size + 64) catch return null;
+                const unaligned_ptr = backing.ptr + 1;
+                self.allocs += 1;
+                self.live_bytes += size;
+                return @ptrCast(unaligned_ptr);
+            }
+            const log2: u6 = @intCast(@ctz(@max(alignment, 1)));
+            const ptr = std.testing.allocator.rawAlloc(size, @enumFromInt(log2), @returnAddress()) orelse return null;
+            self.allocs += 1;
+            self.live_bytes += size;
+            return @ptrCast(ptr);
+        }
+
+        fn cFree(raw_ctx: ?*anyopaque, raw_ptr: ?*anyopaque, size: usize, alignment: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            const ptr: [*]u8 = @ptrCast(raw_ptr orelse return);
+            if (self.misalign and alignment >= 2) {
+                const orig: [*]align(64) u8 = @alignCast(ptr - 1);
+                std.testing.allocator.free(orig[0 .. size + 64]);
+                self.frees += 1;
+                self.live_bytes -= size;
+                return;
+            }
+            const log2: u6 = @intCast(@ctz(@max(alignment, 1)));
+            std.testing.allocator.rawFree(ptr[0..size], @enumFromInt(log2), @returnAddress());
+            self.frees += 1;
+            self.live_bytes -= size;
+        }
+    };
+
+    // 1. Handle created under custom allocator frees with custom allocator even after webgrep_set_allocator(null)
+    var tr = TrackAlloc{};
+    const custom = webgrep_allocator_t{ .alloc = TrackAlloc.cAlloc, .free = TrackAlloc.cFree, .ctx = &tr };
+    webgrep_set_allocator(&custom);
+    var m: ?*webgrep_matcher_t = null;
+    try std.testing.expectEqual(WEBGREP_OK, webgrep_matcher_compile_regex("a+", 2, null, null, &m));
+    const s = webgrep_scratch_new() orelse return error.OutOfMemory;
+    webgrep_set_allocator(null); // switch back to default while handles are still live!
+    webgrep_scratch_free(s);
+    webgrep_matcher_free(m);
+    try std.testing.expect(tr.allocs > 0);
+    try std.testing.expectEqual(tr.allocs, tr.frees);
+    try std.testing.expectEqual(@as(usize, 0), tr.live_bytes);
+
+    // 2. Misaligned pointer returned by custom allocator is rejected safely without UB or leaks
+    var bad_tr = TrackAlloc{ .misalign = true };
+    const bad_custom = webgrep_allocator_t{ .alloc = TrackAlloc.cAlloc, .free = TrackAlloc.cFree, .ctx = &bad_tr };
+    webgrep_set_allocator(&bad_custom);
+    defer webgrep_set_allocator(null);
+    var bad_m: ?*webgrep_matcher_t = null;
+    try std.testing.expectEqual(WEBGREP_ERR_OUT_OF_MEMORY, webgrep_matcher_compile_literal("x", 1, null, &bad_m));
+    try std.testing.expect(bad_m == null);
+    try std.testing.expectEqual(@as(usize, 0), bad_tr.live_bytes);
+    webgrep_set_allocator(null);
+
+    // 3. Empty matched line passes null bytes_ptr and text_ptr
+    {
+        var em: ?*webgrep_matcher_t = null;
+        try std.testing.expectEqual(WEBGREP_OK, webgrep_matcher_compile_regex("^$", 2, null, null, &em));
+        defer webgrep_matcher_free(em);
+        const NullCheck = struct {
+            saw: usize = 0,
+            bytes_null: bool = false,
+            text_null: bool = false,
+            fn onLine(ev: *const webgrep_line_event_t, userdata: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(userdata.?));
+                self.saw += 1;
+                self.bytes_null = (ev.bytes_ptr == null and ev.bytes_len == 0);
+                self.text_null = (ev.text_ptr == null and ev.text_len == 0);
+                return 0;
+            }
+        };
+        var nc = NullCheck{};
+        const doc = "\n";
+        try std.testing.expectEqual(WEBGREP_OK, webgrep_search_slice(em, doc.ptr, doc.len, null, NullCheck.onLine, &nc, null));
+        try std.testing.expectEqual(@as(usize, 1), nc.saw);
+        try std.testing.expect(nc.bytes_null);
+        try std.testing.expect(nc.text_null);
+    }
+
+    // 4. OOM when allocating >64 spans returns WEBGREP_ERR_OUT_OF_MEMORY instead of silently truncating
+    {
+        var am: ?*webgrep_matcher_t = null;
+        try std.testing.expectEqual(WEBGREP_OK, webgrep_matcher_compile_literal("a", 1, null, &am));
+        defer webgrep_matcher_free(am);
+        var many_a: [81]u8 = @splat('a');
+        many_a[80] = '\n';
+        const NoopCb = struct {
+            fn onLine(_: *const webgrep_line_event_t, _: ?*anyopaque) callconv(.c) c_int {
+                return 0;
+            }
+        };
+        var oom_tr = TrackAlloc{ .fail_after = 0 };
+        const oom_custom = webgrep_allocator_t{ .alloc = TrackAlloc.cAlloc, .free = TrackAlloc.cFree, .ctx = &oom_tr };
+        webgrep_set_allocator(&oom_custom);
+        defer webgrep_set_allocator(null);
+        const rc = webgrep_search_slice(am, &many_a, many_a.len, null, NoopCb.onLine, null, null);
+        try std.testing.expectEqual(WEBGREP_ERR_OUT_OF_MEMORY, rc);
+        try std.testing.expectEqual(@as(usize, 0), oom_tr.live_bytes);
+    }
 }

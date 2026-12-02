@@ -21,8 +21,6 @@ const tree_mod = @import("search/tree.zig");
 const bloom_mod = @import("finder/bloom.zig");
 const seekable_mod = @import("codec/seekable.zig");
 
-const c_alloc = api.c_alloc;
-
 // ============================================================================
 // Additional Opaque Handles & Extern Structs
 // ============================================================================
@@ -154,6 +152,7 @@ const CStreamIoReader = struct {
 };
 
 const PullBox = struct {
+    allocator: std.mem.Allocator,
     filter_bridge: api.CLineFilterBridge = undefined,
     cfg_guard: api.ConfigGuard = .{},
     c_reader: CStreamIoReader = undefined,
@@ -169,26 +168,30 @@ const PullBox = struct {
     eof_reached: bool = false,
 
     fn deinitAndFree(self: *PullBox) void {
+        const alloc = self.allocator;
         switch (self.kind) {
             .slice => |*sp| sp.deinit(),
             .reader => |*rp| rp.deinit(),
         }
-        self.cur_spans.deinit(c_alloc);
-        self.cur_text.deinit(c_alloc);
+        self.cur_spans.deinit(alloc);
+        self.cur_text.deinit(alloc);
         self.cfg_guard.deinit();
-        c_alloc.destroy(self);
+        alloc.destroy(self);
     }
 };
 
 const BloomBox = struct {
+    allocator: std.mem.Allocator,
     bloom: bloom_mod.NgramBloom,
 };
 
 const ZstdSeekTableBox = struct {
+    allocator: std.mem.Allocator,
     table: seekable_mod.ZstdSeekTable,
 };
 
 const GzipIndexBox = struct {
+    allocator: std.mem.Allocator,
     index: seekable_mod.GzipIndex,
 };
 
@@ -222,8 +225,9 @@ fn finishSearchResult(
 // ============================================================================
 
 pub export fn webgrep_cancel_new() callconv(.c) ?*api.webgrep_cancel_t {
-    const box = c_alloc.create(api.CancelBox) catch return null;
-    box.* = .{};
+    const alloc = api.activeAllocator();
+    const box = alloc.create(api.CancelBox) catch return null;
+    box.* = .{ .allocator = alloc };
     return @ptrCast(box);
 }
 
@@ -242,7 +246,8 @@ pub export fn webgrep_cancel_reset(cancel: ?*api.webgrep_cancel_t) callconv(.c) 
 pub export fn webgrep_cancel_free(cancel: ?*api.webgrep_cancel_t) callconv(.c) void {
     const ptr = cancel orelse return;
     const box: *api.CancelBox = @ptrCast(@alignCast(ptr));
-    c_alloc.destroy(box);
+    const alloc = box.allocator;
+    alloc.destroy(box);
 }
 
 // ============================================================================
@@ -343,10 +348,11 @@ pub export fn webgrep_search_range(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     const r_cb = read_at_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     var filter_bridge: api.CLineFilterBridge = undefined;
     var cfg_guard: api.ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const z_cfg = api.buildSearchConfig(cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const z_cfg = api.buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -358,13 +364,14 @@ pub export fn webgrep_search_range(
     };
     const box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
     var sink = api.CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = line_userdata,
     };
 
     const res = searcher.searchSourceRange(
         api.CLineEventSink,
-        c_alloc,
+        alloc,
         &sink,
         adapter.randomAccess(),
         .{
@@ -376,6 +383,10 @@ pub export fn webgrep_search_range(
         z_cfg,
     ) catch |err| return mapReadSearchError(err, adapter.failed);
 
+    if (sink.oom) {
+        api.populateCSummary(out_summary, res, sink.stopped);
+        return api.WEBGREP_ERR_OUT_OF_MEMORY;
+    }
     return finishSearchResult(out_summary, res, sink.stopped, adapter.failed);
 }
 
@@ -394,10 +405,11 @@ pub export fn webgrep_search_reverse_at(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     const r_cb = read_at_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     var filter_bridge: api.CLineFilterBridge = undefined;
     var cfg_guard: api.ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const z_cfg = api.buildSearchConfig(cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const z_cfg = api.buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -409,13 +421,14 @@ pub export fn webgrep_search_reverse_at(
     };
     const box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
     var sink = api.CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = line_userdata,
     };
 
     const res = searcher.searchSourceReverseAt(
         api.CLineEventSink,
-        c_alloc,
+        alloc,
         &sink,
         adapter.randomAccess(),
         "",
@@ -423,6 +436,10 @@ pub export fn webgrep_search_reverse_at(
         z_cfg,
     ) catch |err| return mapReadSearchError(err, adapter.failed);
 
+    if (sink.oom) {
+        api.populateCSummary(out_summary, res, sink.stopped);
+        return api.WEBGREP_ERR_OUT_OF_MEMORY;
+    }
     return finishSearchResult(out_summary, res, sink.stopped, adapter.failed);
 }
 
@@ -490,22 +507,23 @@ pub export fn webgrep_pull_open_slice(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     if (data_ptr == null and data_len > 0) return api.WEBGREP_ERR_INVALID_ARG;
 
-    const box = c_alloc.create(PullBox) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
-    box.* = .{};
+    const alloc = api.activeAllocator();
+    const box = alloc.create(PullBox) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
+    box.* = .{ .allocator = alloc };
     var keep = false;
     defer if (!keep) {
         box.cfg_guard.deinit();
-        c_alloc.destroy(box);
+        alloc.destroy(box);
     };
 
-    const z_cfg = api.buildSearchConfig(cfg, &box.filter_bridge, &box.cfg_guard) catch |err| return switch (err) {
+    const z_cfg = api.buildSearchConfigWithAlloc(alloc, cfg, &box.filter_bridge, &box.cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
     };
 
     const hay: []const u8 = if (data_ptr) |p| p[0..data_len] else "";
     const m_box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
-    box.kind = .{ .slice = pull_mod.openSourcePull(c_alloc, &m_box.any_matcher, "", hay, z_cfg) };
+    box.kind = .{ .slice = pull_mod.openSourcePull(alloc, &m_box.any_matcher, "", hay, z_cfg) };
     keep = true;
     out.* = @ptrCast(box);
     return api.WEBGREP_OK;
@@ -523,29 +541,34 @@ pub export fn webgrep_pull_open_reader(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     const r_cb = read_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
-    const box = c_alloc.create(PullBox) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
-    box.* = .{};
+    const alloc = api.activeAllocator();
+    const box = alloc.create(PullBox) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
+    box.* = .{ .allocator = alloc };
     var keep = false;
     defer if (!keep) {
         box.cfg_guard.deinit();
-        c_alloc.destroy(box);
+        alloc.destroy(box);
     };
 
     box.c_reader.initInPlace(r_cb, read_userdata);
-    const z_cfg = api.buildSearchConfig(cfg, &box.filter_bridge, &box.cfg_guard) catch |err| return switch (err) {
+    const z_cfg = api.buildSearchConfigWithAlloc(alloc, cfg, &box.filter_bridge, &box.cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
     };
 
     const m_box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
-    const pull = pull_mod.openReaderPull(c_alloc, &m_box.any_matcher, "", &box.c_reader.reader, z_cfg) catch |err| {
+    const pull = pull_mod.openReaderPull(alloc, &m_box.any_matcher, "", &box.c_reader.reader, z_cfg) catch |err| {
         return mapReadSearchError(err, box.c_reader.failed);
     };
     box.kind = .{ .reader = pull };
     box.kind.reader.state.offset_map = &box.kind.reader.offset_map;
     box.kind.reader.state.decompress_map = &box.kind.reader.decompress_map;
     box.kind.reader.decoder.offset_map = &box.kind.reader.offset_map;
-    box.kind.reader.decompressor.decompress_map = &box.kind.reader.decompress_map;
+    if (comptime @typeInfo(@TypeOf(box.kind.reader.decompressor)) == .optional) {
+        if (box.kind.reader.decompressor) |d| d.decompress_map = &box.kind.reader.decompress_map;
+    } else {
+        box.kind.reader.decompressor.decompress_map = &box.kind.reader.decompress_map;
+    }
 
     keep = true;
     out.* = @ptrCast(box);
@@ -562,6 +585,7 @@ pub export fn webgrep_pull_next(
     out_ev.* = .{};
 
     const box: *PullBox = @ptrCast(@alignCast(p_ptr));
+    const alloc = box.allocator;
     if (box.eof_reached) {
         if (out_summary) |s| s.* = box.summary;
         return 0;
@@ -587,12 +611,12 @@ pub export fn webgrep_pull_next(
             .match, .context => {
                 box.cur_spans.clearRetainingCapacity();
                 if (ev.spans.len > 0) {
-                    box.cur_spans.ensureTotalCapacity(c_alloc, ev.spans.len) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
+                    box.cur_spans.ensureTotalCapacity(alloc, ev.spans.len) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
                     for (ev.spans) |src| {
                         box.cur_spans.appendAssumeCapacity(.{
                             .start = src.start,
                             .end = src.end,
-                            .pattern_id = if (src.pattern_id) |pid| @as(i32, @intCast(pid)) else -1,
+                            .pattern_id = api.safePatternId(src.pattern_id),
                             .u16_start = src.u16_start,
                             .u16_end = src.u16_end,
                         });
@@ -603,7 +627,7 @@ pub export fn webgrep_pull_next(
                 else blk: {
                     const need = encoding_mod.lossyLen(ev.bytes);
                     box.cur_text.clearRetainingCapacity();
-                    box.cur_text.resize(c_alloc, need) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
+                    box.cur_text.resize(alloc, need) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
                     const written = encoding_mod.writeLossy(ev.bytes, box.cur_text.items);
                     break :blk box.cur_text.items[0..written];
                 };
@@ -614,11 +638,11 @@ pub export fn webgrep_pull_next(
                     .byte_offset = ev.absolute_offset,
                     .column = ev.column orelse 0,
                     .u16_column = ev.u16_column orelse 0,
-                    .text_ptr = text_slice.ptr,
+                    .text_ptr = if (text_slice.len > 0) text_slice.ptr else null,
                     .text_len = text_slice.len,
-                    .bytes_ptr = ev.bytes.ptr,
+                    .bytes_ptr = if (ev.bytes.len > 0) ev.bytes.ptr else null,
                     .bytes_len = ev.bytes.len,
-                    .replaced_ptr = if (ev.replaced) |r| r.ptr else null,
+                    .replaced_ptr = if (ev.replaced) |r| (if (r.len > 0) r.ptr else null) else null,
                     .replaced_len = if (ev.replaced) |r| r.len else 0,
                     .matches_ptr = if (box.cur_spans.items.len > 0) box.cur_spans.items.ptr else (&api.empty_spans)[0..0].ptr,
                     .matches_len = box.cur_spans.items.len,
@@ -675,11 +699,12 @@ pub export fn webgrep_search_archive_reader(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     const r_cb = read_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const c_tcfg = if (tree_cfg) |tc| tc.* else api.webgrep_tree_config_default();
     var filter_bridge: api.CLineFilterBridge = undefined;
     var cfg_guard: api.ConfigGuard = .{};
     defer cfg_guard.deinit();
-    const z_search_cfg = api.buildSearchConfig(&c_tcfg.search, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
+    const z_search_cfg = api.buildSearchConfigWithAlloc(alloc, &c_tcfg.search, &filter_bridge, &cfg_guard) catch |err| return switch (err) {
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
     };
@@ -709,18 +734,20 @@ pub export fn webgrep_search_archive_reader(
 
     const is_zip = z_tcfg.archive.format == .zip or (z_tcfg.archive.format == .auto and prefix_len >= 4 and
         (std.mem.eql(u8, prefix_buf[0..4], "PK\x03\x04") or
-            std.mem.eql(u8, prefix_buf[0..4], "PK\x05\x06")));
+            std.mem.eql(u8, prefix_buf[0..4], "PK\x05\x06") or
+            std.mem.eql(u8, prefix_buf[0..4], "PK\x07\x08")));
 
     const box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
     var sink = api.CLineEventSink{
+        .allocator = alloc,
         .on_line = on_line,
         .userdata = line_userdata,
     };
 
     const sum = (if (is_zip)
-        tree_mod.searchArchive(api.CLineEventSink, c_alloc, std.Io.failing, &sink, stream_reader, &box.any_matcher, z_tcfg)
+        tree_mod.searchArchive(api.CLineEventSink, alloc, std.Io.failing, &sink, stream_reader, &box.any_matcher, z_tcfg)
     else
-        tree_mod.searchTarStream(api.CLineEventSink, c_alloc, std.Io.failing, &sink, stream_reader, &box.any_matcher, z_tcfg)) catch |err| {
+        tree_mod.searchTarStream(api.CLineEventSink, alloc, std.Io.failing, &sink, stream_reader, &box.any_matcher, z_tcfg)) catch |err| {
         if (c_reader.failed) return api.WEBGREP_ERR_IO;
         return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
@@ -751,6 +778,7 @@ pub export fn webgrep_search_archive_reader(
             .stopped = if (sink.stopped) 1 else 0,
         };
     }
+    if (sink.oom) return api.WEBGREP_ERR_OUT_OF_MEMORY;
     return api.WEBGREP_OK;
 }
 
@@ -775,15 +803,16 @@ pub export fn webgrep_bloom_new(
         .ngram_len = c_cfg.ngram_len,
         .ascii_lower = c_cfg.ascii_lower != 0,
     };
-    var bloom = bloom_mod.NgramBloom.init(c_alloc, z_cfg) catch |err| return switch (err) {
+    const alloc = api.activeAllocator();
+    var bloom = bloom_mod.NgramBloom.init(alloc, z_cfg) catch |err| return switch (err) {
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
         else => api.WEBGREP_ERR_INVALID_ARG,
     };
-    const box = c_alloc.create(BloomBox) catch {
+    const box = alloc.create(BloomBox) catch {
         bloom.deinit();
         return api.WEBGREP_ERR_OUT_OF_MEMORY;
     };
-    box.* = .{ .bloom = bloom };
+    box.* = .{ .allocator = alloc, .bloom = bloom };
     out.* = @ptrCast(box);
     return api.WEBGREP_OK;
 }
@@ -791,8 +820,9 @@ pub export fn webgrep_bloom_new(
 pub export fn webgrep_bloom_free(bloom: ?*webgrep_bloom_t) callconv(.c) void {
     const ptr = bloom orelse return;
     const box: *BloomBox = @ptrCast(@alignCast(ptr));
+    const alloc = box.allocator;
     box.bloom.deinit();
-    c_alloc.destroy(box);
+    alloc.destroy(box);
 }
 
 pub export fn webgrep_bloom_add(
@@ -848,9 +878,10 @@ pub export fn webgrep_bloom_serialize(
     const b_ptr = bloom orelse return api.WEBGREP_ERR_INVALID_ARG;
     if (out_buf == null and out_cap > 0) return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const b_box: *const BloomBox = @ptrCast(@alignCast(b_ptr));
-    const encoded = b_box.bloom.serializeAlloc(c_alloc) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
-    defer c_alloc.free(encoded);
+    const encoded = b_box.bloom.serializeAlloc(alloc) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
+    defer alloc.free(encoded);
 
     out_l.* = encoded.len;
     const dst_ptr = out_buf orelse return api.WEBGREP_OK;
@@ -869,15 +900,16 @@ pub export fn webgrep_bloom_deserialize(
     if (data_ptr == null and data_len > 0) return api.WEBGREP_ERR_INVALID_ARG;
     const data: []const u8 = if (data_ptr) |p| p[0..data_len] else "";
 
-    var bloom = bloom_mod.NgramBloom.deserialize(c_alloc, data) catch |err| return switch (err) {
+    const alloc = api.activeAllocator();
+    var bloom = bloom_mod.NgramBloom.deserialize(alloc, data) catch |err| return switch (err) {
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
         else => api.WEBGREP_ERR_INVALID_ARG,
     };
-    const box = c_alloc.create(BloomBox) catch {
+    const box = alloc.create(BloomBox) catch {
         bloom.deinit();
         return api.WEBGREP_ERR_OUT_OF_MEMORY;
     };
-    box.* = .{ .bloom = bloom };
+    box.* = .{ .allocator = alloc, .bloom = bloom };
     out.* = @ptrCast(box);
     return api.WEBGREP_OK;
 }
@@ -896,23 +928,24 @@ pub export fn webgrep_zstd_seek_table_parse(
     out.* = null;
     const r_cb = read_at_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     var adapter = CRandomAccessAdapter{
         .cb = r_cb,
         .userdata = read_userdata,
         .size = total_size,
     };
-    var table = seekable_mod.ZstdSeekTable.parseFromRandomAccess(c_alloc, adapter.randomAccess()) catch |err| {
+    var table = seekable_mod.ZstdSeekTable.parseFromRandomAccess(alloc, adapter.randomAccess()) catch |err| {
         if (adapter.failed) return api.WEBGREP_ERR_IO;
         return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
             else => api.WEBGREP_ERR_CORRUPT_ARCHIVE,
         };
     };
-    const box = c_alloc.create(ZstdSeekTableBox) catch {
-        table.deinit(c_alloc);
+    const box = alloc.create(ZstdSeekTableBox) catch {
+        table.deinit(alloc);
         return api.WEBGREP_ERR_OUT_OF_MEMORY;
     };
-    box.* = .{ .table = table };
+    box.* = .{ .allocator = alloc, .table = table };
     out.* = @ptrCast(box);
     return api.WEBGREP_OK;
 }
@@ -920,8 +953,9 @@ pub export fn webgrep_zstd_seek_table_parse(
 pub export fn webgrep_zstd_seek_table_free(table: ?*webgrep_zstd_seek_table_t) callconv(.c) void {
     const ptr = table orelse return;
     const box: *ZstdSeekTableBox = @ptrCast(@alignCast(ptr));
-    box.table.deinit(c_alloc);
-    c_alloc.destroy(box);
+    const alloc = box.allocator;
+    box.table.deinit(alloc);
+    alloc.destroy(box);
 }
 
 pub export fn webgrep_zstd_seek_table_uncompressed_size(table: ?*const webgrep_zstd_seek_table_t) callconv(.c) u64 {
@@ -947,6 +981,7 @@ pub export fn webgrep_zstd_seek_table_read_at(
     const r_cb = read_at_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
     if (out_buf == null and out_cap > 0) return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const t_box: *const ZstdSeekTableBox = @ptrCast(@alignCast(t_ptr));
     var adapter = CRandomAccessAdapter{
         .cb = r_cb,
@@ -957,7 +992,7 @@ pub export fn webgrep_zstd_seek_table_read_at(
     const dest: []u8 = if (out_buf) |p| p[0..out_cap] else empty_buf[0..];
     const ratio_opt: ?u64 = if (max_ratio > 0) max_ratio else null;
 
-    const n = t_box.table.readAt(c_alloc, adapter.randomAccess(), uncomp_offset, dest, ratio_opt) catch |err| {
+    const n = t_box.table.readAt(alloc, adapter.randomAccess(), uncomp_offset, dest, ratio_opt) catch |err| {
         if (adapter.failed) return api.WEBGREP_ERR_IO;
         return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
@@ -983,21 +1018,22 @@ pub export fn webgrep_gzip_index_build(
     out.* = null;
     const r_cb = read_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     var c_reader: CStreamIoReader = undefined;
     c_reader.initInPlace(r_cb, read_userdata);
 
-    var index = seekable_mod.GzipIndex.buildFromReader(c_alloc, &c_reader.reader, checkpoint_interval) catch |err| {
+    var index = seekable_mod.GzipIndex.buildFromReader(alloc, &c_reader.reader, checkpoint_interval) catch |err| {
         if (c_reader.failed) return api.WEBGREP_ERR_IO;
         return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
             else => api.WEBGREP_ERR_CORRUPT_ARCHIVE,
         };
     };
-    const box = c_alloc.create(GzipIndexBox) catch {
-        index.deinit(c_alloc);
+    const box = alloc.create(GzipIndexBox) catch {
+        index.deinit(alloc);
         return api.WEBGREP_ERR_OUT_OF_MEMORY;
     };
-    box.* = .{ .index = index };
+    box.* = .{ .allocator = alloc, .index = index };
     out.* = @ptrCast(box);
     return api.WEBGREP_OK;
 }
@@ -1005,8 +1041,9 @@ pub export fn webgrep_gzip_index_build(
 pub export fn webgrep_gzip_index_free(index: ?*webgrep_gzip_index_t) callconv(.c) void {
     const ptr = index orelse return;
     const box: *GzipIndexBox = @ptrCast(@alignCast(ptr));
-    box.index.deinit(c_alloc);
-    c_alloc.destroy(box);
+    const alloc = box.allocator;
+    box.index.deinit(alloc);
+    alloc.destroy(box);
 }
 
 pub export fn webgrep_gzip_index_uncompressed_size(index: ?*const webgrep_gzip_index_t) callconv(.c) u64 {
@@ -1025,9 +1062,10 @@ pub export fn webgrep_gzip_index_serialize(
     const idx_ptr = index orelse return api.WEBGREP_ERR_INVALID_ARG;
     if (out_buf == null and out_cap > 0) return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const idx_box: *const GzipIndexBox = @ptrCast(@alignCast(idx_ptr));
-    const encoded = idx_box.index.serializeAlloc(c_alloc) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
-    defer c_alloc.free(encoded);
+    const encoded = idx_box.index.serializeAlloc(alloc) catch return api.WEBGREP_ERR_OUT_OF_MEMORY;
+    defer alloc.free(encoded);
 
     out_l.* = encoded.len;
     const dst_ptr = out_buf orelse return api.WEBGREP_OK;
@@ -1046,15 +1084,16 @@ pub export fn webgrep_gzip_index_deserialize(
     if (data_ptr == null and data_len > 0) return api.WEBGREP_ERR_INVALID_ARG;
     const data: []const u8 = if (data_ptr) |p| p[0..data_len] else "";
 
-    var index = seekable_mod.GzipIndex.deserialize(c_alloc, data) catch |err| return switch (err) {
+    const alloc = api.activeAllocator();
+    var index = seekable_mod.GzipIndex.deserialize(alloc, data) catch |err| return switch (err) {
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
         else => api.WEBGREP_ERR_CORRUPT_ARCHIVE,
     };
-    const box = c_alloc.create(GzipIndexBox) catch {
-        index.deinit(c_alloc);
+    const box = alloc.create(GzipIndexBox) catch {
+        index.deinit(alloc);
         return api.WEBGREP_ERR_OUT_OF_MEMORY;
     };
-    box.* = .{ .index = index };
+    box.* = .{ .allocator = alloc, .index = index };
     out.* = @ptrCast(box);
     return api.WEBGREP_OK;
 }
@@ -1076,6 +1115,7 @@ pub export fn webgrep_gzip_index_read_at(
     const r_cb = read_at_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
     if (out_buf == null and out_cap > 0) return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const idx_box: *const GzipIndexBox = @ptrCast(@alignCast(idx_ptr));
     var adapter = CRandomAccessAdapter{
         .cb = r_cb,
@@ -1085,7 +1125,7 @@ pub export fn webgrep_gzip_index_read_at(
     var empty_buf: [0]u8 = .{};
     const dest: []u8 = if (out_buf) |p| p[0..out_cap] else empty_buf[0..];
 
-    const n = idx_box.index.readAt(c_alloc, adapter.randomAccess(), uncomp_offset, dest) catch |err| {
+    const n = idx_box.index.readAt(alloc, adapter.randomAccess(), uncomp_offset, dest) catch |err| {
         if (adapter.failed) return api.WEBGREP_ERR_IO;
         return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
@@ -1416,15 +1456,18 @@ test "c_api_ext: bloom filter, seekable zstd table, and indexed gzip" {
 // ============================================================================
 
 const ResumeStateBox = struct {
+    allocator: std.mem.Allocator,
     last_result: searcher.Result = .{},
     has_result: bool = false,
 };
 
 const CFlowEventSink = struct {
+    allocator: std.mem.Allocator = api.default_c_alloc,
     on_line: webgrep_flow_line_cb,
     userdata: ?*anyopaque,
     stopped: bool = false,
     paused: bool = false,
+    oom: bool = false,
 
     pub fn event(self: *CFlowEventSink, ev: sink_mod.Event) sink_mod.FlowAction {
         return switch (ev) {
@@ -1439,24 +1482,26 @@ const CFlowEventSink = struct {
 
         var stack_spans: [64]api.webgrep_span_t = undefined;
         var heap_spans: ?[]api.webgrep_span_t = null;
-        defer if (heap_spans) |hs| c_alloc.free(hs);
+        defer if (heap_spans) |hs| self.allocator.free(hs);
 
         var c_spans: []api.webgrep_span_t = stack_spans[0..0];
         if (le.matches.len > 0) {
             if (le.matches.len <= stack_spans.len) {
                 c_spans = stack_spans[0..le.matches.len];
-            } else if (c_alloc.alloc(api.webgrep_span_t, le.matches.len)) |allocated| {
+            } else if (self.allocator.alloc(api.webgrep_span_t, le.matches.len)) |allocated| {
                 heap_spans = allocated;
                 c_spans = allocated;
             } else |_| {
-                c_spans = stack_spans[0..stack_spans.len];
+                self.oom = true;
+                self.stopped = true;
+                return .stop;
             }
             for (c_spans, 0..) |*dst, idx| {
                 const sp = le.matches[idx];
                 dst.* = .{
                     .start = sp.start,
                     .end = sp.end,
-                    .pattern_id = if (sp.pattern_id) |pid| @intCast(pid) else -1,
+                    .pattern_id = api.safePatternId(sp.pattern_id),
                     .u16_start = sp.u16_start,
                     .u16_end = sp.u16_end,
                 };
@@ -1471,11 +1516,11 @@ const CFlowEventSink = struct {
             .byte_offset = le.absolute_offset,
             .column = le.column orelse 0,
             .u16_column = le.u16_column orelse 0,
-            .text_ptr = text_slice.ptr,
+            .text_ptr = if (text_slice.len > 0) text_slice.ptr else null,
             .text_len = text_slice.len,
-            .bytes_ptr = le.bytes.ptr,
+            .bytes_ptr = if (le.bytes.len > 0) le.bytes.ptr else null,
             .bytes_len = le.bytes.len,
-            .replaced_ptr = if (le.replaced) |r| r.ptr else null,
+            .replaced_ptr = if (le.replaced) |r| (if (r.len > 0) r.ptr else null) else null,
             .replaced_len = if (le.replaced) |r| r.len else 0,
             .matches_ptr = if (c_spans.len > 0) c_spans.ptr else (&api.empty_spans)[0..0].ptr,
             .matches_len = c_spans.len,
@@ -1502,21 +1547,24 @@ const CFlowEventSink = struct {
 };
 
 pub export fn webgrep_resume_state_new() callconv(.c) ?*webgrep_resume_state_t {
-    const box = c_alloc.create(ResumeStateBox) catch return null;
-    box.* = .{};
+    const alloc = api.activeAllocator();
+    const box = alloc.create(ResumeStateBox) catch return null;
+    box.* = .{ .allocator = alloc };
     return @ptrCast(box);
 }
 
 pub export fn webgrep_resume_state_free(state: ?*webgrep_resume_state_t) callconv(.c) void {
     const ptr = state orelse return;
     const box: *ResumeStateBox = @ptrCast(@alignCast(ptr));
-    c_alloc.destroy(box);
+    const alloc = box.allocator;
+    alloc.destroy(box);
 }
 
 pub export fn webgrep_resume_state_reset(state: ?*webgrep_resume_state_t) callconv(.c) void {
     const ptr = state orelse return;
     const box: *ResumeStateBox = @ptrCast(@alignCast(ptr));
-    box.* = .{};
+    box.last_result = .{};
+    box.has_result = false;
 }
 
 pub export fn webgrep_resume_state_offset(state: ?*const webgrep_resume_state_t) callconv(.c) u64 {
@@ -1547,18 +1595,19 @@ pub export fn webgrep_search_slice_flow(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     if (data_ptr == null and data_len > 0) return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const m_box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
     const haystack: []const u8 = if (data_ptr) |p| p[0..data_len] else "";
 
     var filter_bridge: api.CLineFilterBridge = undefined;
     var guard = api.ConfigGuard{};
     defer guard.deinit();
-    const z_cfg = api.buildSearchConfig(cfg, &filter_bridge, &guard) catch |err| return switch (err) {
+    const z_cfg = api.buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &guard) catch |err| return switch (err) {
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
     };
 
-    var c_sink = CFlowEventSink{ .on_line = on_line, .userdata = userdata };
+    var c_sink = CFlowEventSink{ .allocator = alloc, .on_line = on_line, .userdata = userdata };
     const r_box: ?*ResumeStateBox = if (resume_state) |rs| @ptrCast(@alignCast(rs)) else null;
     const res = if (r_box != null and r_box.?.has_result and r_box.?.last_result.paused)
         (searcher.resumeSourceSlice(CFlowEventSink, &c_sink, "", haystack, &m_box.any_matcher, z_cfg, r_box.?.last_result) catch |err| return switch (err) {
@@ -1576,6 +1625,7 @@ pub export fn webgrep_search_slice_flow(
         rb.has_result = true;
     }
     api.populateCSummary(out_summary, res, c_sink.stopped or c_sink.paused);
+    if (c_sink.oom) return api.WEBGREP_ERR_OUT_OF_MEMORY;
     if (res.soft_error != null) return api.WEBGREP_ERR_IO;
     if (res.limit_hit == .decompressed_bytes) return api.WEBGREP_ERR_BUDGET_EXCEEDED;
     return api.WEBGREP_OK;
@@ -1595,29 +1645,30 @@ pub export fn webgrep_search_reader_flow(
     const m_ptr = matcher orelse return api.WEBGREP_ERR_INVALID_ARG;
     const r_cb = read_cb orelse return api.WEBGREP_ERR_INVALID_ARG;
 
+    const alloc = api.activeAllocator();
     const m_box: *const api.MatcherBox = @ptrCast(@alignCast(m_ptr));
 
     var filter_bridge: api.CLineFilterBridge = undefined;
     var guard = api.ConfigGuard{};
     defer guard.deinit();
-    const z_cfg = api.buildSearchConfig(cfg, &filter_bridge, &guard) catch |err| return switch (err) {
+    const z_cfg = api.buildSearchConfigWithAlloc(alloc, cfg, &filter_bridge, &guard) catch |err| return switch (err) {
         error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
         error.InvalidArg => api.WEBGREP_ERR_INVALID_ARG,
     };
 
     var c_reader: CStreamIoReader = undefined;
     c_reader.initInPlace(r_cb, read_userdata);
-    var c_sink = CFlowEventSink{ .on_line = on_line, .userdata = userdata };
+    var c_sink = CFlowEventSink{ .allocator = alloc, .on_line = on_line, .userdata = userdata };
 
     const r_box: ?*ResumeStateBox = if (resume_state) |rs| @ptrCast(@alignCast(rs)) else null;
     const res = if (r_box != null and r_box.?.has_result and r_box.?.last_result.paused)
-        (searcher.resumeSource(CFlowEventSink, c_alloc, &c_sink, &c_reader.reader, "", &m_box.any_matcher, z_cfg, r_box.?.last_result) catch |err| return switch (err) {
+        (searcher.resumeSource(CFlowEventSink, alloc, &c_sink, &c_reader.reader, "", &m_box.any_matcher, z_cfg, r_box.?.last_result) catch |err| return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
             error.ContextLinesExceeded, error.BudgetExceeded, error.BufferLimit, error.DecodeLimit => api.WEBGREP_ERR_BUDGET_EXCEEDED,
             else => api.WEBGREP_ERR_IO,
         })
     else
-        (searcher.searchSource(CFlowEventSink, c_alloc, &c_sink, &c_reader.reader, "", &m_box.any_matcher, z_cfg) catch |err| return switch (err) {
+        (searcher.searchSource(CFlowEventSink, alloc, &c_sink, &c_reader.reader, "", &m_box.any_matcher, z_cfg) catch |err| return switch (err) {
             error.OutOfMemory => api.WEBGREP_ERR_OUT_OF_MEMORY,
             error.ContextLinesExceeded, error.BudgetExceeded, error.BufferLimit, error.DecodeLimit => api.WEBGREP_ERR_BUDGET_EXCEEDED,
             else => api.WEBGREP_ERR_IO,
@@ -1628,6 +1679,7 @@ pub export fn webgrep_search_reader_flow(
         rb.has_result = true;
     }
     api.populateCSummary(out_summary, res, c_sink.stopped or c_sink.paused);
+    if (c_sink.oom) return api.WEBGREP_ERR_OUT_OF_MEMORY;
     if (c_reader.failed or res.soft_error != null) return api.WEBGREP_ERR_IO;
     if (res.limit_hit == .decompressed_bytes) return api.WEBGREP_ERR_BUDGET_EXCEEDED;
     return api.WEBGREP_OK;
@@ -1819,4 +1871,48 @@ test "c_api_ext: webgrep_pull_next UTF-8 text_ptr contract (zero-copy valid + lo
         var tsum: api.webgrep_tree_summary_t = .{};
         try std.testing.expectEqual(api.WEBGREP_ERR_PATH_TRAVERSAL, webgrep_search_archive_reader(m, ChunkReader.read, &cr, null, null, null, &tsum));
     }
+}
+
+test "c_api_ext: pull iterator deep-copies replacement, charset, contains, and excludes bytes across scope exit" {
+    var m: ?*api.webgrep_matcher_t = null;
+    try std.testing.expectEqual(api.WEBGREP_OK, api.webgrep_matcher_compile_literal("HIT", 3, null, &m));
+    defer api.webgrep_matcher_free(m);
+
+    const doc = "HIT keep_me\nHIT drop_me\nHIT keep_me two\n";
+
+    // Open pull iterator using temporary stack buffers, then clobber them before calling webgrep_pull_next.
+    var repl_buf = "REPL".*;
+    var charset_buf = "UTF-8".*;
+    var cont_buf = "keep_me".*;
+    var excl_buf = "two".*;
+    const cont_pat = api.webgrep_pattern_t{ .ptr = &cont_buf, .len = cont_buf.len };
+    const excl_pat = api.webgrep_pattern_t{ .ptr = &excl_buf, .len = excl_buf.len };
+
+    var cfg = api.webgrep_config_default();
+    cfg.replacement_ptr = &repl_buf;
+    cfg.replacement_len = repl_buf.len;
+    cfg.charset_ptr = &charset_buf;
+    cfg.charset_len = charset_buf.len;
+    cfg.contains_ptr = @ptrCast(&cont_pat);
+    cfg.contains_len = 1;
+    cfg.excludes_ptr = @ptrCast(&excl_pat);
+    cfg.excludes_len = 1;
+
+    var pull: ?*webgrep_pull_t = null;
+    try std.testing.expectEqual(api.WEBGREP_OK, webgrep_pull_open_slice(m, doc.ptr, doc.len, &cfg, &pull));
+    defer webgrep_pull_free(pull);
+
+    // Poison all temporary caller buffers to prove PullBox owns deep copies
+    @memset(&repl_buf, 'X');
+    @memset(&charset_buf, 'X');
+    @memset(&cont_buf, 'X');
+    @memset(&excl_buf, 'X');
+
+    var ev: api.webgrep_line_event_t = .{};
+    var sum: api.webgrep_summary_t = .{};
+    try std.testing.expectEqual(@as(c_int, 1), webgrep_pull_next(pull, &ev, &sum));
+    try std.testing.expectEqualStrings("HIT keep_me", ev.bytes_ptr.?[0..ev.bytes_len]);
+    try std.testing.expectEqualStrings("REPL keep_me", ev.replaced_ptr.?[0..ev.replaced_len]);
+    try std.testing.expectEqual(@as(c_int, 0), webgrep_pull_next(pull, &ev, &sum));
+    try std.testing.expectEqual(@as(u64, 1), sum.matched_lines);
 }

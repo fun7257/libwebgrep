@@ -49,9 +49,10 @@ pub fn Deque(comptime T: type) type {
             if (b -% t >= @as(isize, @intCast(buf.slots.len))) {
                 buf = try self.grow(buf, b, t);
             }
-            buf.slots[@as(usize, @intCast(b)) & buf.mask].store(item, .unordered);
-            // The release store publishes the preceding slot write. Zig 0.14+ has no standalone @fence.
-            self.bottom.store(b +% 1, .release);
+            buf.slots[@as(usize, @bitCast(b)) & buf.mask].store(item, .unordered);
+            // Use seq_cst so the published slot is ordered before the producer's subsequent
+            // `idle.load(.seq_cst)` against a parking worker's `idle.fetchAdd(1, .seq_cst)` + `bottom.load(.seq_cst)`.
+            self.bottom.store(b +% 1, .seq_cst);
         }
 
         /// Called only by the owner.
@@ -61,8 +62,8 @@ pub fn Deque(comptime T: type) type {
             // Use seq_cst on both sides instead of a standalone seq_cst fence so the bottom store and top load share a single total order.
             self.bottom.store(b, .seq_cst);
             const t = self.top.load(.seq_cst);
-            if (t <= b) {
-                var item = buf.slots[@as(usize, @intCast(b)) & buf.mask].load(.unordered);
+            if (b -% t >= 0) {
+                var item = buf.slots[@as(usize, @bitCast(b)) & buf.mask].load(.unordered);
                 if (t == b) {
                     if (self.top.cmpxchgStrong(t, t +% 1, .seq_cst, .monotonic) != null) item = null;
                     self.bottom.store(t +% 1, .monotonic);
@@ -79,9 +80,9 @@ pub fn Deque(comptime T: type) type {
                 // Likewise use seq_cst loads in place of a standalone fence so the owner and a stealer cannot both take the last item.
                 const t = self.top.load(.seq_cst);
                 const b = self.bottom.load(.seq_cst);
-                if (t >= b) return null;
+                if (b -% t <= 0) return null;
                 const buf = self.buf.load(.acquire);
-                const item = buf.slots[@as(usize, @intCast(t)) & buf.mask].load(.unordered);
+                const item = buf.slots[@as(usize, @bitCast(t)) & buf.mask].load(.unordered);
                 if (self.top.cmpxchgWeak(t, t +% 1, .seq_cst, .monotonic) == null) return item;
             }
         }
@@ -90,8 +91,8 @@ pub fn Deque(comptime T: type) type {
             const buf = try allocBuf(self.allocator, old.slots.len * 2, old);
             var i = top;
             while (i != bottom) : (i +%= 1) {
-                const item = old.slots[@as(usize, @intCast(i)) & old.mask].load(.unordered);
-                buf.slots[@as(usize, @intCast(i)) & buf.mask].store(item, .unordered);
+                const item = old.slots[@as(usize, @bitCast(i)) & old.mask].load(.unordered);
+                buf.slots[@as(usize, @bitCast(i)) & buf.mask].store(item, .unordered);
             }
             self.buf.store(buf, .release);
             return buf;
@@ -190,4 +191,30 @@ test "interleaving two stealers and owner does not lose items" {
 
 fn builtinSingleThread() bool {
     return @import("builtin").single_threaded;
+}
+
+test "deque handles wrapping negative isize indices without panic" {
+    const Q = Deque(Box);
+    var q = try Q.init(std.testing.allocator, 8);
+    defer q.deinit();
+
+    const start = std.math.maxInt(isize) - 2;
+    q.top.store(start, .monotonic);
+    q.bottom.store(start, .monotonic);
+
+    var boxes: [12]Box = undefined;
+    for (&boxes, 0..) |*box, i| {
+        box.* = .{ .value = i };
+        try q.push(box);
+    }
+    var seen: [12]bool = @splat(false);
+    var left: usize = 12;
+    while (left > 0) : (left -= 1) {
+        const item = if (left % 2 == 0) q.pop() else q.steal();
+        const box = item orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!seen[box.value]);
+        seen[box.value] = true;
+    }
+    try std.testing.expect(q.pop() == null);
+    try std.testing.expect(q.steal() == null);
 }

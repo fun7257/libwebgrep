@@ -192,11 +192,12 @@ pub const Lister = struct {
                         try io.checkCancel();
                         continue;
                     }
-                    // If the very first call reports unsupported on a virtual/exotic FS
-                    // (e.g. devfs/autofs/FUSE), transparently fall back to `getdirentries`.
-                    if (!self.bulk.started and (err == .OPNOTSUPP or err == .NOSYS or err == .INVAL or err == .RANGE)) {
+                    // If the first call reports unsupported on a virtual/exotic FS
+                    // (e.g. devfs/autofs/FUSE), or if a small buffer hits ERANGE on any batch,
+                    // transparently fall back to `getdirentries` (preserving dirfd position after batch 1).
+                    if (err == .RANGE or (!self.bulk.started and (err == .OPNOTSUPP or err == .NOSYS or err == .INVAL))) {
                         self.bulk.use_bulk = false;
-                        self.reader.state = .reset;
+                        self.reader.state = if (self.bulk.started) .reading else .reset;
                         return self.fillRich(io, out);
                     }
                     return switch (err) {
@@ -257,10 +258,8 @@ pub const Lister = struct {
                         const name_start = ref_pos + off;
                         const raw_len: usize = name_ref.length;
                         if (name_start <= entry_end and raw_len <= entry_end - name_start) {
-                            var nlen = raw_len;
                             const raw = buf[name_start .. name_start + raw_len];
-                            while (nlen > 0 and raw[nlen - 1] == 0) nlen -= 1;
-                            name = raw[0..nlen];
+                            name = std.mem.sliceTo(raw, 0);
                         }
                     }
                 }

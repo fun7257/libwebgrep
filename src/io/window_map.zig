@@ -124,7 +124,6 @@ pub fn searchFileWindowedSized(
     config: searcher.SearchConfig,
     win_size: usize,
 ) !WindowSearchOutcome {
-    _ = io;
     if (comptime !supported_platform) return .fallback;
     if (!isEligible(matcher, config)) return .fallback;
     if (win_size == 0) return .fallback;
@@ -132,6 +131,15 @@ pub fn searchFileWindowedSized(
 
     const min_file_size: u64 = @as(u64, win_size) + @as(u64, win_size / 2);
     if (file_size <= min_file_size or file_size > std.math.maxInt(usize)) return .fallback;
+
+    // Verify the live file size on the opened fd so a file truncated since directory
+    // enumeration cannot trigger SIGBUS when mapping past EOF.
+    const effective_size: u64 = blk: {
+        const st = file.stat(io) catch break :blk file_size;
+        if (st.kind != .file) return .fallback;
+        break :blk @min(file_size, st.size);
+    };
+    if (effective_size <= min_file_size or effective_size > std.math.maxInt(usize)) return .fallback;
 
     const page_size: u64 = std.heap.pageSize();
     if (page_size == 0 or !std.math.isPowerOfTwo(page_size) or page_size >= win_size) return .fallback;
@@ -146,7 +154,7 @@ pub fn searchFileWindowedSized(
     var next_line_no: u64 = config.initial_line_number orelse 1;
     var agg = sink_mod.Result{ .outcome = .complete };
 
-    while (offset < file_size) {
+    while (offset < effective_size) {
         if (offset > 0 and searcher.state_mod.flagIsSet(config)) {
             agg.outcome = .stopped;
             agg.scanned_all = false;
@@ -155,10 +163,10 @@ pub fn searchFileWindowedSized(
 
         const map_off: u64 = offset & ~page_mask;
         const delta: usize = @intCast(offset - map_off);
-        const remaining: u64 = file_size - map_off;
+        const remaining: u64 = effective_size - map_off;
         const map_len: usize = @intCast(@min(remaining, @as(u64, win_size)));
         const valid_len: usize = map_len - delta;
-        const at_eof: bool = (offset + valid_len >= file_size);
+        const at_eof: bool = (offset + valid_len >= effective_size);
 
         const mapped = std.posix.mmap(
             null,
@@ -189,20 +197,14 @@ pub fn searchFileWindowedSized(
                 unmapWindow(mapped);
                 still_mapped = false;
                 if (offset == 0) return .fallback;
-                const rem_len: usize = @intCast(remaining);
-                const rem_mapped = std.posix.mmap(
-                    null,
-                    rem_len,
-                    .{ .READ = true },
-                    .{ .TYPE = .PRIVATE },
-                    file.handle,
-                    map_off,
-                ) catch return error.ReadFailed;
-                defer unmapWindow(rem_mapped);
-                adviseWindowSequential(rem_mapped);
+                // A line >= win_size starts at `offset`: stream the remainder via bounded
+                // `pread` instead of mapping an unbounded `file_size - map_off` tail.
                 var rem_cfg = config;
+                rem_cfg.encoding = .none;
+                rem_cfg.stream_offset = offset;
                 if (track_line_numbers) rem_cfg.initial_line_number = next_line_no;
-                const rem_res = try searchWindowSlice(S, sink, rem_mapped[delta..rem_len], offset, name, matcher, rem_cfg);
+                const rem_alloc = config.decode_allocator orelse std.heap.page_allocator;
+                const rem_res = try searcher.searchFile(S, rem_alloc, io, sink, file, name, matcher, rem_cfg);
                 agg.matched_lines += rem_res.matched_lines;
                 agg.matches += rem_res.matches;
                 agg.bytes_read += rem_res.bytes_read;

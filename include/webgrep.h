@@ -224,7 +224,10 @@ typedef struct webgrep_pattern_s {
     size_t         len;
 } webgrep_pattern_t;
 
-/** Options for literal (`Finder`) and multi-literal (`Multi`) compilation. */
+/**
+ * Options for literal (`Finder`) and multi-literal (`Multi`) compilation.
+ * Always initialize with `webgrep_find_options_default()`; raw `{0}` disables `unicode_case`.
+ */
 typedef struct webgrep_find_options_s {
     int      case_mode;
     uint8_t  unicode_case;
@@ -235,7 +238,10 @@ typedef struct webgrep_find_options_s {
     size_t   max_unicode_variants;
 } webgrep_find_options_t;
 
-/** Options for `Regex` and `RegexSet` compilation. */
+/**
+ * Options for `Regex` and `RegexSet` compilation.
+ * Always initialize with `webgrep_regex_options_default()`; raw `{0}` disables `unicode_case`.
+ */
 typedef struct webgrep_regex_options_s {
     int      case_mode;
     uint8_t  unicode_case;
@@ -354,7 +360,21 @@ typedef struct webgrep_line_probe_s {
     uint8_t        truncated_right;
 } webgrep_line_probe_t;
 
-/** Search configuration for slice, streaming, and reverse tail searches. */
+/**
+ * Search configuration for slice, streaming, and reverse tail searches.
+ *
+ * IMPORTANT: Always initialize with `webgrep_config_default()` rather than `{0}`.
+ * Zero-initialization sets `line_number = 0` (disabling line numbers).
+ *
+ * Multi-tenant service budget defaults (when a limit field is 0):
+ * - `max_bytes == 0` -> defaults to 16 MiB (`serviceConfig` per-source / per-request cap).
+ *   Set to `UINT64_MAX` to search slices/streams larger than 16 MiB without truncation.
+ * - `max_decode_bytes == 0` -> defaults to 4 MiB decode/decompression cap (`SIZE_MAX` to disable).
+ * - `max_output_bytes == 0` -> defaults to 1 MiB output cap (`UINT64_MAX` to disable).
+ * - `time_budget_ns == 0` -> defaults to 30 seconds (`UINT64_MAX` to disable).
+ * - When `has_byte_range != 0`, set `has_byte_range_end = 1` to specify an explicit end offset
+ *   (required for an empty `[0, 0)` range; non-zero `byte_range_end` also bounds the range).
+ */
 typedef struct webgrep_config_s {
     webgrep_scratch_t     *scratch;
     const uint8_t         *replacement_ptr;
@@ -448,7 +468,11 @@ typedef struct webgrep_summary_s {
     uint8_t  has_resume_at;
 } webgrep_summary_t;
 
-/** Tree & in-memory archive search configuration. */
+/**
+ * Tree & in-memory archive search configuration.
+ * Always initialize with `webgrep_tree_config_default()`; raw `{0}` disables `search.line_number`,
+ * `skip_git`, `respect_gitignore`, and `respect_ignore`.
+ */
 typedef struct webgrep_tree_config_s {
     webgrep_config_t                search;
     int                             format;
@@ -780,7 +804,13 @@ WEBGREP_API int webgrep_probe_line_at(
     webgrep_line_probe_t          *out_probe
 );
 
-/** 30. Opens a pull-mode event iterator over an in-memory slice. Caller must keep `data_ptr` alive until freed. */
+/**
+ * 30. Opens a pull-mode event iterator over an in-memory slice.
+ * Lifetime contract: `replacement_ptr`, `charset_ptr`, `contains_ptr` bytes, and `excludes_ptr` bytes
+ * are deep-copied by this call. Caller MUST keep `matcher`, `data_ptr`, and any referenced handle/context
+ * pointers in `cfg` (`scratch`, `cancel`, `line_filter_ctx`, and matcher handles inside
+ * `contains_regexes_ptr`/`excludes_regexes_ptr`) alive until `webgrep_pull_free()`.
+ */
 WEBGREP_API int webgrep_pull_open_slice(
     const webgrep_matcher_t *matcher,
     const uint8_t           *data_ptr,
@@ -789,7 +819,13 @@ WEBGREP_API int webgrep_pull_open_slice(
     webgrep_pull_t         **out_pull
 );
 
-/** 31. Opens a pull-mode streaming event iterator driven by `read_cb`. */
+/**
+ * 31. Opens a pull-mode streaming event iterator driven by `read_cb`.
+ * Lifetime contract: `replacement_ptr`, `charset_ptr`, `contains_ptr` bytes, and `excludes_ptr` bytes
+ * are deep-copied by this call. Caller MUST keep `matcher`, `read_userdata`, and any referenced
+ * handle/context pointers in `cfg` (`scratch`, `cancel`, `line_filter_ctx`, and matcher handles inside
+ * `contains_regexes_ptr`/`excludes_regexes_ptr`) alive until `webgrep_pull_free()`.
+ */
 WEBGREP_API int webgrep_pull_open_reader(
     const webgrep_matcher_t *matcher,
     webgrep_read_cb          read_cb,

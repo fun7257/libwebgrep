@@ -218,8 +218,14 @@ fn unescape(allocator: std.mem.Allocator, out: *std.ArrayList(u8), body: []const
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
         if (body[i] == '\\' and i + 1 < body.len) {
+            const next = body[i + 1];
+            // Preserve backslash escapes before glob metacharacters so `\*`, `\?`, `\[`, `\]`, `\\`
+            // match literal bytes in `glob.zig` instead of turning into active wildcards.
+            if (next == '*' or next == '?' or next == '[' or next == ']' or next == '\\') {
+                try out.append(allocator, '\\');
+            }
             i += 1;
-            try out.append(allocator, body[i]);
+            try out.append(allocator, next);
             continue;
         }
         try out.append(allocator, body[i]);
@@ -329,23 +335,39 @@ pub fn isIgnored(set: *const Set, rel: []const u8, is_dir: bool, scratch: []u8) 
     return decide(set, rel, is_dir, scratch);
 }
 
+/// Evaluates `rel` directly without re-checking ancestor directory prefixes.
+/// Use in top-down directory walkers that have already filtered every ancestor directory,
+/// avoiding redundant `O(D^2)` prefix evaluations on deep trees.
+pub fn isIgnoredDirect(set: *const Set, rel: []const u8, is_dir: bool, scratch: []u8) bool {
+    return decide(set, rel, is_dir, scratch);
+}
+
 fn decide(set: *const Set, rel: []const u8, is_dir: bool, scratch: []u8) bool {
     var ignored = if (set.parent) |parent| decide(parent, rel, is_dir, scratch) else false;
-    const local = view(set, rel, scratch) orelse return ignored;
+    if (set.repo_prefix.len == 0 and set.prefix != 0 and rel.len <= set.prefix) return ignored;
+    var heap_buf: ?[]u8 = null;
+    defer if (heap_buf) |b| std.heap.page_allocator.free(b);
+    const local = view(set, rel, scratch, &heap_buf) orelse return ignored;
     if (lastMatch(set, local, is_dir)) |item| ignored = !item.negated;
     return ignored;
 }
 
-fn view(set: *const Set, rel: []const u8, scratch: []u8) ?[]const u8 {
+fn view(set: *const Set, rel: []const u8, scratch: []u8, heap_buf: *?[]u8) ?[]const u8 {
     var path = rel;
     if (set.repo_prefix.len != 0) {
         const need = set.repo_prefix.len + 1 + rel.len;
-        if (need > scratch.len) return null;
-        @memcpy(scratch[0..set.repo_prefix.len], set.repo_prefix);
-        scratch[set.repo_prefix.len] = '/';
-        @memcpy(scratch[set.repo_prefix.len + 1 .. need], rel);
-        path = scratch[0..need];
-        if (rel.len == 0) path = scratch[0..set.repo_prefix.len];
+        const buf: []u8 = if (need <= scratch.len)
+            scratch[0..need]
+        else blk: {
+            const alloc_buf = std.heap.page_allocator.alloc(u8, need) catch return null;
+            heap_buf.* = alloc_buf;
+            break :blk alloc_buf;
+        };
+        @memcpy(buf[0..set.repo_prefix.len], set.repo_prefix);
+        buf[set.repo_prefix.len] = '/';
+        @memcpy(buf[set.repo_prefix.len + 1 .. need], rel);
+        path = buf[0..need];
+        if (rel.len == 0) path = buf[0..set.repo_prefix.len];
     }
     if (set.prefix == 0) return path;
     if (path.len <= set.prefix) return null;
@@ -581,4 +603,31 @@ test "parseIntoWithOptions frees item.text on GlobCountExceeded and OutOfMemory 
         }
     }.f;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, oomParse, .{rules});
+}
+
+test "gitignore escaped wildcards match literally and >4096B repo_prefix view does not fail open" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Escaped wildcards must not become active wildcards
+    const globs = try parseAll(arena, "\\*\n\\?\n\\[foo\\]\n");
+    const set = try build(arena, std.testing.allocator, null, 0, &.{}, globs);
+    var scratch: [256]u8 = undefined;
+    try std.testing.expect(isIgnored(&set, "*", false, &scratch));
+    try std.testing.expect(isIgnored(&set, "?", false, &scratch));
+    try std.testing.expect(isIgnored(&set, "[foo]", false, &scratch));
+    try std.testing.expect(!isIgnored(&set, "normal.txt", false, &scratch));
+    try std.testing.expect(!isIgnored(&set, "a", false, &scratch));
+    try std.testing.expect(!isIgnored(&set, "f", false, &scratch));
+
+    // Path exceeding caller scratch falls back to heap instead of failing open
+    const long_prefix = try arena.alloc(u8, 4096);
+    @memset(long_prefix, 'p');
+    const rule_globs = try parseAll(arena, "*.secret\n");
+    const long_set = try build(arena, std.testing.allocator, null, 0, long_prefix, rule_globs);
+    var tiny_scratch: [32]u8 = undefined;
+    try std.testing.expect(isIgnored(&long_set, "deep/file.secret", false, &tiny_scratch));
+    try std.testing.expect(isIgnoredDirect(&long_set, "deep/file.secret", false, &tiny_scratch));
+    try std.testing.expect(!isIgnoredDirect(&long_set, "deep/file.txt", false, &tiny_scratch));
 }

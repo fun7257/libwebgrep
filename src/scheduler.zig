@@ -164,7 +164,7 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
                     self.recycleNode(worker_index, node);
                     return err;
                 };
-                if (self.idle.load(.acquire) == 0) return;
+                if (self.idle.load(.seq_cst) == 0) return;
                 self.idle_mu.lockUncancelable(self.io);
                 defer self.idle_mu.unlock(self.io);
                 self.idle_cv.signal(self.io);
@@ -193,19 +193,19 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
 
                 var announced = false;
                 errdefer if (announced) {
-                    _ = self.idle.fetchSub(1, .acq_rel);
+                    _ = self.idle.fetchSub(1, .seq_cst);
                 };
-                const idle_now = self.idle.fetchAdd(1, .acq_rel) + 1;
+                const idle_now = self.idle.fetchAdd(1, .seq_cst) + 1;
                 announced = true;
 
                 if (idle_now == self.workers) {
                     if (self.deques[index].pop()) |node| {
-                        _ = self.idle.fetchSub(1, .acq_rel);
+                        _ = self.idle.fetchSub(1, .seq_cst);
                         announced = false;
                         return node;
                     }
                     if (self.stealFromPeers(index)) |node| {
-                        _ = self.idle.fetchSub(1, .acq_rel);
+                        _ = self.idle.fetchSub(1, .seq_cst);
                         announced = false;
                         return node;
                     }
@@ -216,12 +216,12 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
 
                 while (!self.checkStopped()) {
                     if (self.deques[index].pop()) |node| {
-                        _ = self.idle.fetchSub(1, .acq_rel);
+                        _ = self.idle.fetchSub(1, .seq_cst);
                         announced = false;
                         return node;
                     }
                     if (self.stealFromPeers(index)) |node| {
-                        _ = self.idle.fetchSub(1, .acq_rel);
+                        _ = self.idle.fetchSub(1, .seq_cst);
                         announced = false;
                         return node;
                     }
@@ -229,6 +229,7 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
                 }
 
                 self.stopped.store(true, .release);
+                self.idle_cv.broadcast(self.io);
                 return null;
             }
         };
@@ -320,6 +321,7 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
 
         fn workerMain(state: *State, index: u32) std.Io.Cancelable!void {
             platform.setSearchThreadQos();
+            errdefer state.requestStop();
             const handle = Handle{
                 .state = state,
                 .worker_index = index,
@@ -331,7 +333,7 @@ pub fn Scheduler(comptime Task: type, comptime Context: type) type {
                     return err;
                 };
                 if (state.checkStopped()) {
-                    if (!state.stopped.load(.acquire)) state.requestStop();
+                    state.requestStop();
                     return;
                 }
 
@@ -712,5 +714,37 @@ test "Scheduler: checkAllAllocationFailures OOM cleanup across 1-worker and mult
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runCase, .{@as(u32, 1)});
     if (!builtin.single_threaded) {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, runCase, .{@as(u32, 2)});
+    }
+}
+
+test "Scheduler: multi-worker external cancel broadcast never deadlocks parked peers" {
+    if (builtin.single_threaded) return;
+
+    const RaceCtx = struct {
+        cancel: *std.atomic.Value(bool),
+
+        pub fn run(self: *@This(), item: u32, _: Scheduler(u32, @This()).Handle) void {
+            if (item == 0) {
+                var spins: usize = 0;
+                while (spins < 64) : (spins += 1) {
+                    std.Thread.yield() catch {};
+                }
+                self.cancel.store(true, .release);
+            }
+        }
+    };
+
+    var iter: usize = 0;
+    while (iter < 16) : (iter += 1) {
+        var cancel = std.atomic.Value(bool).init(false);
+        var ctx = RaceCtx{ .cancel = &cancel };
+        try Scheduler(u32, RaceCtx).run(
+            std.testing.allocator,
+            std.testing.io,
+            .{ .max_threads = 4, .cancel = &cancel },
+            &ctx,
+            &.{0},
+        );
+        try std.testing.expect(cancel.load(.acquire));
     }
 }

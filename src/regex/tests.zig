@@ -2195,33 +2195,36 @@ test "AltSmallPrefilter edge bytes 0x00/0x7F/0x80/0xFF in range16 and nibble mod
                 }
                 @memcpy(buf[off..][0..pat.len], pat);
 
-                var nul: ?usize = null;
-                const hit = asp.findVerified(&buf, 0, false, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
-                try std.testing.expectEqual(off, hit.start);
-                try std.testing.expectEqual(off + pat.len, hit.end);
+                inline for (.{ .leftmost_first, .earliest }) |mode| {
+                    var nul: ?usize = null;
+                    const hit = asp.findVerified(&buf, 0, mode, false, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(off, hit.start);
+                    try std.testing.expectEqual(off + pat.len, hit.end);
 
-                if (c.watch_nul) {
-                    nul = null;
-                    const hit_w = asp.findVerified(&buf, 0, true, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
-                    try std.testing.expect(nul == null);
-                    try std.testing.expectEqual(off, hit_w.start);
-                    try std.testing.expectEqual(off + pat.len, hit_w.end);
-
-                    // NUL strictly before match must abort and report exact zpos
-                    if (off > 0) {
-                        buf[off - 1] = 0;
+                    if (c.watch_nul) {
                         nul = null;
-                        try std.testing.expect(asp.findVerified(&buf, 0, true, &nul, ExactVerifier{}) == null);
-                        try std.testing.expectEqual(@as(?usize, off - 1), nul);
-                        buf[off - 1] = c.fill;
-                    }
-                    // NUL after match must still return the match
-                    if (off + pat.len + 1 < buf.len) {
-                        buf[off + pat.len + 1] = 0;
-                        nul = null;
-                        const hit_after = asp.findVerified(&buf, 0, true, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
+                        const hit_w = asp.findVerified(&buf, 0, mode, true, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
                         try std.testing.expect(nul == null);
-                        try std.testing.expectEqual(off, hit_after.start);
+                        try std.testing.expectEqual(off, hit_w.start);
+                        try std.testing.expectEqual(off + pat.len, hit_w.end);
+
+                        // NUL strictly before match must abort and report exact zpos
+                        if (off > 0) {
+                            buf[off - 1] = 0;
+                            nul = null;
+                            try std.testing.expect(asp.findVerified(&buf, 0, mode, true, &nul, ExactVerifier{}) == null);
+                            try std.testing.expectEqual(@as(?usize, off - 1), nul);
+                            buf[off - 1] = c.fill;
+                        }
+                        // NUL after match must still return the match
+                        if (off + pat.len + 1 < buf.len) {
+                            buf[off + pat.len + 1] = 0;
+                            nul = null;
+                            const hit_after = asp.findVerified(&buf, 0, mode, true, &nul, ExactVerifier{}) orelse return error.TestUnexpectedResult;
+                            try std.testing.expect(nul == null);
+                            try std.testing.expectEqual(off, hit_after.start);
+                            buf[off + pat.len + 1] = c.fill;
+                        }
                     }
                 }
             }
@@ -2520,4 +2523,305 @@ test "RegexSet leading alternation group OOM rollback does not double-free or le
     }.run;
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, oomLeadingAlt, .{});
+}
+
+test "P1-9: BoundedDfa RegexScratch reuse across sequential Regex allocations has no ABA poisoning" {
+    const alloc = std.testing.allocator;
+    var scratch = RegexScratch.init(alloc);
+    defer scratch.deinit();
+
+    const hay_a: [130]u8 = @splat('a');
+    const hay_0: [130]u8 = @splat('0');
+
+    {
+        var re1 = try Regex.init(alloc, "[a-z]{130}", .{});
+        defer re1.deinit();
+        const m1 = re1.findWithScratch(&hay_a, 0, .earliest, &scratch) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), m1.start);
+        try std.testing.expectEqual(@as(usize, 130), m1.end);
+    }
+
+    // Re-allocate identically sized NFA immediately after freeing re1
+    var re2 = try Regex.init(alloc, "[0-9]{130}", .{});
+    defer re2.deinit();
+    const m2 = re2.findWithScratch(&hay_0, 0, .earliest, &scratch) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), m2.start);
+    try std.testing.expectEqual(@as(usize, 130), m2.end);
+}
+
+test "P1-10: AltSmallPrefilter and Teddy alt_prefilter honor MatchMode.earliest and pre-NUL matches" {
+    const alloc = std.testing.allocator;
+
+    // 1. AltSmallPrefilter .earliest vs .leftmost_first
+    {
+        var re = try Regex.init(alloc, "(?:abcd[0-9]{5}|bcd[0-9])", .{});
+        defer re.deinit();
+        const me = re.find("abcd12345", 0, .earliest) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), me.start);
+        try std.testing.expectEqual(@as(usize, 5), me.end);
+        try std.testing.expectEqual(@as(?usize, 5), re.findEnd("abcd12345", 0, .earliest));
+
+        const ml = re.find("abcd12345", 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), ml.start);
+        try std.testing.expectEqual(@as(usize, 9), ml.end);
+        try std.testing.expectEqual(@as(?usize, 9), re.findEnd("abcd12345", 0, .leftmost_first));
+    }
+
+    // 2. AltSmallPrefilter pre-NUL match (both short scalar tail and 64B SIMD path)
+    {
+        var re = try Regex.init(alloc, "(?:abcd.{5}|bcd[0-9])", .{});
+        defer re.deinit();
+
+        var nul: ?usize = null;
+        const m_short = re.findWatched("abcd123\x009", 0, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), m_short.start);
+        try std.testing.expectEqual(@as(usize, 5), m_short.end);
+        try std.testing.expect(nul == null);
+
+        nul = null;
+        try std.testing.expectEqual(@as(?usize, 5), re.findEndWatched("abcd123\x009", 0, .earliest, &nul));
+        try std.testing.expect(nul == null);
+
+        // 64B SIMD block path
+        var buf: [64]u8 = @splat('x');
+        @memcpy(buf[4..13], "abcd123\x009");
+        nul = null;
+        const m_simd = re.findWatched(&buf, 0, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 5), m_simd.start);
+        try std.testing.expectEqual(@as(usize, 9), m_simd.end);
+        try std.testing.expect(nul == null);
+
+        // No pre-NUL match -> reports NUL offset 7
+        var re_none = try Regex.init(alloc, "(?:abcd.{5}|xyz[0-9])", .{});
+        defer re_none.deinit();
+        nul = null;
+        try std.testing.expect(re_none.findWatched("abcd123\x009", 0, &nul) == null);
+        try std.testing.expectEqual(@as(?usize, 7), nul);
+    }
+
+    // 3. 9-branch Teddy alt_prefilter .earliest and pre-NUL match
+    {
+        const pat9 = "(?:abcd.{5}|bcd[0-9]|efg[0-9]|hij[0-9]|klm[0-9]|nop[0-9]|qrs[0-9]|tuv[0-9]|wxy[0-9])";
+        var re9 = try Regex.init(alloc, pat9, .{});
+        defer re9.deinit();
+
+        const me9 = re9.find("abcd12345", 0, .earliest) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), me9.start);
+        try std.testing.expectEqual(@as(usize, 5), me9.end);
+
+        var nul: ?usize = null;
+        const mw9 = re9.findWatched("abcd123\x009", 0, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), mw9.start);
+        try std.testing.expectEqual(@as(usize, 5), mw9.end);
+        try std.testing.expect(nul == null);
+
+        var buf9: [80]u8 = @splat('z');
+        @memcpy(buf9[10..19], "abcd123\x009");
+        nul = null;
+        const mw9_simd = re9.findWatched(&buf9, 0, &nul) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 11), mw9_simd.start);
+        try std.testing.expectEqual(@as(usize, 15), mw9_simd.end);
+        try std.testing.expect(nul == null);
+    }
+}
+
+test "P1-11: Wide Unicode ranges (>256) cross-ASCII case folding across PikeVM and DFAs" {
+    const alloc = std.testing.allocator;
+    const configs = [_]inst_mod.RegexOptions{
+        .{ .unicode_case = true },
+        .{ .unicode_case = true, .max_dfa_states = 0, .aot_dfa_max_insts = 0 },
+    };
+    for (configs) |opts| {
+        // Contains U+017F ('ſ') -> folds to 's'/'S'
+        var re_s = try Regex.init(alloc, "(?i)([\\u{0080}-\\u{0200}])", opts);
+        defer re_s.deinit();
+        for ([_][]const u8{ "s", "S" }) |hay| {
+            const m = re_s.find(hay, 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 0), m.start);
+            try std.testing.expectEqual(@as(usize, 1), m.end);
+            const caps = re_s.extractCaptures(hay, m);
+            try std.testing.expectEqualStrings(hay, caps.slice(hay, 1).?);
+        }
+
+        // Contains U+212A ('K') -> folds to 'k'/'K'
+        var re_k = try Regex.init(alloc, "(?i)[\\u{2000}-\\u{2200}]", opts);
+        defer re_k.deinit();
+        try std.testing.expect(re_k.find("k", 0, .earliest) != null);
+        try std.testing.expect(re_k.find("K", 0, .earliest) != null);
+
+        // Straddling ASCII + wide Unicode range starting above 's'/'k'
+        var re_straddle = try Regex.init(alloc, "(?i)[t-\\u{2200}]", opts);
+        defer re_straddle.deinit();
+        try std.testing.expect(re_straddle.find("s", 0, .earliest) != null);
+        try std.testing.expect(re_straddle.find("k", 0, .earliest) != null);
+
+        // Negated wide Unicode range must NOT match 's' or 'S'
+        var re_neg = try Regex.init(alloc, "(?i)[^\\u{0080}-\\u{0200}]", opts);
+        defer re_neg.deinit();
+        try std.testing.expect(re_neg.find("s", 0, .earliest) == null);
+        try std.testing.expect(re_neg.find("S", 0, .earliest) == null);
+        try std.testing.expect(re_neg.find("a", 0, .earliest) != null);
+    }
+
+    // RegexSet parity
+    var rs = try RegexSet.init(alloc, &.{ "(?i)[\\u{0080}-\\u{0200}]", "(?i)[\\u{2000}-\\u{2200}]" }, .{ .unicode_case = true });
+    defer rs.deinit();
+    var ids: [2]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rs.matches("s", &ids));
+    try std.testing.expectEqual(@as(u32, 0), ids[0]);
+    try std.testing.expectEqual(@as(usize, 1), rs.matches("k", &ids));
+    try std.testing.expectEqual(@as(u32, 1), ids[0]);
+}
+
+test "P1-12: NFA-derived anchored_start handles quantified \\A accurately" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\\A?foo", "\\A*foo", "\\A{0}foo", "(\\Afoo)?bar" }) |pat| {
+        var re = try Regex.init(alloc, pat, .{});
+        defer re.deinit();
+        try std.testing.expect(!re.isStartAnchored());
+    }
+
+    var re_opt = try Regex.init(alloc, "\\A?foo", .{});
+    defer re_opt.deinit();
+    const m0 = re_opt.find("xxfooyy", 0, .earliest) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), m0.start);
+    try std.testing.expectEqual(@as(usize, 5), m0.end);
+    const m1 = re_opt.find("xxfooyy", 1, .earliest) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), m1.start);
+
+    var rs_opt = try RegexSet.init(alloc, &.{"\\A?foo"}, .{});
+    defer rs_opt.deinit();
+    try std.testing.expect(!rs_opt.isStartAnchored());
+    var ids: [1]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rs_opt.matches("xxfooyy", &ids));
+    try std.testing.expectEqual(@as(u32, 0), ids[0]);
+
+    // Truly start-anchored patterns (including alternation where every branch has \A)
+    var re_both = try Regex.init(alloc, "(?:\\Afoo|\\Abar)", .{});
+    defer re_both.deinit();
+    try std.testing.expect(re_both.isStartAnchored());
+    try std.testing.expect(re_both.find("xfoo", 0, .earliest) == null);
+    try std.testing.expect(re_both.find("bar", 0, .earliest) != null);
+}
+
+test "P1-14: RegexSet escaped UTF-8 quantifiers and bracket shorthand classes" {
+    const alloc = std.testing.allocator;
+
+    // 1. Escaped multi-byte UTF-8 + quantifier in RegexSet
+    {
+        var rs1 = try RegexSet.init(alloc, &.{"\\é?xyz"}, .{});
+        defer rs1.deinit();
+        try std.testing.expect(rs1.find("xyz", 0, .earliest) != null);
+        var ids: [1]u32 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rs1.matches("xyz", &ids));
+
+        var rs2 = try RegexSet.init(alloc, &.{"\\🚀?xyz"}, .{});
+        defer rs2.deinit();
+        const hit = rs2.find("abxyz", 0, .earliest) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 2), hit.start);
+        try std.testing.expectEqual(@as(usize, 5), hit.end);
+        try std.testing.expectEqual(@as(usize, 1), rs2.matches("abxyz", &ids));
+    }
+
+    // 2. [\D], [\W], [\S], [\s] inside [...] preserve UTF-8 codepoints and single-line \n rule
+    {
+        var re_d = try Regex.init(alloc, "^[\\D]$", .{});
+        defer re_d.deinit();
+        const md = re_d.find("é", 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), md.start);
+        try std.testing.expectEqual(@as(usize, 2), md.end);
+
+        var re_du = try Regex.init(alloc, "[\\D]", .{});
+        defer re_du.deinit();
+        const mdu = re_du.find("é", 0, .leftmost_first) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), mdu.start);
+        try std.testing.expectEqual(@as(usize, 2), mdu.end);
+        try std.testing.expect(re_du.find("\n", 0, .leftmost_first) == null);
+
+        var re_s_sl = try Regex.init(alloc, "[\\s]", .{ .multiline = false });
+        defer re_s_sl.deinit();
+        try std.testing.expect(re_s_sl.find("\n", 0, .leftmost_first) == null);
+        try std.testing.expect(re_s_sl.find(" ", 0, .leftmost_first) != null);
+
+        var re_s_ml = try Regex.init(alloc, "[\\s]", .{ .multiline = true });
+        defer re_s_ml.deinit();
+        try std.testing.expect(re_s_ml.find("\n", 0, .leftmost_first) != null);
+    }
+}
+
+test "P2-41a: hasLiteralUpper handles UTF-8 escapes and scoped (?x:...)" {
+    const alloc = std.testing.allocator;
+
+    // Escaped uppercase Greek Sigma triggers case-sensitive smart mode
+    var re_sig = try Regex.init(alloc, "\\Σigma", .{ .case = .smart, .unicode_case = true });
+    defer re_sig.deinit();
+    try std.testing.expect(!re_sig.ignore_case);
+    try std.testing.expect(re_sig.isMatch("Σigma"));
+    try std.testing.expect(!re_sig.isMatch("σigma"));
+
+    // Uppercase inside scoped (?x:...) comment does NOT trigger case-sensitive smart mode
+    var re_ext = try Regex.init(alloc, "(?x:# COMMENT\nfoo)", .{ .case = .smart });
+    defer re_ext.deinit();
+    try std.testing.expect(re_ext.ignore_case);
+    try std.testing.expect(re_ext.isMatch("FOO"));
+
+    // Exiting (?x:...) restores extended=false, so trailing # NOTCOMMENT is literal uppercase
+    var re_after = try Regex.init(alloc, "(?x:# COMMENT\nfoo)# NOTCOMMENT", .{ .case = .smart });
+    defer re_after.deinit();
+    try std.testing.expect(!re_after.ignore_case);
+}
+
+test "P2-Perf-6: Compiler {0} bounded repeat rolls back dead instructions and unicode_ranges" {
+    const alloc = std.testing.allocator;
+
+    var re_alt = try Regex.init(alloc, "((a|b|c|d)){0}", .{});
+    defer re_alt.deinit();
+    try std.testing.expect(re_alt.insts.len <= 2);
+
+    var re_rep = try Regex.init(alloc, "(?:[a-z]{100}){0}", .{});
+    defer re_rep.deinit();
+    try std.testing.expect(re_rep.insts.len <= 2);
+
+    var re_uni = try Regex.init(alloc, "[\\u{0080}-\\u{0200}]{0}", .{});
+    defer re_uni.deinit();
+    try std.testing.expect(re_uni.insts.len <= 2);
+    try std.testing.expectEqual(@as(usize, 0), re_uni.unicode_ranges.len);
+
+    var re_prop = try Regex.init(alloc, "\\p{L}{0}", .{});
+    defer re_prop.deinit();
+    try std.testing.expect(re_prop.insts.len <= 2);
+    try std.testing.expectEqual(@as(usize, 0), re_prop.unicode_ranges.len);
+}
+
+test "P3-2: RegexOptions.bang_class_negation and literal [!] handling" {
+    const alloc = std.testing.allocator;
+
+    // Default bang_class_negation=true: [!] is literal '!', while [!@#] still negates
+    var re_bang_only = try Regex.init(alloc, "[!]", .{});
+    defer re_bang_only.deinit();
+    try std.testing.expect(re_bang_only.acceptsSpan("!", .leftmost_first));
+    try std.testing.expect(!re_bang_only.acceptsSpan("a", .leftmost_first));
+
+    var re_bang_alt = try Regex.init(alloc, "[!]a|b", .{});
+    defer re_bang_alt.deinit();
+    try std.testing.expect(re_bang_alt.acceptsSpan("!a", .leftmost_first));
+    try std.testing.expect(re_bang_alt.acceptsSpan("b", .leftmost_first));
+
+    var re_neg = try Regex.init(alloc, "[!@#]", .{});
+    defer re_neg.deinit();
+    try std.testing.expect(re_neg.acceptsSpan("a", .leftmost_first));
+    try std.testing.expect(!re_neg.acceptsSpan("@", .leftmost_first));
+
+    // Opt-out bang_class_negation=false: standard POSIX/PCRE/RE2 literal '!'
+    var re_lit = try Regex.init(alloc, "[!@#]", .{ .bang_class_negation = false });
+    defer re_lit.deinit();
+    try std.testing.expect(re_lit.acceptsSpan("!", .leftmost_first));
+    try std.testing.expect(re_lit.acceptsSpan("@", .leftmost_first));
+    try std.testing.expect(re_lit.acceptsSpan("#", .leftmost_first));
+    try std.testing.expect(!re_lit.acceptsSpan("a", .leftmost_first));
+
+    var rs_lit = try RegexSet.init(alloc, &.{"[!@#]"}, .{ .bang_class_negation = false });
+    defer rs_lit.deinit();
+    try std.testing.expect(rs_lit.isMatch("!"));
+    try std.testing.expect(!rs_lit.isMatch("a"));
 }

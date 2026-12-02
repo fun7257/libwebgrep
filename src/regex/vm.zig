@@ -119,8 +119,27 @@ pub const RegexScratch = struct {
     }
 };
 
+var next_regex_id: u64 = 1;
+
+fn allocateRegexId() u64 {
+    if (comptime builtin.single_threaded) {
+        var rid = next_regex_id;
+        next_regex_id +%= 1;
+        if (rid == 0) {
+            rid = next_regex_id;
+            next_regex_id +%= 1;
+        }
+        return rid;
+    } else {
+        var rid = @atomicRmw(u64, &next_regex_id, .Add, 1, .monotonic);
+        if (rid == 0) rid = @atomicRmw(u64, &next_regex_id, .Add, 1, .monotonic);
+        return rid;
+    }
+}
+
 pub const Regex = struct {
     allocator: std.mem.Allocator,
+    id: u64 = 0,
     insts: []Inst,
     unicode_ranges: []UnicodeRangeList = &.{},
     start_pc: u32,
@@ -274,6 +293,7 @@ pub const Regex = struct {
             .unicode_case = options.unicode_case,
             .unicode_classes = options.unicode_classes,
             .unicode_word_boundary = options.unicode_word_boundary,
+            .bang_class_negation = options.bang_class_negation,
             .multiline = options.multiline,
             .dot_all = options.dot_all,
             .max_inst = inst_cap,
@@ -311,8 +331,11 @@ pub const Regex = struct {
             }
         }
 
+        const regex_id = allocateRegexId();
+
         var self = Regex{
             .allocator = allocator,
+            .id = regex_id,
             .insts = insts,
             .unicode_ranges = unicode_ranges,
             .start_pc = root_frag.start,
@@ -322,7 +345,7 @@ pub const Regex = struct {
             .dot_all = compiler.dot_all,
             .num_captures = compiler.capture_count,
             .group_count = compiler.capture_count,
-            .anchored_start = std.mem.startsWith(u8, pattern, "\\A") and !hasTopLevelAlt(pattern),
+            .anchored_start = inst_mod.isNfaStartAnchored(insts, root_frag.start),
             .max_multiline_window = options.max_multiline_window,
             .max_dfa_states = options.max_dfa_states,
             .has_lazy = compiler.has_lazy,
@@ -743,7 +766,7 @@ pub const Regex = struct {
             if (comptime prefilter_mod.has_alt_small_simd) {
                 if (self.alt_small_prefilter) |*asp| {
                     if (self.alt_is_prefix and !self.alt_is_exact and self.precomputed_dfa != null) {
-                        const m = self.findAltSmall(asp, haystack, start, .earliest, null, null, true, nul) orelse return null;
+                        const m = self.findAltSmall(asp, haystack, start, mode, null, null, true, nul) orelse return null;
                         return m.end;
                     }
                 }
@@ -1187,15 +1210,13 @@ pub const Regex = struct {
                 }
                 if (comptime prefilter_mod.has_alt_small_simd) {
                     if (self.alt_small_prefilter) |*asp| {
-                        if (mode == .leftmost_first or asp.min_len == asp.max_len) {
-                            var unused_nul: ?usize = null;
-                            const ExactVerifier = struct {
-                                pub inline fn verify(_: @This(), _: []const u8, _: usize, pat_end: usize, _: usize) ?usize {
-                                    return pat_end;
-                                }
-                            };
-                            return asp.findVerified(haystack, start, false, &unused_nul, ExactVerifier{});
-                        }
+                        var unused_nul: ?usize = null;
+                        const ExactVerifier = struct {
+                            pub inline fn verify(_: @This(), _: []const u8, _: usize, pat_end: usize, _: usize) ?usize {
+                                return pat_end;
+                            }
+                        };
+                        return asp.findVerified(haystack, start, mode, false, &unused_nul, ExactVerifier{});
                     }
                 }
                 if (ap.find(haystack, start, mode)) |m| {
@@ -1223,7 +1244,7 @@ pub const Regex = struct {
                             .steps = steps,
                             .scratch = scratch,
                         };
-                        return switch (ap.findVerified(haystack, pos, .leftmost_first, &verifier)) {
+                        return switch (ap.findVerified(haystack, pos, mode, &verifier)) {
                             .match => |vm| Match{ .start = vm.start, .end = vm.end, .pattern_id = null },
                             .none, .aborted => null,
                         };
@@ -1236,7 +1257,7 @@ pub const Regex = struct {
                         .steps = steps,
                         .scratch = scratch,
                     };
-                    return switch (ap.findVerified(haystack, pos, .leftmost_first, &verifier)) {
+                    return switch (ap.findVerified(haystack, pos, mode, &verifier)) {
                         .match => |vm| Match{ .start = vm.start, .end = vm.end, .pattern_id = null },
                         .none, .aborted => null,
                     };
@@ -1453,7 +1474,7 @@ pub const Regex = struct {
     ) ?Match {
         if (comptime !prefilter_mod.has_alt_small_simd) unreachable;
         if (asp.has_uniform_chains) {
-            return asp.findVerified(haystack, start, watch_nul, nul, UniformChainVerifier{ .asp = asp });
+            return asp.findVerified(haystack, start, mode, watch_nul, nul, UniformChainVerifier{ .asp = asp });
         }
         const dfa = self.precomputed_dfa.?;
         if (dfa.stops_on_crlf) {
@@ -1464,7 +1485,7 @@ pub const Regex = struct {
                 .steps = steps,
                 .scratch = scratch,
             };
-            return asp.findVerified(haystack, start, watch_nul, nul, &verifier);
+            return asp.findVerified(haystack, start, mode, watch_nul, nul, &verifier);
         }
         var verifier = SmallAltDfaVerifier(false){
             .regex = self,
@@ -1473,7 +1494,7 @@ pub const Regex = struct {
             .steps = steps,
             .scratch = scratch,
         };
-        return asp.findVerified(haystack, start, watch_nul, nul, &verifier);
+        return asp.findVerified(haystack, start, mode, watch_nul, nul, &verifier);
     }
 
     fn AltDfaVerifier(comptime stops_on_crlf: bool, comptime watch_abort: bool, comptime bounded_cand: bool) type {
@@ -2907,7 +2928,7 @@ pub const Regex = struct {
         steps: ?*usize,
         scratch: ?*RegexScratch,
     ) ?Match {
-        if (!dfa.ensureInitialized(self.insts, self.start_pc, self.multiline, self.max_dfa_states)) {
+        if (!dfa.ensureInitialized(self.id, self.insts, self.start_pc, self.multiline, self.max_dfa_states)) {
             return self.runRangeAllowed(haystack, start, limit, limit, mode, AllowAny{}, steps, scratch);
         }
 
@@ -3483,7 +3504,7 @@ pub const Regex = struct {
                     .scratch = null,
                     .cand_limit = eff_end,
                 };
-                break :blk ap.findVerified(haystack[0..prefilter_end], scan_pos, .leftmost_first, &verifier);
+                break :blk ap.findVerified(haystack[0..prefilter_end], scan_pos, .earliest, &verifier);
             } else blk: {
                 var verifier = AltDfaVerifier(false, false, true){
                     .regex = self,
@@ -3494,7 +3515,7 @@ pub const Regex = struct {
                     .scratch = null,
                     .cand_limit = eff_end,
                 };
-                break :blk ap.findVerified(haystack[0..prefilter_end], scan_pos, .leftmost_first, &verifier);
+                break :blk ap.findVerified(haystack[0..prefilter_end], scan_pos, .earliest, &verifier);
             };
 
             switch (step) {
@@ -4126,7 +4147,7 @@ pub const Regex = struct {
                                     .steps = null,
                                     .scratch = null,
                                 };
-                                break :blk ap.findVerifiedWatched(haystack, pos, .leftmost_first, nul, &verifier);
+                                break :blk ap.findVerifiedWatched(haystack, pos, .earliest, nul, &verifier);
                             } else {
                                 var verifier = AltDfaVerifier(true, true, false){
                                     .regex = self,
@@ -4137,7 +4158,7 @@ pub const Regex = struct {
                                     .scratch = null,
                                     .orig_start = start,
                                 };
-                                break :blk ap.findVerifiedWatched(haystack, pos, .leftmost_first, nul, &verifier);
+                                break :blk ap.findVerifiedWatched(haystack, pos, .earliest, nul, &verifier);
                             }
                         } else blk: {
                             if (is_teddy) {
@@ -4149,7 +4170,7 @@ pub const Regex = struct {
                                     .steps = null,
                                     .scratch = null,
                                 };
-                                break :blk ap.findVerifiedWatched(haystack, pos, .leftmost_first, nul, &verifier);
+                                break :blk ap.findVerifiedWatched(haystack, pos, .earliest, nul, &verifier);
                             } else {
                                 var verifier = AltDfaVerifier(false, true, false){
                                     .regex = self,
@@ -4160,7 +4181,7 @@ pub const Regex = struct {
                                     .scratch = null,
                                     .orig_start = start,
                                 };
-                                break :blk ap.findVerifiedWatched(haystack, pos, .leftmost_first, nul, &verifier);
+                                break :blk ap.findVerifiedWatched(haystack, pos, .earliest, nul, &verifier);
                             }
                         };
                         return switch (step) {
@@ -4546,7 +4567,7 @@ pub const Regex = struct {
                         const dec = decodeValidUtf8At(haystack, pos, limit) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {
@@ -4792,7 +4813,7 @@ pub const Regex = struct {
                         const dec = decodeValidUtf8At(haystack, pos, limit) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {
@@ -5408,7 +5429,7 @@ pub const Regex = struct {
                         const dec = decodeValidUtf8At(haystack, pos, m.end) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {
@@ -6129,7 +6150,7 @@ inline fn matchPrefixUclassReverse(
         const b_last = haystack[cur - 1];
         if (b_last < 0x80) {
             if (!uc.allow_nl and b_last == '\n') break;
-            const in_set = (uc.has_ascii_set and uc.ascii_set.contains(b_last)) or inRanges(b_last, ranges);
+            const in_set = inst_mod.unicodeClassInAscii(uc.has_ascii_set, &uc.ascii_set, uc.ignore_case, ranges, b_last);
             if (if (uc.negated) in_set else !in_set) break;
             cur -= 1;
             reps += 1;

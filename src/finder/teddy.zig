@@ -508,7 +508,7 @@ pub fn EngineFor(comptime kind: IsaKind) type {
                 }
                 return if (comptime Verifier == void) null else .none;
             };
-            const check_end = if (comptime Verifier == void) chosen.start else @min(haystack.len, chosen.end);
+            const check_end = @min(haystack.len, chosen.end);
             if (watch_nul and nul_checked < check_end) {
                 if (memchr.find(lanes, haystack[0..check_end], nul_checked, 0)) |nul_at| {
                     nul_out.* = nul_at;
@@ -1451,5 +1451,26 @@ test "shift-based SIMD boundaries, fp0 adaptive fallback, findEnd, and NUL at st
         var nul_at: ?usize = null;
         try std.testing.expect(engine.findWatchingNul(&buf, 0, .earliest, &nul_at) == null);
         try std.testing.expectEqual(@as(?usize, 63), nul_at);
+    }
+}
+
+test "P1-13: Teddy findWatchingNul catches embedded NUL inside matched pattern" {
+    const pats = [_][]const u8{ "a\x00zzzzzzzz", "b\x00qqqqqqqq", "c\x00xxxxxxxx" };
+    const engine = Engine.init(&pats, false);
+
+    // Short haystack (scalar/tail path)
+    {
+        var nul_at: ?usize = null;
+        try std.testing.expect(engine.findWatchingNul("a\x00zzzzzzzz", 0, .earliest, &nul_at) == null);
+        try std.testing.expectEqual(@as(?usize, 1), nul_at);
+    }
+
+    // 64B-padded haystack (SIMD loop path)
+    {
+        var buf: [96]u8 = @splat(' ');
+        @memcpy(buf[16 .. 16 + pats[0].len], pats[0]);
+        var nul_at: ?usize = null;
+        try std.testing.expect(engine.findWatchingNul(&buf, 0, .earliest, &nul_at) == null);
+        try std.testing.expectEqual(@as(?usize, 17), nul_at);
     }
 }

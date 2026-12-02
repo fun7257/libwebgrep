@@ -148,6 +148,7 @@ pub const RegexSet = struct {
             .ignore_case = false,
             .unicode_case = options.unicode_case,
             .unicode_classes = options.unicode_classes,
+            .bang_class_negation = options.bang_class_negation,
             .multiline = options.multiline,
             .dot_all = options.dot_all,
             .max_inst = inst_cap,
@@ -193,6 +194,7 @@ pub const RegexSet = struct {
             if (@hasField(Compiler, "unicode_word_boundary")) {
                 compiler.unicode_word_boundary = options.unicode_word_boundary;
             }
+            compiler.bang_class_negation = options.bang_class_negation;
             compiler.multiline = options.multiline;
             compiler.dot_all = options.dot_all;
             compiler.saw_scoped_m = false;
@@ -236,7 +238,7 @@ pub const RegexSet = struct {
             } else {
                 all_ignore_case = false;
             }
-            if (!(std.mem.startsWith(u8, pat, "\\A") and !hasTopLevelAlt(pat))) {
+            if (!inst_mod.isNfaStartAnchored(compiler.insts.items, frag.start)) {
                 all_anchored = false;
             }
         }
@@ -2901,7 +2903,7 @@ pub const RegexSet = struct {
                         const dec = decodeValidUtf8At(haystack, pos, limit) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {
@@ -3163,7 +3165,7 @@ pub const RegexSet = struct {
                         const dec = decodeValidUtf8At(haystack, pos, limit) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {
@@ -3489,7 +3491,7 @@ pub const RegexSet = struct {
                         const dec = decodeValidUtf8At(haystack, pos, limit) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {
@@ -3719,7 +3721,7 @@ pub const RegexSet = struct {
                         const dec = decodeValidUtf8At(haystack, pos, limit) orelse continue;
                         const ranges = self.unicode_ranges[uc.range_idx].ranges;
                         var in_set = (dec.cp < 0x80 and uc.has_ascii_set and uc.ascii_set.contains(@intCast(dec.cp))) or inRanges(dec.cp, ranges);
-                        if (!in_set and uc.ignore_case and dec.cp >= 0x80) {
+                        if (!in_set and uc.ignore_case) {
                             var eq: [4]u21 = undefined;
                             const n_eq = unicode_fold.foldEquivalents(dec.cp, &eq);
                             for (eq[0..n_eq]) |alt_cp| {

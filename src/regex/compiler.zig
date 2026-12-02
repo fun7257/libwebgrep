@@ -39,6 +39,7 @@ pub const Compiler = struct {
     unicode_case: bool = true,
     unicode_classes: bool = false,
     unicode_word_boundary: bool = true,
+    bang_class_negation: bool = true,
     multiline: bool,
     dot_all: bool,
     capture_count: u8 = 0,
@@ -633,6 +634,8 @@ pub const Compiler = struct {
     fn parseRepeat(self: *Compiler) Error!Frag {
         self.skipExtended();
         const atom_start_pos = self.pos;
+        const pre_inst_len = self.insts.items.len;
+        const pre_unicode_len = self.unicode_ranges.items.len;
         var atom = try self.parseAtom();
         const atom_end_pos = self.pos;
 
@@ -672,7 +675,7 @@ pub const Compiler = struct {
                     }
                     if (self.ungreedy) lazy = !lazy;
                     if (lazy) self.has_lazy = true;
-                    atom = try self.applyBoundedRepeat(atom, atom_start_pos, atom_end_pos, bounds.min, bounds.max, lazy);
+                    atom = try self.applyBoundedRepeat(atom, atom_start_pos, atom_end_pos, pre_inst_len, pre_unicode_len, bounds.min, bounds.max, lazy);
                 },
                 else => break,
             }
@@ -784,6 +787,8 @@ pub const Compiler = struct {
         first_atom: Frag,
         atom_start_pos: usize,
         atom_end_pos: usize,
+        pre_inst_len: usize,
+        pre_unicode_len: usize,
         min: usize,
         max: ?usize,
         lazy: bool,
@@ -793,7 +798,11 @@ pub const Compiler = struct {
 
         var current: ?Frag = null;
         if (min == 0) {
-            self.insts.shrinkRetainingCapacity(first_atom.start);
+            for (self.unicode_ranges.items[pre_unicode_len..]) |item| {
+                if (item.owned) self.allocator.free(item.ranges);
+            }
+            self.unicode_ranges.shrinkRetainingCapacity(pre_unicode_len);
+            self.insts.shrinkRetainingCapacity(pre_inst_len);
         } else {
             current = first_atom;
             var k: usize = 1;
@@ -1421,7 +1430,7 @@ pub const Compiler = struct {
             return self.fail(error.RegexSyntax, .unclosed_char_class, class_start_pos, "unclosed character class '['");
         }
         var negated = false;
-        if (self.pattern[self.pos] == '^' or self.pattern[self.pos] == '!') {
+        if (inst_mod.isClassNegationAt(self.pattern, self.pos, self.bang_class_negation)) {
             negated = true;
             self.pos += 1;
         }
@@ -1448,6 +1457,12 @@ pub const Compiler = struct {
                     }
                 }
                 if (has_unicode_ranges) {
+                    if (set.bits[2] == std.math.maxInt(u64) and set.bits[3] == std.math.maxInt(u64)) {
+                        set.bits[2] = 0;
+                        set.bits[3] = 0;
+                        try unicode_list.append(self.allocator, .{ .start = 0x80, .end = 0x10FFFF });
+                        all_folds_expanded = false;
+                    }
                     const owned_ranges = try sortAndMergeRanges(self.allocator, &unicode_list);
                     var owned_transferred = false;
                     errdefer if (!owned_transferred) self.allocator.free(owned_ranges);
@@ -1498,6 +1513,24 @@ pub const Compiler = struct {
                             owned_transferred = true;
                             return self.emitUnicodeClassInst(range_idx, false, set, true);
                         }
+                    }
+                } else {
+                    if (!self.multiline) set.clear('\n');
+                    const utf8_neg = (set.bits[2] == std.math.maxInt(u64) and set.bits[3] == std.math.maxInt(u64));
+                    if (utf8_neg) {
+                        const end_jmp = try self.emit(.{ .jmp = 0 });
+                        const cont1 = try self.emit(.{ .any_cont = .{ .out = end_jmp } });
+                        const cont2 = try self.emit(.{ .any_cont = .{ .out = cont1 } });
+                        const cont3 = try self.emit(.{ .any_cont = .{ .out = cont2 } });
+                        const pc = try self.emit(.{ .class = .{
+                            .set = set,
+                            .out = end_jmp,
+                            .utf8_negated = true,
+                            .cont1 = cont1,
+                            .cont2 = cont2,
+                            .cont3 = cont3,
+                        } });
+                        return .{ .start = pc, .end = end_jmp };
                     }
                 }
                 const pc = try self.emit(.{ .class = .{ .set = set, .out = 0 } });
@@ -1663,6 +1696,10 @@ pub const Compiler = struct {
                                 set.setRange(@intCast(lo_cp), 0x7F, self.ignore_case);
                                 has_byte_set = true;
                                 try unicode_list.append(self.allocator, .{ .start = 0x80, .end = hi_cp });
+                                if (self.ignore_case and self.unicode_case) {
+                                    if (0x017F <= hi_cp) set.setWithCase('s', true);
+                                    if (0x212A <= hi_cp) set.setWithCase('k', true);
+                                }
                                 all_folds_expanded = false;
                             } else {
                                 try unicode_list.append(self.allocator, .{ .start = lo_cp, .end = hi_cp });
@@ -1673,6 +1710,14 @@ pub const Compiler = struct {
                                             try self.appendFoldVariants(&set, &has_byte_set, &unicode_list, cp);
                                         }
                                     } else {
+                                        if (lo_cp <= 0x017F and 0x017F <= hi_cp) {
+                                            set.setWithCase('s', true);
+                                            has_byte_set = true;
+                                        }
+                                        if (lo_cp <= 0x212A and 0x212A <= hi_cp) {
+                                            set.setWithCase('k', true);
+                                            has_byte_set = true;
+                                        }
                                         all_folds_expanded = false;
                                     }
                                 }

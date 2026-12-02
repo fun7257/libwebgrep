@@ -294,12 +294,64 @@ pub const Engine = struct {
             i.* = 1;
         }
         @setEvalBranchQuota(4000);
+        if (comptime watch_nul) {
+            return self.scanChunkedNul(hay, i, end, fwd, nul_checked, nul_out);
+        }
+        return self.scanFallbackRange(hay, i, end, fwd);
+    }
+
+    inline fn scanFallbackRange(
+        self: *const Engine,
+        hay: []const u8,
+        i: *usize,
+        end: usize,
+        fwd: usize,
+    ) ?usize {
+        @setEvalBranchQuota(4000);
         switch (self.npos) {
             inline 0...8 => |npos| switch (self.nneg) {
                 inline 0...4 => |nneg| return scanFixed(self, hay, i, end, fwd, npos, nneg),
                 else => return scanSlow(self, hay, i, end, fwd),
             },
             else => return scanSlow(self, hay, i, end, fwd),
+        }
+    }
+
+    noinline fn scanChunkedNul(
+        self: *const Engine,
+        hay: []const u8,
+        i: *usize,
+        end: usize,
+        fwd: usize,
+        nul_checked: *usize,
+        nul_out: *?usize,
+    ) ?usize {
+        const chunk_size: usize = 32 * 1024;
+        var win_end = @min(end, i.* +| chunk_size);
+        while (true) {
+            if (nul_checked.* < win_end) {
+                if (memchr.find(width, hay[0..win_end], nul_checked.*, 0)) |nul_at| {
+                    if (nul_at > nul_checked.*) nul_checked.* = nul_at;
+                    if (nul_at < i.*) {
+                        nul_out.* = nul_at;
+                        return null;
+                    }
+                    if (self.scanFallbackRange(hay, i, nul_at, fwd)) |found| {
+                        return found;
+                    }
+                    while (i.* < nul_at) : (i.* += 1) {
+                        if (self.hitScalar(hay, i.*)) return i.*;
+                    }
+                    nul_out.* = nul_at;
+                    return null;
+                }
+                nul_checked.* = win_end;
+            }
+            if (self.scanFallbackRange(hay, i, win_end, fwd)) |found| {
+                return found;
+            }
+            if (win_end >= end) return null;
+            win_end = @min(end, win_end +| chunk_size);
         }
     }
 
@@ -904,4 +956,43 @@ test "adjacent pairs in long text, including window boundaries" {
     const second = engine.find(&buf, first.end, .leftmost_first).?;
     try std.testing.expectEqual(@as(usize, 100), second.start);
     try std.testing.expectEqual(@as(usize, 102), second.end);
+}
+
+test "P2-Perf-6: pairs.Engine >8-bucket fallback watches NUL in 32 KiB windows" {
+    const alloc = std.testing.allocator;
+    // 12 short distinct patterns producing >8 digram hash buckets -> scanFixed/scanSlow path
+    const pats = [_][]const u8{
+        "q1", "w2", "e3", "r4", "t5", "y6",
+        "u7", "i8", "o9", "p0", "z!", "x@",
+    };
+    var engine = (try Engine.create(alloc, &pats, false)).?;
+    defer engine.deinit();
+    try std.testing.expect(engine.collectDirect() == null);
+    try std.testing.expect(engine.collectBuckets() == null);
+
+    const buf = try alloc.alloc(u8, 80 * 1024);
+    defer alloc.free(buf);
+    @memset(buf, 'a');
+
+    // 1. NUL at byte 0 reports immediately
+    buf[0] = 0;
+    var nul_at: ?usize = null;
+    try std.testing.expect(engine.findWatchingNul(buf, 0, .earliest, &nul_at) == null);
+    try std.testing.expectEqual(@as(?usize, 0), nul_at);
+
+    // 2. NUL in second 32 KiB window with no match
+    buf[0] = 'a';
+    buf[40_000] = 0;
+    nul_at = null;
+    try std.testing.expect(engine.findWatchingNul(buf, 0, .earliest, &nul_at) == null);
+    try std.testing.expectEqual(@as(?usize, 40_000), nul_at);
+
+    // 3. Valid match just before NUL inside tail of chunk wins over NUL
+    buf[39_995] = 'q';
+    buf[39_996] = '1';
+    nul_at = null;
+    const hit = engine.findWatchingNul(buf, 0, .earliest, &nul_at) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 39_995), hit.start);
+    try std.testing.expectEqual(@as(usize, 39_997), hit.end);
+    try std.testing.expect(nul_at == null);
 }

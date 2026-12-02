@@ -896,7 +896,7 @@ pub const Ac = struct {
             }
             self.noteAnchor(haystack, at, start, mode, &best, restrict);
             if (watch_nul and haystack[at] == 0) {
-                if (best == null or at < best.?.start) {
+                if (best == null or at < best.?.end) {
                     nul_out.* = at;
                     return null;
                 }
@@ -907,7 +907,7 @@ pub const Ac = struct {
         if (watch_nul) {
             if (nul_out.*) |nul_at| {
                 if (best) |chosen| {
-                    if (chosen.start <= nul_at) {
+                    if (chosen.end <= nul_at) {
                         nul_out.* = null;
                         return .{ .start = chosen.start, .end = chosen.end, .pattern_id = chosen.id };
                     }
@@ -921,10 +921,13 @@ pub const Ac = struct {
             }
             return null;
         };
-        if (watch_nul and nul_checked < chosen.start) {
-            if (memchr.find(memchr.native_width, haystack[0..chosen.start], nul_checked, 0)) |nul_at| {
-                nul_out.* = nul_at;
-                return null;
+        if (watch_nul) {
+            const check_end = @min(haystack.len, chosen.end);
+            if (nul_checked < check_end) {
+                if (memchr.find(memchr.native_width, haystack[0..check_end], nul_checked, 0)) |nul_at| {
+                    nul_out.* = nul_at;
+                    return null;
+                }
             }
         }
         return .{ .start = chosen.start, .end = chosen.end, .pattern_id = chosen.id };
@@ -3353,4 +3356,28 @@ test "Ac.findEnd parity across pure hybrid dense+sparse AC (warmup and 4-stream 
             try std.testing.expectEqual(@as(?usize, want.end), ac.findEnd(hay, 0, mode));
         }
     }
+}
+
+test "P1-13: Ac.findAnchored findWatchingNul catches embedded NUL inside matched pattern" {
+    const alloc = std.testing.allocator;
+    const n_pats = 33;
+    var storage: [n_pats][6]u8 = undefined;
+    var pats: [n_pats][]const u8 = undefined;
+    for (0..n_pats) |i| {
+        storage[i] = .{ 0x01, 0x00, 'a' + @as(u8, @intCast(i % 26)), 'a' + @as(u8, @intCast((i / 26) % 26)), 'x', 'y' };
+        pats[i] = &storage[i];
+    }
+    var ac = try build(alloc, &pats, false);
+    defer ac.deinit();
+    try std.testing.expect(ac.use_anchor);
+
+    var nul_at: ?usize = null;
+    try std.testing.expect(ac.findWatchingNul(pats[0], 0, .earliest, &nul_at) == null);
+    try std.testing.expectEqual(@as(?usize, 1), nul_at);
+
+    var buf: [64]u8 = @splat(' ');
+    @memcpy(buf[10..][0..pats[5].len], pats[5]);
+    nul_at = null;
+    try std.testing.expect(ac.findWatchingNul(&buf, 0, .leftmost_first, &nul_at) == null);
+    try std.testing.expectEqual(@as(?usize, 11), nul_at);
 }

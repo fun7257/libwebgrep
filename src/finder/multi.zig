@@ -65,6 +65,8 @@ pub const Multi = struct {
     empty_only: bool,
     /// Owned by the caller. Used for whole-line comparison and whole-word per-pattern verification without copying pattern bytes.
     patterns: []const []const u8,
+    /// Original (pre-Unicode-variant-expansion) logical pattern count when `owned_pattern_ids != null`.
+    orig_pattern_count: ?usize = null,
     owned_patterns: ?[][]const u8 = null,
     owned_variant_bytes: ?[][]u8 = null,
     owned_pattern_ids: ?[]u32 = null,
@@ -253,12 +255,16 @@ pub const Multi = struct {
         return @intCast(max_nl);
     }
 
+    inline fn logicalPatternCount(self: *const Multi) usize {
+        return self.orig_pattern_count orelse self.patterns.len;
+    }
+
     pub inline fn watchedIsExact(self: *const Multi) bool {
-        return self.patterns.len <= 1;
+        return self.logicalPatternCount() <= 1;
     }
 
     pub inline fn watchedHasExactStart(self: *const Multi) bool {
-        return self.patterns.len <= 1;
+        return self.logicalPatternCount() <= 1;
     }
 
     /// Builds a multi-pattern finder from newline-separated pattern text. Each line is one pattern,
@@ -448,9 +454,10 @@ pub const Multi = struct {
     /// Returns the full-span match (including `pattern_id`) if `span` equals any pattern.
     pub fn matchSpan(self: *const Multi, span: []const u8, mode: matcher.MatchMode) ?matcher.Match {
         var best: ?Naive = null;
+        const use_unicode_fold = self.unicode_case and self.owned_pattern_ids == null;
         for (self.patterns, 0..) |pat, i| {
             const fold = self.foldOf(i);
-            const matched = if (self.unicode_case and fold)
+            const matched = if (use_unicode_fold and fold)
                 unicode_fold.eqlFolded(pat, span)
             else
                 ascii.eql(pat, span, fold);
@@ -538,10 +545,11 @@ pub const Multi = struct {
         allow: anytype,
     ) ?matcher.Match {
         var best: ?Naive = null;
+        const use_unicode_fold = self.unicode_case and self.owned_pattern_ids == null;
         for (self.patterns, 0..) |pat, id_usize| {
             const pid = self.mapPatternId(@intCast(id_usize)) orelse @as(u32, @intCast(id_usize));
             const fold = self.foldOf(id_usize);
-            if (self.unicode_case and fold) {
+            if (use_unicode_fold and fold) {
                 if (unicode_fold.matchFoldedPrefix(pat, haystack[at..])) |match_len| {
                     if (callAllowAny(allow, haystack, at, at + match_len)) {
                         const cand = Naive{ .start = at, .end = at + match_len, .id = pid };
@@ -584,12 +592,13 @@ pub const Multi = struct {
             else => null,
         };
         var best: ?Naive = null;
+        const use_unicode_fold = self.unicode_case and self.owned_pattern_ids == null;
         var i = start;
         while (i <= haystack.len) : (i += 1) {
             for (self.patterns, 0..) |pat, id_usize| {
                 const pid = self.mapPatternId(@intCast(id_usize)) orelse @as(u32, @intCast(id_usize));
                 const fold = if (flags) |list| list[id_usize] else self.ignore_case;
-                if (self.unicode_case and fold) {
+                if (use_unicode_fold and fold) {
                     if (unicode_fold.matchFoldedPrefix(pat, haystack[i..])) |match_len| {
                         if (callAllowAny(allow, haystack, i, i + match_len)) {
                             const cand = Naive{ .start = i, .end = i + match_len, .id = pid };
@@ -763,7 +772,7 @@ pub const Multi = struct {
         for (self.patterns) |pat| {
             if (pat.len > max_len) max_len = pat.len;
         }
-        if (self.unicode_case) max_len *|= 3;
+        if (self.unicode_case and self.owned_pattern_ids == null) max_len *|= 3;
         return max_len;
     }
 
@@ -773,16 +782,20 @@ pub const Multi = struct {
         at: usize,
         verifier: anytype,
     ) VerifiedStep {
+        const use_unicode_fold = self.unicode_case and self.owned_pattern_ids == null;
+        var last_pid: usize = std.math.maxInt(usize);
         for (self.patterns, 0..) |pat, id_usize| {
             const pid: usize = self.mapPatternId(@intCast(id_usize)) orelse @as(u32, @intCast(id_usize));
+            if (pid == last_pid) continue;
             const fold = self.foldOf(id_usize);
-            const match_len: usize = if (self.unicode_case and fold)
+            const match_len: usize = if (use_unicode_fold and fold)
                 unicode_fold.matchFoldedPrefix(pat, haystack[at..]) orelse continue
             else blk: {
                 if (at + pat.len > haystack.len) continue;
                 if (!ascii.eql(pat, haystack[at..][0..pat.len], fold)) continue;
                 break :blk pat.len;
             };
+            last_pid = pid;
             const pat_end = at + match_len;
             switch (verifier.verify(haystack, at, pat_end, pid)) {
                 .accept => |end| return .{ .match = .{ .start = at, .end = end, .id = pid } },
@@ -805,18 +818,22 @@ pub const Multi = struct {
             .abort => return .{ .aborted = hit.start },
             .reject => {},
         }
-        if (self.patterns.len <= 1) return .none;
+        if (self.logicalPatternCount() <= 1) return .none;
         const at = hit.start;
+        const use_unicode_fold = self.unicode_case and self.owned_pattern_ids == null;
+        var last_pid: usize = std.math.maxInt(usize);
         for (self.patterns, 0..) |pat, id_usize| {
             const pid: usize = self.mapPatternId(@intCast(id_usize)) orelse @as(u32, @intCast(id_usize));
+            if (pid == last_pid) continue;
             const fold = self.foldOf(id_usize);
-            const match_len: usize = if (self.unicode_case and fold)
+            const match_len: usize = if (use_unicode_fold and fold)
                 unicode_fold.matchFoldedPrefix(pat, haystack[at..]) orelse continue
             else blk: {
                 if (at + pat.len > haystack.len) continue;
                 if (!ascii.eql(pat, haystack[at..][0..pat.len], fold)) continue;
                 break :blk pat.len;
             };
+            last_pid = pid;
             const pat_end = at + match_len;
             if (pid == hit_id and pat_end == hit.end) continue;
             switch (verifier.verify(haystack, at, pat_end, pid)) {
@@ -835,7 +852,7 @@ pub const Multi = struct {
         best: *?VerifiedMatch,
         verifier: anytype,
     ) ?usize {
-        if (self.patterns.len <= 1) {
+        if (self.logicalPatternCount() <= 1) {
             const hit_id: usize = hit.pattern_id orelse 0;
             switch (verifier.verify(haystack, hit.start, hit.end, hit_id)) {
                 .accept => |end| {
@@ -852,16 +869,20 @@ pub const Multi = struct {
             return null;
         }
         const at = hit.start;
+        const use_unicode_fold = self.unicode_case and self.owned_pattern_ids == null;
+        var last_pid: usize = std.math.maxInt(usize);
         for (self.patterns, 0..) |pat, id_usize| {
             const pid: usize = self.mapPatternId(@intCast(id_usize)) orelse @as(u32, @intCast(id_usize));
+            if (pid == last_pid) continue;
             const fold = self.foldOf(id_usize);
-            const match_len: usize = if (self.unicode_case and fold)
+            const match_len: usize = if (use_unicode_fold and fold)
                 unicode_fold.matchFoldedPrefix(pat, haystack[at..]) orelse continue
             else blk: {
                 if (at + pat.len > haystack.len) continue;
                 if (!ascii.eql(pat, haystack[at..][0..pat.len], fold)) continue;
                 break :blk pat.len;
             };
+            last_pid = pid;
             const pat_end = at + match_len;
             switch (verifier.verify(haystack, at, pat_end, pid)) {
                 .accept => |end| {
@@ -944,7 +965,7 @@ pub const Multi = struct {
                 else
                     raw_hit;
                 if (hit.start > nul_checked) nul_checked = hit.start;
-                const step = if (used_leftmost or self.patterns.len <= 1)
+                const step = if (used_leftmost or self.logicalPatternCount() <= 1)
                     self.verifyLeftmostAt(haystack, hit, verifier)
                 else
                     self.verifyLeftmostAllAt(haystack, hit.start, verifier);
@@ -1178,6 +1199,7 @@ fn initUnicodeFolded(
         plain_opts.case = if (first_flag) .insensitive else .sensitive;
         var res = try Multi.init(allocator, owned_slices, plain_opts);
         res.unicode_case = true;
+        res.orig_pattern_count = patterns.len;
         res.owned_patterns = owned_slices;
         res.owned_variant_bytes = owned_variants;
         res.owned_pattern_ids = owned_ids;
@@ -1203,6 +1225,7 @@ fn initUnicodeFolded(
         .max_multiline_window = ml_win,
         .empty_only = false,
         .patterns = owned_slices,
+        .orig_pattern_count = patterns.len,
         .owned_patterns = owned_slices,
         .owned_variant_bytes = owned_variants,
         .owned_pattern_ids = owned_ids,
@@ -2030,4 +2053,36 @@ test "Multi.initUnicodeFolded mixed ASCII and Unicode OOM rollback" {
         oomInit,
         .{ smart_pats, matcher.FindOptions{ .case = .smart, .unicode_case = true }, "xxΣIGMAyy" },
     );
+}
+
+test "P2-Perf-6: Multi.initUnicodeFolded preserves logical pattern count and deduplicates verify" {
+    const alloc = std.testing.allocator;
+    // 1. Single Unicode-folded pattern must report watchedIsExact/watchedHasExactStart == true
+    var single = try Multi.init(alloc, &.{"straße"}, .{ .case = .insensitive, .unicode_case = true });
+    defer single.deinit();
+    try std.testing.expect(single.watchedIsExact());
+    try std.testing.expect(single.watchedHasExactStart());
+
+    // 2. Mixed smart-case Unicode-folded patterns must invoke verifier at most once per (at, pid)
+    const pats: []const []const u8 = &.{ "Straße", "straße" };
+    var mixed = try Multi.init(alloc, pats, .{ .case = .smart, .unicode_case = true });
+    defer mixed.deinit();
+    try std.testing.expect(!mixed.watchedIsExact());
+
+    const CountingVerifier = struct {
+        calls: usize = 0,
+        pub fn verify(self: *@This(), _: []const u8, _: usize, _: usize, _: usize) VerifyResult {
+            self.calls += 1;
+            return .reject;
+        }
+    };
+
+    var v_early = CountingVerifier{};
+    try std.testing.expectEqual(VerifiedStep.none, mixed.findVerified("straẞe", 0, .earliest, &v_early));
+    // Only pattern 1 ("straße") matches "straẞe" at offset 0 -> must verify exactly once, not 4x!
+    try std.testing.expectEqual(@as(usize, 1), v_early.calls);
+
+    var v_left = CountingVerifier{};
+    try std.testing.expectEqual(VerifiedStep.none, mixed.findVerified("straẞe", 0, .leftmost_first, &v_left));
+    try std.testing.expectEqual(@as(usize, 1), v_left.calls);
 }

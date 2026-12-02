@@ -380,20 +380,56 @@ pub const AltSmallPrefilter = struct {
         none,
         match: matcher.Match,
         nul,
+        done,
     };
+
+    inline fn firstZeroInBlock(block_at: usize, zero_vec: Vec) ?usize {
+        if (comptime alt_small_isa == .neon) {
+            const zh: [2]u64 = @bitCast(zero_vec);
+            if ((zh[0] | zh[1]) != 0) {
+                @branchHint(.cold);
+                const zrel: usize = if (zh[0] != 0)
+                    @as(usize, @ctz(zh[0])) >> 3
+                else
+                    8 + (@as(usize, @ctz(zh[1])) >> 3);
+                return block_at + zrel;
+            }
+            return null;
+        } else {
+            const zero: Vec = @splat(0);
+            const z_bits: MaskInt = @bitCast(zero_vec != zero);
+            if (z_bits != 0) {
+                @branchHint(.cold);
+                return block_at + @as(usize, @ctz(z_bits));
+            }
+            return null;
+        }
+    }
 
     inline fn verifyBlock(
         self: *const AltSmallPrefilter,
         haystack: []const u8,
         block_at: usize,
-        max_at: usize,
+        eff_max_at: *usize,
         cand_vec: Vec,
         zero_vec: Vec,
         comptime watch_nul: bool,
+        comptime earliest: bool,
+        best: *?matcher.Match,
+        first_nul: *?usize,
         nul_out: *?usize,
         verifier: anytype,
     ) BlockHit {
         const off: usize = self.common_off;
+        const min_tail: usize = @as(usize, self.min_len) - off;
+        const block_nul: ?usize = if (watch_nul) firstZeroInBlock(block_at, zero_vec) else null;
+        if (comptime watch_nul and earliest) {
+            if (block_nul) |zpos| {
+                first_nul.* = if (first_nul.*) |fz| @min(fz, zpos) else zpos;
+                if (zpos < min_tail) return .done;
+                eff_max_at.* = @min(eff_max_at.*, zpos - min_tail);
+            }
+        }
         if (comptime alt_small_isa == .neon) {
             const halves: [2]u64 = @bitCast(cand_vec);
             if ((halves[0] | halves[1]) != 0) {
@@ -404,7 +440,7 @@ pub const AltSmallPrefilter = struct {
                         const cand_mask: u8 = @truncate(word >> @intCast(lane * 8));
                         word &= ~(@as(u64, 0xFF) << @intCast(lane * 8));
                         const at = block_at + half_idx * 8 + lane;
-                        if (at > max_at) break;
+                        if (at > eff_max_at.*) break;
                         const pat_start = at - off;
                         var bits: u8 = cand_mask;
                         while (bits != 0) : (bits &= bits - 1) {
@@ -413,41 +449,57 @@ pub const AltSmallPrefilter = struct {
                             const pat_end = pat_start + self.pat_len[id];
                             if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
                                 if (watch_nul) {
-                                    const zh: [2]u64 = @bitCast(zero_vec);
-                                    if ((zh[0] | zh[1]) != 0) {
-                                        @branchHint(.cold);
-                                        const zrel: usize = if (zh[0] != 0)
-                                            @as(usize, @ctz(zh[0])) >> 3
-                                        else
-                                            8 + (@as(usize, @ctz(zh[1])) >> 3);
-                                        const zpos = block_at + zrel;
-                                        if (zpos < match_end) {
-                                            nul_out.* = zpos;
-                                            return .nul;
+                                    if (comptime earliest) {
+                                        if (first_nul.*) |fz| {
+                                            if (fz < match_end) continue;
                                         }
-                                    }
-                                    if (match_end > block_at + vec_len) {
-                                        if (memchr.find(vec_len, haystack[0..match_end], block_at + vec_len, 0)) |z| {
-                                            nul_out.* = z;
-                                            return .nul;
+                                        const search_end = if (first_nul.*) |fz| @min(match_end, fz) else match_end;
+                                        if (search_end > block_at + vec_len) {
+                                            if (memchr.find(vec_len, haystack[0..search_end], block_at + vec_len, 0)) |z| {
+                                                first_nul.* = if (first_nul.*) |fz| @min(fz, z) else z;
+                                                if (z < min_tail) return .done;
+                                                eff_max_at.* = @min(eff_max_at.*, z - min_tail);
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        if (block_nul) |zpos| {
+                                            if (zpos < match_end) {
+                                                nul_out.* = zpos;
+                                                return .nul;
+                                            }
+                                        }
+                                        if (match_end > block_at + vec_len) {
+                                            if (memchr.find(vec_len, haystack[0..match_end], block_at + vec_len, 0)) |z| {
+                                                nul_out.* = z;
+                                                return .nul;
+                                            }
                                         }
                                     }
                                 }
-                                return .{ .match = .{ .start = pat_start, .end = match_end, .pattern_id = null } };
+                                if (comptime earliest) {
+                                    const cand = matcher.Match{ .start = pat_start, .end = match_end, .pattern_id = null };
+                                    if (best.* == null or cand.end < best.*.?.end or (cand.end == best.*.?.end and cand.start < best.*.?.start)) {
+                                        best.* = cand;
+                                        if (cand.end <= min_tail) return .done;
+                                        eff_max_at.* = @min(eff_max_at.*, cand.end - min_tail - 1);
+                                    }
+                                } else {
+                                    return .{ .match = .{ .start = pat_start, .end = match_end, .pattern_id = null } };
+                                }
                             }
                         }
                     }
                 }
             }
+            if (comptime earliest) {
+                if (watch_nul and block_nul != null) return .done;
+                if (block_at + vec_len > eff_max_at.*) return .done;
+                return .none;
+            }
             if (watch_nul) {
-                const zh: [2]u64 = @bitCast(zero_vec);
-                if ((zh[0] | zh[1]) != 0) {
-                    @branchHint(.cold);
-                    const zrel: usize = if (zh[0] != 0)
-                        @as(usize, @ctz(zh[0])) >> 3
-                    else
-                        8 + (@as(usize, @ctz(zh[1])) >> 3);
-                    nul_out.* = block_at + zrel;
+                if (block_nul) |zpos| {
+                    nul_out.* = zpos;
                     return .nul;
                 }
             }
@@ -460,7 +512,7 @@ pub const AltSmallPrefilter = struct {
                 while (cand_bits != 0) : (cand_bits &= cand_bits - 1) {
                     const lane: usize = @ctz(cand_bits);
                     const at = block_at + lane;
-                    if (at > max_at) break;
+                    if (at > eff_max_at.*) break;
                     const pat_start = at - off;
                     var bits: u8 = cand_arr[lane];
                     while (bits != 0) : (bits &= bits - 1) {
@@ -469,32 +521,56 @@ pub const AltSmallPrefilter = struct {
                         const pat_end = pat_start + self.pat_len[id];
                         if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
                             if (watch_nul) {
-                                const z_bits: MaskInt = @bitCast(zero_vec != zero);
-                                if (z_bits != 0) {
-                                    @branchHint(.cold);
-                                    const zpos = block_at + @as(usize, @ctz(z_bits));
-                                    if (zpos < match_end) {
-                                        nul_out.* = zpos;
-                                        return .nul;
+                                if (comptime earliest) {
+                                    if (first_nul.*) |fz| {
+                                        if (fz < match_end) continue;
                                     }
-                                }
-                                if (match_end > block_at + vec_len) {
-                                    if (memchr.find(vec_len, haystack[0..match_end], block_at + vec_len, 0)) |z| {
-                                        nul_out.* = z;
-                                        return .nul;
+                                    const search_end = if (first_nul.*) |fz| @min(match_end, fz) else match_end;
+                                    if (search_end > block_at + vec_len) {
+                                        if (memchr.find(vec_len, haystack[0..search_end], block_at + vec_len, 0)) |z| {
+                                            first_nul.* = if (first_nul.*) |fz| @min(fz, z) else z;
+                                            if (z < min_tail) return .done;
+                                            eff_max_at.* = @min(eff_max_at.*, z - min_tail);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    if (block_nul) |zpos| {
+                                        if (zpos < match_end) {
+                                            nul_out.* = zpos;
+                                            return .nul;
+                                        }
+                                    }
+                                    if (match_end > block_at + vec_len) {
+                                        if (memchr.find(vec_len, haystack[0..match_end], block_at + vec_len, 0)) |z| {
+                                            nul_out.* = z;
+                                            return .nul;
+                                        }
                                     }
                                 }
                             }
-                            return .{ .match = .{ .start = pat_start, .end = match_end, .pattern_id = null } };
+                            if (comptime earliest) {
+                                const cand = matcher.Match{ .start = pat_start, .end = match_end, .pattern_id = null };
+                                if (best.* == null or cand.end < best.*.?.end or (cand.end == best.*.?.end and cand.start < best.*.?.start)) {
+                                    best.* = cand;
+                                    if (cand.end <= min_tail) return .done;
+                                    eff_max_at.* = @min(eff_max_at.*, cand.end - min_tail - 1);
+                                }
+                            } else {
+                                return .{ .match = .{ .start = pat_start, .end = match_end, .pattern_id = null } };
+                            }
                         }
                     }
                 }
             }
+            if (comptime earliest) {
+                if (watch_nul and block_nul != null) return .done;
+                if (block_at + vec_len > eff_max_at.*) return .done;
+                return .none;
+            }
             if (watch_nul) {
-                const z_bits: MaskInt = @bitCast(zero_vec != zero);
-                if (z_bits != 0) {
-                    @branchHint(.cold);
-                    nul_out.* = block_at + @as(usize, @ctz(z_bits));
+                if (block_nul) |zpos| {
+                    nul_out.* = zpos;
                     return .nul;
                 }
             }
@@ -506,6 +582,7 @@ pub const AltSmallPrefilter = struct {
         self: *const AltSmallPrefilter,
         haystack: []const u8,
         start: usize,
+        mode: matcher.MatchMode,
         comptime watch_nul: bool,
         nul_out: *?usize,
         verifier: anytype,
@@ -518,16 +595,23 @@ pub const AltSmallPrefilter = struct {
             }
             return null;
         }
-        if (self.all_range16) {
-            return self.findLoop(true, watch_nul, haystack, start, nul_out, verifier);
+        if (mode == .earliest) {
+            if (self.all_range16) {
+                return self.findLoop(true, watch_nul, true, haystack, start, nul_out, verifier);
+            }
+            return self.findLoop(false, watch_nul, true, haystack, start, nul_out, verifier);
         }
-        return self.findLoop(false, watch_nul, haystack, start, nul_out, verifier);
+        if (self.all_range16) {
+            return self.findLoop(true, watch_nul, false, haystack, start, nul_out, verifier);
+        }
+        return self.findLoop(false, watch_nul, false, haystack, start, nul_out, verifier);
     }
 
     fn findLoop(
         self: *const AltSmallPrefilter,
         comptime use_range16: bool,
         comptime watch_nul: bool,
+        comptime earliest: bool,
         haystack: []const u8,
         start: usize,
         nul_out: *?usize,
@@ -540,7 +624,9 @@ pub const AltSmallPrefilter = struct {
 
         const off: usize = self.common_off;
         const min_tail: usize = @as(usize, self.min_len) - off;
-        const max_at: usize = haystack.len - min_tail;
+        var eff_max_at: usize = haystack.len - min_tail;
+        var best: ?matcher.Match = null;
+        var first_nul: ?usize = null;
 
         if (watch_nul and off > 0) {
             const p_end = @min(haystack.len, start + off);
@@ -567,7 +653,7 @@ pub const AltSmallPrefilter = struct {
         var at: usize = start + off;
 
         // 1-vector initial probe so dense hits resolve without loading 5 vectors.
-        if (at <= max_at and at + vec_len + 2 <= haystack.len) {
+        if (at <= eff_max_at and at + vec_len + 2 <= haystack.len) {
             const v0: V = haystack[at..][0..vec_len].*;
             const v1: V = haystack[at + 1 ..][0..vec_len].*;
             const v2: V = haystack[at + 2 ..][0..vec_len].*;
@@ -579,9 +665,16 @@ pub const AltSmallPrefilter = struct {
                     (nibbleLookup(lo2, v2 & low_mask) & nibbleLookup(hi2, v2 >> @splat(4)));
             const z0: V = if (watch_nul) @select(u8, v0 == zero, ff, zero) else zero;
             if (anyNonZero(if (watch_nul) (c0 | z0) else c0)) {
-                switch (self.verifyBlock(haystack, at, max_at, c0, z0, watch_nul, nul_out, verifier)) {
+                switch (self.verifyBlock(haystack, at, &eff_max_at, c0, z0, watch_nul, earliest, &best, &first_nul, nul_out, verifier)) {
                     .match => |m| return m,
                     .nul => return null,
+                    .done => {
+                        if (best) |m| return m;
+                        if (watch_nul) {
+                            if (first_nul) |fz| nul_out.* = fz;
+                        }
+                        return null;
+                    },
                     .none => {},
                 }
             }
@@ -592,7 +685,7 @@ pub const AltSmallPrefilter = struct {
         // alignment across vector boundaries.
         const loop_need = vec_len * 5;
         const loop_stride = vec_len * 4;
-        if (at <= max_at and at + loop_need <= haystack.len) {
+        if (at <= eff_max_at and at + loop_need <= haystack.len) {
             const v_init: V = haystack[at..][0..vec_len].*;
             var m0_0: V = undefined;
             var m1_0: V = undefined;
@@ -610,7 +703,7 @@ pub const AltSmallPrefilter = struct {
             }
             var z0: V = if (watch_nul) @select(u8, v_init == zero, ff, zero) else zero;
 
-            while (at <= max_at and at + loop_need <= haystack.len) {
+            while (at <= eff_max_at and at + loop_need <= haystack.len) {
                 const v1: V = haystack[at + vec_len ..][0..vec_len].*;
                 const v2: V = haystack[at + vec_len * 2 ..][0..vec_len].*;
                 const v3: V = haystack[at + vec_len * 3 ..][0..vec_len].*;
@@ -688,10 +781,28 @@ pub const AltSmallPrefilter = struct {
                     const cs = [4]V{ c0, c1, c2, c3 };
                     const zs = [4]V{ z0, z1, z2, z3 };
                     inline for (0..4) |k| {
+                        const blk_at = at + k * vec_len;
+                        if (blk_at > eff_max_at) {
+                            if (comptime earliest) {
+                                if (best) |m| return m;
+                                if (watch_nul) {
+                                    if (first_nul) |fz| nul_out.* = fz;
+                                }
+                                return null;
+                            }
+                            break;
+                        }
                         if (anyNonZero(if (watch_nul) (cs[k] | zs[k]) else cs[k])) {
-                            switch (self.verifyBlock(haystack, at + k * vec_len, max_at, cs[k], zs[k], watch_nul, nul_out, verifier)) {
+                            switch (self.verifyBlock(haystack, blk_at, &eff_max_at, cs[k], zs[k], watch_nul, earliest, &best, &first_nul, nul_out, verifier)) {
                                 .match => |m| return m,
                                 .nul => return null,
+                                .done => {
+                                    if (best) |m| return m;
+                                    if (watch_nul) {
+                                        if (first_nul) |fz| nul_out.* = fz;
+                                    }
+                                    return null;
+                                },
                                 .none => {},
                             }
                         }
@@ -707,7 +818,7 @@ pub const AltSmallPrefilter = struct {
         }
 
         // Remaining single-vector blocks
-        while (at <= max_at and at + vec_len + 2 <= haystack.len) {
+        while (at <= eff_max_at and at + vec_len + 2 <= haystack.len) {
             const v0: V = haystack[at..][0..vec_len].*;
             const v1: V = haystack[at + 1 ..][0..vec_len].*;
             const v2: V = haystack[at + 2 ..][0..vec_len].*;
@@ -720,9 +831,16 @@ pub const AltSmallPrefilter = struct {
             const z0: V = if (watch_nul) @select(u8, v0 == zero, ff, zero) else zero;
             if (anyNonZero(if (watch_nul) (c0 | z0) else c0)) {
                 @branchHint(.unlikely);
-                switch (self.verifyBlock(haystack, at, max_at, c0, z0, watch_nul, nul_out, verifier)) {
+                switch (self.verifyBlock(haystack, at, &eff_max_at, c0, z0, watch_nul, earliest, &best, &first_nul, nul_out, verifier)) {
                     .match => |m| return m,
                     .nul => return null,
+                    .done => {
+                        if (best) |m| return m;
+                        if (watch_nul) {
+                            if (first_nul) |fz| nul_out.* = fz;
+                        }
+                        return null;
+                    },
                     .none => {},
                 }
             }
@@ -730,9 +848,13 @@ pub const AltSmallPrefilter = struct {
         }
 
         // Scalar tail
-        while (at <= max_at) : (at += 1) {
+        while (at <= eff_max_at) : (at += 1) {
             const b0 = haystack[at];
             if (watch_nul and b0 == 0) {
+                if (comptime earliest) {
+                    first_nul = if (first_nul) |fz| @min(fz, at) else at;
+                    break;
+                }
                 nul_out.* = at;
                 return null;
             }
@@ -750,20 +872,53 @@ pub const AltSmallPrefilter = struct {
                 const pat_end = pat_start + self.pat_len[id];
                 if (verifier.verify(haystack, pat_start, pat_end, id)) |match_end| {
                     if (watch_nul) {
+                        if (comptime earliest) {
+                            if (first_nul) |fz| {
+                                if (fz < match_end) continue;
+                            }
+                        }
                         const check_from = @min(haystack.len, at);
-                        const check_end = @min(haystack.len, match_end);
+                        const check_end = @min(haystack.len, if (comptime earliest) (if (first_nul) |fz| @min(match_end, fz) else match_end) else match_end);
                         if (check_from < check_end) {
                             if (memchr.find(vec_len, haystack[0..check_end], check_from, 0)) |z| {
+                                if (comptime earliest) {
+                                    first_nul = if (first_nul) |fz| @min(fz, z) else z;
+                                    if (z < min_tail) {
+                                        if (best) |m| return m;
+                                        nul_out.* = first_nul.?;
+                                        return null;
+                                    }
+                                    eff_max_at = @min(eff_max_at, z - min_tail);
+                                    continue;
+                                }
                                 nul_out.* = z;
                                 return null;
                             }
                         }
                     }
-                    return .{ .start = pat_start, .end = match_end, .pattern_id = null };
+                    if (comptime earliest) {
+                        const cand = matcher.Match{ .start = pat_start, .end = match_end, .pattern_id = null };
+                        if (best == null or cand.end < best.?.end or (cand.end == best.?.end and cand.start < best.?.start)) {
+                            best = cand;
+                            if (cand.end <= min_tail) return cand;
+                            eff_max_at = @min(eff_max_at, cand.end - min_tail - 1);
+                        }
+                    } else {
+                        return .{ .start = pat_start, .end = match_end, .pattern_id = null };
+                    }
                 }
             }
         }
 
+        if (comptime earliest) {
+            if (best) |m| return m;
+            if (watch_nul) {
+                if (first_nul) |fz| {
+                    nul_out.* = fz;
+                    return null;
+                }
+            }
+        }
         if (watch_nul and at < haystack.len) {
             if (memchr.find(vec_len, haystack, at, 0)) |z| nul_out.* = z;
         }
@@ -928,7 +1083,7 @@ pub fn extractLiterals(self: anytype, pattern: []const u8, options: inst_mod.Reg
                 exact_only = false;
                 var class_fixed_one = !(self.ignore_case and self.unicode_case);
                 i += 1;
-                if (i < pattern.len and (pattern[i] == '^' or pattern[i] == '!')) {
+                if (inst_mod.isClassNegationAt(pattern, i, options.bang_class_negation)) {
                     class_fixed_one = false;
                     i += 1;
                 }
@@ -1037,6 +1192,23 @@ pub fn extractLiterals(self: anytype, pattern: []const u8, options: inst_mod.Reg
                     } else if (i < pattern.len) {
                         i += 1;
                     }
+                    continue;
+                }
+                if (next_c >= 0x80) {
+                    const seq_len = utf8SeqLenAt(pattern, i + 1, pattern.len);
+                    if (depth == 0) {
+                        if (curr_lit.items.len == 0) curr_offset = fixed_offset orelse 0;
+                        try curr_lit.appendSlice(self.allocator, pattern[i + 1 .. i + 1 + seq_len]);
+                        if (prefix_active) try first_lit.appendSlice(self.allocator, pattern[i + 1 .. i + 1 + seq_len]);
+                        if (fixed_offset != null) {
+                            if (self.ignore_case and self.unicode_case) {
+                                fixed_offset = null;
+                            } else {
+                                fixed_offset.? += seq_len;
+                            }
+                        }
+                    }
+                    i += 1 + seq_len;
                     continue;
                 }
                 const decoded: ?u8 = switch (next_c) {
@@ -1191,7 +1363,7 @@ pub fn tryExtractAltLiterals(self: anytype, pattern: []const u8, find_opts: matc
             }
             if (ch == '[') {
                 in_class = true;
-                if (j + 1 < inner.len and (inner[j + 1] == '^' or inner[j + 1] == '!')) j += 1;
+                if (inst_mod.isClassNegationAt(inner, j + 1, true)) j += 1;
                 if (j + 1 < inner.len and inner[j + 1] == ']') j += 1;
             } else if (ch == '(') {
                 depth += 1;
@@ -1251,7 +1423,7 @@ pub fn tryExtractAltLiterals(self: anytype, pattern: []const u8, find_opts: matc
         }
         if (ch == '[') {
             in_class = true;
-            if (i + 1 < inner.len and (inner[i + 1] == '^' or inner[i + 1] == '!')) i += 1;
+            if (inst_mod.isClassNegationAt(inner, i + 1, true)) i += 1;
             if (i + 1 < inner.len and inner[i + 1] == ']') i += 1;
         } else if (ch == '(') {
             depth += 1;
@@ -1302,6 +1474,12 @@ pub fn tryExtractAltLiterals(self: anytype, pattern: []const u8, find_opts: matc
                         break;
                     }
                     const next_c = br[k + 1];
+                    if (next_c >= 0x80) {
+                        const seq_len = utf8SeqLenAt(br, k + 1, br.len);
+                        try prefix_buf.appendSlice(self.allocator, br[k + 1 .. k + 1 + seq_len]);
+                        k += 1 + seq_len;
+                        continue;
+                    }
                     if (next_c == 'p' or next_c == 'P' or next_c == 'A' or next_c == 'z' or next_c == 'Z' or
                         next_c == 'x' or next_c == 'u' or next_c == 'Q' or
                         next_c == 'd' or next_c == 'D' or next_c == 'w' or next_c == 'W' or
@@ -1453,7 +1631,7 @@ pub fn tryExtractLeadingAltPrefixes(self: anytype, pattern: []const u8, find_opt
             }
             if (ch == '[') {
                 in_class = true;
-                if (j + 1 < pattern.len and (pattern[j + 1] == '^' or pattern[j + 1] == '!')) j += 1;
+                if (inst_mod.isClassNegationAt(pattern, j + 1, true)) j += 1;
                 if (j + 1 < pattern.len and pattern[j + 1] == ']') j += 1;
             } else if (ch == '(') {
                 depth += 1;
@@ -1540,7 +1718,7 @@ pub fn tryExtractLeadingAltPrefixes(self: anytype, pattern: []const u8, find_opt
             }
             if (ch == '[') {
                 in_class = true;
-                if (i + 1 < inner.len and (inner[i + 1] == '^' or inner[i + 1] == '!')) i += 1;
+                if (inst_mod.isClassNegationAt(inner, i + 1, true)) i += 1;
                 if (i + 1 < inner.len and inner[i + 1] == ']') i += 1;
             } else if (ch == '(') {
                 depth += 1;
@@ -1587,6 +1765,12 @@ pub fn tryExtractLeadingAltPrefixes(self: anytype, pattern: []const u8, find_opt
                 '\\' => {
                     if (t + 1 >= tail.len) break;
                     const next_c = tail[t + 1];
+                    if (next_c >= 0x80) {
+                        const seq_len = utf8SeqLenAt(tail, t + 1, tail.len);
+                        try suffix_buf.appendSlice(self.allocator, tail[t + 1 .. t + 1 + seq_len]);
+                        t += 1 + seq_len;
+                        continue;
+                    }
                     if (next_c == 'p' or next_c == 'P' or next_c == 'A' or next_c == 'z' or next_c == 'Z' or
                         next_c == 'x' or next_c == 'u' or next_c == 'Q' or
                         next_c == 'd' or next_c == 'D' or next_c == 'w' or next_c == 'W' or
@@ -1651,6 +1835,12 @@ pub fn tryExtractLeadingAltPrefixes(self: anytype, pattern: []const u8, find_opt
                         break;
                     }
                     const next_c = br[k + 1];
+                    if (next_c >= 0x80) {
+                        const seq_len = utf8SeqLenAt(br, k + 1, br.len);
+                        try prefix_buf.appendSlice(self.allocator, br[k + 1 .. k + 1 + seq_len]);
+                        k += 1 + seq_len;
+                        continue;
+                    }
                     if (next_c == 'p' or next_c == 'P' or next_c == 'A' or next_c == 'z' or next_c == 'Z' or
                         next_c == 'x' or next_c == 'u' or next_c == 'Q' or
                         next_c == 'd' or next_c == 'D' or next_c == 'w' or next_c == 'W' or
@@ -1828,7 +2018,7 @@ fn unwrapOuterGroup(pattern: []const u8, unwrapped: *bool) []const u8 {
             }
             if (ch == '[') {
                 in_class = true;
-                if (j + 1 < inner.len and (inner[j + 1] == '^' or inner[j + 1] == '!')) j += 1;
+                if (inst_mod.isClassNegationAt(inner, j + 1, true)) j += 1;
                 if (j + 1 < inner.len and inner[j + 1] == ']') j += 1;
             } else if (ch == '(') {
                 depth += 1;
@@ -1897,7 +2087,7 @@ fn splitTopLevelBranches(
         }
         if (ch == '[') {
             in_class = true;
-            if (i + 1 < pattern.len and (pattern[i + 1] == '^' or pattern[i + 1] == '!')) i += 1;
+            if (inst_mod.isClassNegationAt(pattern, i + 1, true)) i += 1;
             if (i + 1 < pattern.len and pattern[i + 1] == ']') i += 1;
         } else if (ch == '(') {
             depth += 1;
@@ -2206,7 +2396,7 @@ fn extractSetSpineLiterals(
                     exact_only = false;
                 }
                 i += 1;
-                if (i < pattern.len and (pattern[i] == '^' or pattern[i] == '!')) i += 1;
+                if (inst_mod.isClassNegationAt(pattern, i, true)) i += 1;
                 if (i < pattern.len and pattern[i] == ']') i += 1;
                 while (i < pattern.len and pattern[i] != ']') {
                     if (pattern[i] == '[' and i + 1 < pattern.len and pattern[i + 1] == ':') {
@@ -2360,6 +2550,18 @@ fn extractSetSpineLiterals(
                         min_len_so_far +|= 1;
                     }
                     i += 2;
+                    continue;
+                }
+                if (next_c >= 0x80) {
+                    const seq_len = utf8SeqLenAt(pattern, i + 1, pattern.len);
+                    if (depth == 0) {
+                        if (curr_lit.items.len == 0) curr_min_before = min_len_so_far;
+                        try curr_lit.appendSlice(allocator, pattern[i + 1 .. i + 1 + seq_len]);
+                        if (prefix_active) try first_lit.appendSlice(allocator, pattern[i + 1 .. i + 1 + seq_len]);
+                        last_atom_min_bytes = 1;
+                        min_len_so_far +|= 1;
+                    }
+                    i += 1 + seq_len;
                     continue;
                 }
                 const decoded: ?u8 = switch (next_c) {
@@ -2533,7 +2735,7 @@ fn tryExtractSetLeadingAltGroup(
             }
             if (ch == '[') {
                 in_class = true;
-                if (j + 1 < pattern.len and (pattern[j + 1] == '^' or pattern[j + 1] == '!')) j += 1;
+                if (inst_mod.isClassNegationAt(pattern, j + 1, true)) j += 1;
                 if (j + 1 < pattern.len and pattern[j + 1] == ']') j += 1;
             } else if (ch == '(') {
                 depth += 1;
@@ -2620,6 +2822,12 @@ fn tryExtractSetLeadingAltGroup(
                 '\\' => {
                     if (t + 1 >= tail.len) break;
                     const nc = tail[t + 1];
+                    if (nc >= 0x80) {
+                        const seq_len = utf8SeqLenAt(tail, t + 1, tail.len);
+                        try suffix_buf.appendSlice(allocator, tail[t + 1 .. t + 1 + seq_len]);
+                        t += 1 + seq_len;
+                        continue;
+                    }
                     if (nc == 'p' or nc == 'P' or nc == 'A' or nc == 'z' or nc == 'Z' or
                         nc == 'x' or nc == 'u' or nc == 'Q' or
                         nc == 'd' or nc == 'D' or nc == 'w' or nc == 'W' or
@@ -2684,6 +2892,12 @@ fn tryExtractSetLeadingAltGroup(
                         break;
                     }
                     const nc = br[k + 1];
+                    if (nc >= 0x80) {
+                        const seq_len = utf8SeqLenAt(br, k + 1, br.len);
+                        try prefix_buf.appendSlice(allocator, br[k + 1 .. k + 1 + seq_len]);
+                        k += 1 + seq_len;
+                        continue;
+                    }
                     if (nc == 'p' or nc == 'P' or nc == 'A' or nc == 'z' or nc == 'Z' or
                         nc == 'x' or nc == 'u' or nc == 'Q' or
                         nc == 'd' or nc == 'D' or nc == 'w' or nc == 'W' or

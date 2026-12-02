@@ -188,8 +188,15 @@ pub const Finder = struct {
                 cp_count += 1;
             } else {
                 cur_len = 0;
-                const slen = if (b < 0x80) @as(usize, 1) else (std.unicode.utf8ByteSequenceLength(b) catch 1);
-                i = @min(pattern.len, i + slen);
+                const slen: usize = if (b < 0x80)
+                    1
+                else blk: {
+                    const n = std.unicode.utf8ByteSequenceLength(b) catch break :blk 1;
+                    if (i + n > pattern.len) break :blk 1;
+                    _ = std.unicode.utf8Decode(pattern[i .. i + n]) catch break :blk 1;
+                    break :blk n;
+                };
+                i += slen;
                 cp_count += 1;
             }
         }
@@ -382,9 +389,10 @@ pub const Finder = struct {
 
             const win_start = @max(checked_up_to, hit_pos -| (4 * cp_before));
             const win_end = hit_pos -| cp_before;
+            const skip_utf8_cont = (self.pattern[0] & 0xC0) != 0x80;
             var cand = win_start;
             while (cand <= win_end and cand < haystack.len) : (cand += 1) {
-                if ((haystack[cand] & 0xC0) == 0x80) continue;
+                if (skip_utf8_cont and (haystack[cand] & 0xC0) == 0x80) continue;
                 if (unicode_fold.matchFoldedPrefix(self.pattern, haystack[cand..])) |match_len| {
                     const end = cand + match_len;
                     if (nul_opt) |nul| {
@@ -807,4 +815,20 @@ test "Finder UnicodeFixedMatcher exact SIMD fast path for Cyrillic and Greek cas
     const ghit = f_grk.find(&gbuf, 0, .earliest) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 130), ghit.start);
     try std.testing.expectEqual(@as(usize, 130 + "Σίγμα".len), ghit.end);
+}
+
+test "P1-14: Finder.findSafeAsciiRun validates UTF-8 prefix bytes on invalid UTF-8 patterns" {
+    const pat = "\xF0kkkab";
+    const hay = "\xF0\u{212A}\u{212A}\u{212A}ab";
+    const f = try Finder.init(pat, .{ .case = .insensitive, .unicode_case = true });
+    try std.testing.expect(f.acceptsSpan(hay, .earliest));
+    const hit = f.find(hay, 0, .earliest) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), hit.start);
+    try std.testing.expectEqual(hay.len, hit.end);
+
+    var nul: ?usize = null;
+    const hw = f.findWatched(hay, 0, &nul) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), hw.start);
+    try std.testing.expectEqual(hay.len, hw.end);
+    try std.testing.expect(nul == null);
 }

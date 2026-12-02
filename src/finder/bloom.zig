@@ -27,6 +27,9 @@ pub const RegexSet = regex_set.RegexSet;
 
 pub const max_ngram_len: u8 = 16;
 pub const max_num_hashes: u8 = 32;
+/// Hard cap on Bloom filter bit count (`2^29` bits = 64 MiB), preventing 32-bit `usize`
+/// arithmetic overflow and excessive memory allocation on untrusted serialized input.
+pub const max_bit_count: u32 = 1 << 29;
 
 pub const Error = error{
     OutOfMemory,
@@ -44,13 +47,14 @@ pub const BloomConfig = struct {
     ascii_lower: bool = true,
 
     pub fn validate(self: BloomConfig) Error!void {
-        if (self.bit_count == 0) return error.InvalidConfig;
+        if (self.bit_count == 0 or self.bit_count > max_bit_count) return error.InvalidConfig;
         if (self.num_hashes == 0 or self.num_hashes > max_num_hashes) return error.InvalidConfig;
         if (self.ngram_len == 0 or self.ngram_len > max_ngram_len) return error.InvalidConfig;
     }
 
     pub fn byteLength(self: BloomConfig) usize {
-        return (@as(usize, self.bit_count) + 7) / 8;
+        if (self.bit_count == 0) return 0;
+        return (@as(usize, self.bit_count) - 1) / 8 + 1;
     }
 
     pub fn eql(self: BloomConfig, other: BloomConfig) bool {
@@ -804,4 +808,29 @@ test "NgramBloom: zero false negatives across sensitive, insensitive, smart, Uni
         try std.testing.expect(rs_hit.isMatch(corpus));
         try std.testing.expect(bloom.mayContainRegexSet(&rs_hit));
     }
+}
+
+test "P2-34: BloomConfig.byteLength overflow safety and max_bit_count enforcement" {
+    const huge = BloomConfig{ .bit_count = std.math.maxInt(u32) };
+    try std.testing.expectEqual(@as(usize, 0x2000_0000), huge.byteLength());
+    try std.testing.expectError(error.InvalidConfig, huge.validate());
+
+    const over_cap = BloomConfig{ .bit_count = max_bit_count + 1 };
+    try std.testing.expectError(error.InvalidConfig, over_cap.validate());
+
+    const at_cap = BloomConfig{ .bit_count = max_bit_count };
+    try at_cap.validate();
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), at_cap.byteLength());
+
+    // Crafted 20-byte serialized bloom with bit_count = 0xFFFF_FFF9 and valid CRC32 must fail cleanly
+    var raw: [20]u8 = undefined;
+    @memcpy(raw[0..8], "WGBLM\x01\x00\x00");
+    std.mem.writeInt(u32, raw[8..12], 0xFFFF_FFF9, .little);
+    raw[12] = 3;
+    raw[13] = 3;
+    raw[14] = 1;
+    raw[15] = 0;
+    const crc = crc32_hw.Crc32.hash(raw[0..16]);
+    std.mem.writeInt(u32, raw[16..20], crc, .little);
+    try std.testing.expectError(error.CorruptBloom, NgramBloom.deserialize(std.testing.allocator, &raw));
 }

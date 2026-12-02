@@ -222,6 +222,10 @@ pub const RegexOptions = struct {
     max_multiline_window: usize = default_multiline_window,
     /// Maximum lazy DFA states cached during search.
     max_dfa_states: u16 = 256,
+    /// Treat leading `!` inside a character class (`[!a-z]`) as negation (glob-style alias for `[^a-z]`).
+    /// `[!]` immediately closed by `]` is always treated as literal `'!'`.
+    /// Set to `false` for strict POSIX/PCRE/RE2 semantics where `[!@#]` matches literal `'!'`, `'@'`, `'#'`.
+    bang_class_negation: bool = true,
 
     pub inline fn effectiveMaxInst(self: RegexOptions) ?usize {
         return self.max_inst orelse self.max_insts;
@@ -263,6 +267,35 @@ pub const ByteSet = struct {
         return (self.bits[b >> 6] & (@as(u64, 1) << @as(u6, @intCast(b & 63)))) != 0;
     }
 };
+
+/// Returns whether ASCII byte `b < 0x80` is in the positive membership set of a
+/// `.unicode_class` instruction (before applying `uc.negated`). When `ignore_case`
+/// is true, also checks ASCII case toggle and cross-ASCII Unicode fold equivalents
+/// (`U+017F` <-> `'s'`/`'S'`, `U+212A` <-> `'k'`/`'K'`).
+pub inline fn unicodeClassInAscii(
+    has_ascii_set: bool,
+    ascii_set: *const ByteSet,
+    ignore_case: bool,
+    ranges: []const CodepointRange,
+    b: u8,
+) bool {
+    if ((has_ascii_set and ascii_set.contains(b)) or inRanges(b, ranges)) return true;
+    if (ignore_case) {
+        if (b >= 'A' and b <= 'Z') {
+            const lo = b + 32;
+            if ((has_ascii_set and ascii_set.contains(lo)) or inRanges(lo, ranges)) return true;
+        } else if (b >= 'a' and b <= 'z') {
+            const hi = b - 32;
+            if ((has_ascii_set and ascii_set.contains(hi)) or inRanges(hi, ranges)) return true;
+        }
+        if (b == 's' or b == 'S') {
+            if (inRanges(0x017F, ranges)) return true;
+        } else if (b == 'k' or b == 'K') {
+            if (inRanges(0x212A, ranges)) return true;
+        }
+    }
+    return false;
+}
 
 pub const Inst = union(enum) {
     /// Match a single byte (ignoring ASCII case when `ignore_case` is true).
@@ -364,6 +397,17 @@ pub inline fn invokeAllow(allow_arg: anytype, haystack: []const u8, start: usize
     };
 }
 
+/// Returns true when `pattern[pos]` (immediately after `[`) starts a character-class negation.
+/// `^` always negates; `!` negates only when `bang_neg` is true and is not immediately closed by `]`.
+pub inline fn isClassNegationAt(pattern: []const u8, pos: usize, bang_neg: bool) bool {
+    if (pos >= pattern.len) return false;
+    if (pattern[pos] == '^') return true;
+    if (bang_neg and pattern[pos] == '!') {
+        return !(pos + 1 < pattern.len and pattern[pos + 1] == ']');
+    }
+    return false;
+}
+
 pub fn hasTopLevelAlt(pattern: []const u8) bool {
     var depth: usize = 0;
     var in_class = false;
@@ -401,7 +445,7 @@ pub fn hasTopLevelAlt(pattern: []const u8) bool {
         switch (c) {
             '[' => {
                 in_class = true;
-                if (i + 1 < pattern.len and (pattern[i + 1] == '^' or pattern[i + 1] == '!')) i += 1;
+                if (isClassNegationAt(pattern, i + 1, true)) i += 1;
                 if (i + 1 < pattern.len and pattern[i + 1] == ']') i += 1;
             },
             '(' => {
@@ -428,6 +472,77 @@ pub fn hasTopLevelAlt(pattern: []const u8) bool {
         }
     }
     return false;
+}
+
+/// Returns true iff every epsilon path from `start_pc` to any byte/char-consuming
+/// instruction or accepting state (`.match` / `.match_id`) passes through
+/// `.assert` with `.kind == .start_input` (`\A`).
+pub fn isNfaStartAnchored(insts: []const Inst, start_pc: u32) bool {
+    if (insts.len == 0 or start_pc >= insts.len) return false;
+    var stack: [512]u32 = undefined;
+    var sp: usize = 0;
+    var visited: [1024]u32 = @splat(std.math.maxInt(u32));
+    var visited_count: usize = 0;
+    var saw_start_input = false;
+
+    stack[sp] = start_pc;
+    sp += 1;
+
+    while (sp > 0) {
+        sp -= 1;
+        const pc = stack[sp];
+        if (pc >= insts.len) return false;
+
+        // Open-addressed visited check (load factor <= 0.5).
+        var slot: usize = (@as(usize, pc) *% 2654435761) & 1023;
+        var already_visited = false;
+        while (true) {
+            const cur = visited[slot];
+            if (cur == pc) {
+                already_visited = true;
+                break;
+            }
+            if (cur == std.math.maxInt(u32)) {
+                if (visited_count >= 512) return false;
+                visited[slot] = pc;
+                visited_count += 1;
+                break;
+            }
+            slot = (slot + 1) & 1023;
+        }
+        if (already_visited) continue;
+
+        switch (insts[pc]) {
+            .split => |s| {
+                if (sp + 2 > stack.len) return false;
+                stack[sp] = s.out2;
+                sp += 1;
+                stack[sp] = s.out1;
+                sp += 1;
+            },
+            .jmp => |target| {
+                if (sp + 1 > stack.len) return false;
+                stack[sp] = target;
+                sp += 1;
+            },
+            .save => |sv| {
+                if (sp + 1 > stack.len) return false;
+                stack[sp] = sv.out;
+                sp += 1;
+            },
+            .assert => |as| {
+                if (as.kind == .start_input) {
+                    saw_start_input = true;
+                } else {
+                    if (sp + 1 > stack.len) return false;
+                    stack[sp] = as.out;
+                    sp += 1;
+                }
+            },
+            .byte, .any, .any_cont, .class, .unicode_class, .match, .match_id => return false,
+        }
+    }
+    return saw_start_input;
 }
 
 pub fn lineStartAt(haystack: []const u8, pos: usize) usize {
@@ -474,6 +589,8 @@ pub fn hasLiteralUpper(pattern: []const u8, unicode_case: bool) bool {
     var i: usize = 0;
     var in_class = false;
     var extended = false;
+    var ext_stack: [64]bool = undefined;
+    var ext_depth: usize = 0;
     while (i < pattern.len) {
         if (!in_class and extended) {
             const w = pattern[i];
@@ -533,6 +650,16 @@ pub fn hasLiteralUpper(pattern: []const u8, unicode_case: bool) bool {
                 }
                 continue;
             }
+            if (i + 1 < pattern.len and pattern[i + 1] >= 0x80) {
+                const seq_len = utf8SeqLenAt(pattern, i + 1, pattern.len);
+                if (unicode_case and seq_len > 1) {
+                    if (decodeUtf8(pattern[i + 1 .. i + 1 + seq_len])) |cp| {
+                        if (unicode_fold.isUpperCodepoint(cp)) return true;
+                    } else |_| {}
+                }
+                i += 1 + seq_len;
+                continue;
+            }
             i += 2;
             continue;
         }
@@ -551,34 +678,56 @@ pub fn hasLiteralUpper(pattern: []const u8, unicode_case: bool) bool {
         } else if (pattern[i] == '[') {
             in_class = true;
             i += 1;
-            if (i < pattern.len and (pattern[i] == '^' or pattern[i] == '!')) i += 1;
+            if (isClassNegationAt(pattern, i, true)) i += 1;
             if (i < pattern.len and pattern[i] == ']') i += 1;
             continue;
-        }
-        if (!in_class and pattern[i] == '(' and i + 1 < pattern.len and pattern[i + 1] == '?') {
-            if (i + 2 < pattern.len and pattern[i + 2] == 'P' and i + 3 < pattern.len and pattern[i + 3] == '<') {
-                if (std.mem.findScalarPos(u8, pattern, i + 4, '>')) |gt| {
-                    i = gt + 1;
-                    continue;
+        } else if (pattern[i] == '(') {
+            if (i + 1 < pattern.len and pattern[i + 1] == '?') {
+                if (i + 2 < pattern.len and pattern[i + 2] == 'P' and i + 3 < pattern.len and pattern[i + 3] == '<') {
+                    if (std.mem.findScalarPos(u8, pattern, i + 4, '>')) |gt| {
+                        if (ext_depth < ext_stack.len) ext_stack[ext_depth] = extended;
+                        ext_depth += 1;
+                        i = gt + 1;
+                        continue;
+                    }
+                } else if (i + 2 < pattern.len and pattern[i + 2] == '<') {
+                    if (std.mem.findScalarPos(u8, pattern, i + 3, '>')) |gt| {
+                        if (ext_depth < ext_stack.len) ext_stack[ext_depth] = extended;
+                        ext_depth += 1;
+                        i = gt + 1;
+                        continue;
+                    }
                 }
-            } else if (i + 2 < pattern.len and pattern[i + 2] == '<') {
-                if (std.mem.findScalarPos(u8, pattern, i + 3, '>')) |gt| {
-                    i = gt + 1;
-                    continue;
+                i += 2;
+                var neg = false;
+                var next_ext = extended;
+                while (i < pattern.len and (pattern[i] == 'i' or pattern[i] == 'm' or pattern[i] == 's' or pattern[i] == 'x' or pattern[i] == 'U' or pattern[i] == 'u' or pattern[i] == '-')) : (i += 1) {
+                    if (pattern[i] == '-') neg = true else if (pattern[i] == 'x') next_ext = !neg;
                 }
+                if (i < pattern.len and pattern[i] == ')') {
+                    extended = next_ext;
+                    i += 1;
+                } else if (i < pattern.len and pattern[i] == ':') {
+                    if (ext_depth < ext_stack.len) ext_stack[ext_depth] = extended;
+                    ext_depth += 1;
+                    extended = next_ext;
+                    i += 1;
+                } else {
+                    if (ext_depth < ext_stack.len) ext_stack[ext_depth] = extended;
+                    ext_depth += 1;
+                }
+                continue;
             }
-            i += 2;
-            var neg = false;
-            var next_ext = extended;
-            while (i < pattern.len and (pattern[i] == 'i' or pattern[i] == 'm' or pattern[i] == 's' or pattern[i] == 'x' or pattern[i] == 'U' or pattern[i] == 'u' or pattern[i] == '-')) : (i += 1) {
-                if (pattern[i] == '-') neg = true else if (pattern[i] == 'x') next_ext = !neg;
+            if (ext_depth < ext_stack.len) ext_stack[ext_depth] = extended;
+            ext_depth += 1;
+            i += 1;
+            continue;
+        } else if (pattern[i] == ')') {
+            if (ext_depth > 0) {
+                ext_depth -= 1;
+                if (ext_depth < ext_stack.len) extended = ext_stack[ext_depth];
             }
-            if (i < pattern.len and pattern[i] == ')') {
-                extended = next_ext;
-                i += 1;
-            } else if (i < pattern.len and pattern[i] == ':') {
-                i += 1;
-            }
+            i += 1;
             continue;
         }
         if (std.ascii.isUpper(pattern[i])) return true;

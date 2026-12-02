@@ -160,7 +160,7 @@ pub fn BoundedDfa(comptime max_states_cap: u16) type {
         flushes: u32 = 0,
         bailouts: u32 = 0,
         stops_on_crlf: bool = false,
-        compiled_insts_ptr: usize = 0,
+        compiled_regex_id: u64 = 0,
         compiled_start_pc: u32 = std.math.maxInt(u32),
         compiled_multiline: bool = false,
         effective_max_states: u16 = max_states_cap,
@@ -175,12 +175,13 @@ pub fn BoundedDfa(comptime max_states_cap: u16) type {
             self.bailouts = 0;
             self.stops_on_crlf = false;
             self.has_loop_exits = false;
-            self.compiled_insts_ptr = 0;
+            self.compiled_regex_id = 0;
             self.compiled_start_pc = std.math.maxInt(u32);
         }
 
         pub fn ensureInitialized(
             self: *Self,
+            regex_id: u64,
             insts: []const Inst,
             start_pc: u32,
             multiline: bool,
@@ -188,14 +189,15 @@ pub fn BoundedDfa(comptime max_states_cap: u16) type {
         ) bool {
             const cap = @max(@as(u16, 4), @min(max_states_cap, configured_max_states));
             if (self.num_states >= 2 and
-                self.compiled_insts_ptr == @intFromPtr(insts.ptr) and
+                regex_id != 0 and
+                self.compiled_regex_id == regex_id and
                 self.compiled_start_pc == start_pc and
                 self.compiled_multiline == multiline and
                 self.effective_max_states == cap)
             {
                 return true;
             }
-            self.compiled_insts_ptr = @intFromPtr(insts.ptr);
+            self.compiled_regex_id = regex_id;
             self.compiled_start_pc = start_pc;
             self.compiled_multiline = multiline;
             self.effective_max_states = cap;
@@ -212,7 +214,7 @@ pub fn BoundedDfa(comptime max_states_cap: u16) type {
             multiline: bool,
         ) bool {
             self.reset();
-            if (!self.ensureInitialized(insts, start_pc, multiline, max_states_cap)) return false;
+            if (!self.ensureInitialized(0, insts, start_pc, multiline, max_states_cap)) return false;
             var crlf_dead = !multiline;
             var q_head: u16 = 1;
             while (q_head < self.num_states) : (q_head += 1) {
@@ -660,7 +662,7 @@ pub fn BoundedDfa(comptime max_states_cap: u16) type {
                         if (!uc.allow_nl and b == '\n') continue;
                         if (b < 0x80) {
                             const ranges = unicode_ranges[uc.range_idx].ranges;
-                            const in_set = (uc.has_ascii_set and uc.ascii_set.contains(b)) or inRanges(b, ranges);
+                            const in_set = inst_mod.unicodeClassInAscii(uc.has_ascii_set, &uc.ascii_set, uc.ignore_case, ranges, b);
                             const matched = if (uc.negated) !in_set else in_set;
                             if (matched) {
                                 if (!computeEpsilonClosure(insts, uc.out, &next_pcs, &next_len, &next_is_match)) {
@@ -1301,7 +1303,7 @@ pub const UnanchoredDfa = struct {
                         .unicode_class => |uc| {
                             if (byte < 0x80) {
                                 const ranges = unicode_ranges[uc.range_idx].ranges;
-                                const in_set = (uc.has_ascii_set and uc.ascii_set.contains(byte)) or inRanges(byte, ranges);
+                                const in_set = inst_mod.unicodeClassInAscii(uc.has_ascii_set, &uc.ascii_set, uc.ignore_case, ranges, byte);
                                 matched_byte = if (uc.negated) !in_set else in_set;
                                 target_pc = uc.out;
                             } else if (byte >= 0xC2 and byte <= 0xF4) {
@@ -1490,7 +1492,7 @@ pub const UnanchoredDfa = struct {
                             if (!uc.allow_nl and byte == '\n') continue;
                             if (byte < 0x80) {
                                 const ranges = unicode_ranges[uc.range_idx].ranges;
-                                const in_set = (uc.has_ascii_set and uc.ascii_set.contains(byte)) or inRanges(byte, ranges);
+                                const in_set = inst_mod.unicodeClassInAscii(uc.has_ascii_set, &uc.ascii_set, uc.ignore_case, ranges, byte);
                                 const matched = if (uc.negated) !in_set else in_set;
                                 if (matched) {
                                     if (!computeEpsilonClosure(insts, uc.out, &next_pcs, &next_len, &next_is_match)) return false;
@@ -1926,7 +1928,7 @@ pub const ByteClasses = struct {
                     const ranges = unicode_ranges[uc.range_idx].ranges;
                     var b: u8 = 0;
                     while (b < 0x80) : (b += 1) {
-                        const in_set = (uc.has_ascii_set and uc.ascii_set.contains(b)) or inRanges(b, ranges);
+                        const in_set = inst_mod.unicodeClassInAscii(uc.has_ascii_set, &uc.ascii_set, uc.ignore_case, ranges, b);
                         const matched = if (uc.negated) !in_set else in_set;
                         if (matched) ascii_bs.set(b);
                     }
@@ -2397,7 +2399,7 @@ inline fn stepInstOnByte(
             if (!uc.allow_nl and byte == '\n') return null;
             if (byte < 0x80) {
                 const ranges = unicode_ranges[uc.range_idx].ranges;
-                const in_set = (uc.has_ascii_set and uc.ascii_set.contains(byte)) or inRanges(byte, ranges);
+                const in_set = inst_mod.unicodeClassInAscii(uc.has_ascii_set, &uc.ascii_set, uc.ignore_case, ranges, byte);
                 const matched = if (uc.negated) !in_set else in_set;
                 return if (matched) uc.out else null;
             }

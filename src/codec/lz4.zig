@@ -13,112 +13,16 @@ pub const lz4_skip_magic_hi: u32 = 0x184D2A5F;
 pub const Error = error{
     CorruptStream,
     OutOfMemory,
+    ReadFailed,
 };
 
-/// Minimal streaming XXH32 implementation for LZ4 Frame header/block/content checksums.
-pub const XxHash32 = struct {
-    const p1: u32 = 0x9E3779B1;
-    const p2: u32 = 0x85EBCA77;
-    const p3: u32 = 0xC2B2AE3D;
-    const p4: u32 = 0x27D4EB2F;
-    const p5: u32 = 0x165667B1;
-
-    total_len: u64 = 0,
-    v1: u32 = 0 +% p1 +% p2,
-    v2: u32 = 0 +% p2,
-    v3: u32 = 0,
-    v4: u32 = 0 -% p1,
-    mem: [16]u8 = undefined,
-    mem_len: usize = 0,
-
-    pub fn init(seed: u32) XxHash32 {
-        return .{
-            .v1 = seed +% p1 +% p2,
-            .v2 = seed +% p2,
-            .v3 = seed,
-            .v4 = seed -% p1,
-        };
-    }
-
-    inline fn round(acc: u32, lane: u32) u32 {
-        return std.math.rotl(u32, acc +% lane *% p2, 13) *% p1;
-    }
-
-    pub fn update(self: *XxHash32, input: []const u8) void {
-        self.total_len += input.len;
-        var pos: usize = 0;
-
-        if (self.mem_len > 0) {
-            const need = 16 - self.mem_len;
-            if (input.len < need) {
-                @memcpy(self.mem[self.mem_len .. self.mem_len + input.len], input);
-                self.mem_len += input.len;
-                return;
-            }
-            @memcpy(self.mem[self.mem_len..16], input[0..need]);
-            self.v1 = round(self.v1, std.mem.readInt(u32, self.mem[0..4], .little));
-            self.v2 = round(self.v2, std.mem.readInt(u32, self.mem[4..8], .little));
-            self.v3 = round(self.v3, std.mem.readInt(u32, self.mem[8..12], .little));
-            self.v4 = round(self.v4, std.mem.readInt(u32, self.mem[12..16], .little));
-            self.mem_len = 0;
-            pos = need;
-        }
-
-        while (pos + 16 <= input.len) : (pos += 16) {
-            self.v1 = round(self.v1, std.mem.readInt(u32, input[pos..][0..4], .little));
-            self.v2 = round(self.v2, std.mem.readInt(u32, input[pos + 4 ..][0..4], .little));
-            self.v3 = round(self.v3, std.mem.readInt(u32, input[pos + 8 ..][0..4], .little));
-            self.v4 = round(self.v4, std.mem.readInt(u32, input[pos + 12 ..][0..4], .little));
-        }
-
-        const rem = input.len - pos;
-        if (rem > 0) {
-            @memcpy(self.mem[0..rem], input[pos..]);
-            self.mem_len = rem;
-        }
-    }
-
-    pub fn final(self: *const XxHash32) u32 {
-        var h: u32 = if (self.total_len >= 16)
-            std.math.rotl(u32, self.v1, 1) +%
-                std.math.rotl(u32, self.v2, 7) +%
-                std.math.rotl(u32, self.v3, 12) +%
-                std.math.rotl(u32, self.v4, 18)
-        else
-            self.v3 +% p5;
-
-        h +%= @truncate(self.total_len);
-
-        var pos: usize = 0;
-        while (pos + 4 <= self.mem_len) : (pos += 4) {
-            const lane = std.mem.readInt(u32, self.mem[pos..][0..4], .little);
-            h +%= lane *% p3;
-            h = std.math.rotl(u32, h, 17) *% p4;
-        }
-        while (pos < self.mem_len) : (pos += 1) {
-            h +%= @as(u32, self.mem[pos]) *% p5;
-            h = std.math.rotl(u32, h, 11) *% p1;
-        }
-
-        h ^= h >> 15;
-        h *%= p2;
-        h ^= h >> 13;
-        h *%= p3;
-        h ^= h >> 16;
-        return h;
-    }
-
-    pub fn hash(seed: u32, input: []const u8) u32 {
-        var st = init(seed);
-        st.update(input);
-        return st.final();
-    }
-};
+/// Re-exported standard library XXH32 for LZ4 Frame header/block/content checksums.
+pub const XxHash32 = std.hash.XxHash32;
 
 fn readExact(r: *std.Io.Reader, dest: []u8) Error!bool {
     var got: usize = 0;
     while (got < dest.len) {
-        const n = r.readSliceShort(dest[got..]) catch return error.CorruptStream;
+        const n = r.readSliceShort(dest[got..]) catch return error.ReadFailed;
         if (n == 0) {
             if (got == 0) return false; // clean EOF before frame
             return error.CorruptStream;
@@ -586,4 +490,31 @@ test "lz4: multi-frame growing block_max OOM does not double-free" {
     };
 
     try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{combined});
+}
+
+test "lz4: upstream ReadFailed is preserved instead of collapsed to CorruptStream" {
+    const FailingReader = struct {
+        reader: std.Io.Reader,
+        buf: [16]u8 = undefined,
+
+        fn streamFn(_: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            return error.ReadFailed;
+        }
+    };
+
+    var fr = FailingReader{
+        .reader = .{
+            .vtable = &.{ .stream = FailingReader.streamFn },
+            .buffer = &.{},
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    fr.reader.buffer = &fr.buf;
+
+    var dec = Lz4Decompressor.init(std.testing.allocator, &fr.reader);
+    defer dec.deinit();
+
+    var out: [32]u8 = undefined;
+    try std.testing.expectError(error.ReadFailed, dec.read(&out));
 }

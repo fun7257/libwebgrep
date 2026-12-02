@@ -677,3 +677,196 @@ test "entry_filter: searchArchiveSlice respects TreeConfig.archive.entry_filter"
     try std.testing.expectEqual(@as(u64, 1), summary.matches);
 }
 
+test "adversarial: overlapping ZIP LFH (zbsm-class) is rejected" {
+    const alloc = std.testing.allocator;
+    const payload = "overlap_payload_0123456789";
+    const name1 = "a.txt";
+    const name2 = "b.txt";
+    const crc = std.hash.Crc32.hash(payload);
+
+    var zip = std.ArrayList(u8).empty;
+    defer zip.deinit(alloc);
+
+    // Single LFH at offset 0
+    var lfh: [30]u8 = @splat(0);
+    std.mem.writeInt(u32, lfh[0..4], 0x04034b50, .little);
+    std.mem.writeInt(u32, lfh[14..18], crc, .little);
+    std.mem.writeInt(u32, lfh[18..22], payload.len, .little);
+    std.mem.writeInt(u32, lfh[22..26], payload.len, .little);
+    std.mem.writeInt(u16, lfh[26..28], name1.len, .little);
+    try zip.appendSlice(alloc, &lfh);
+    try zip.appendSlice(alloc, name1);
+    try zip.appendSlice(alloc, payload);
+
+    // Two CD entries both pointing to local_offset = 0
+    const cd_offset: u32 = @intCast(zip.items.len);
+    for ([_][]const u8{ name1, name2 }) |nm| {
+        var cdh: [46]u8 = @splat(0);
+        std.mem.writeInt(u32, cdh[0..4], 0x02014b50, .little);
+        std.mem.writeInt(u32, cdh[16..20], crc, .little);
+        std.mem.writeInt(u32, cdh[20..24], payload.len, .little);
+        std.mem.writeInt(u32, cdh[24..28], payload.len, .little);
+        std.mem.writeInt(u16, cdh[28..30], @intCast(nm.len), .little);
+        std.mem.writeInt(u32, cdh[38..42], @as(u32, 0o100644) << 16, .little);
+        std.mem.writeInt(u32, cdh[42..46], 0, .little); // overlapping local_offset = 0
+        try zip.appendSlice(alloc, &cdh);
+        try zip.appendSlice(alloc, nm);
+    }
+    const cd_size: u32 = @intCast(zip.items.len - cd_offset);
+
+    var eocd: [22]u8 = @splat(0);
+    std.mem.writeInt(u32, eocd[0..4], 0x06054b50, .little);
+    std.mem.writeInt(u16, eocd[8..10], 2, .little);
+    std.mem.writeInt(u16, eocd[10..12], 2, .little);
+    std.mem.writeInt(u32, eocd[12..16], cd_size, .little);
+    std.mem.writeInt(u32, eocd[16..20], cd_offset, .little);
+    try zip.appendSlice(alloc, &eocd);
+
+    try std.testing.expectError(error.CorruptArchive, ArchiveTree.initFromSlice(alloc, zip.items, .{}));
+}
+
+test "adversarial: nested archive ratio enforces root archive size across depths" {
+    const alloc = std.testing.allocator;
+
+    // 16 KiB zero-filled file inside inner.tar.gz inside outer.tar.gz -> high compound compression ratio vs root!
+    const inner_data = try alloc.alloc(u8, 16 * 1024);
+    defer alloc.free(inner_data);
+    @memset(inner_data, 'A');
+
+    const inner_tar = try archive_mod.buildTestTarAlloc(alloc, &.{
+        .{ .path = "big.txt", .data = inner_data },
+    });
+    defer alloc.free(inner_tar);
+
+    var inner_gz = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+    defer inner_gz.deinit();
+    var cbuf1: [std.compress.flate.max_window_len]u8 = undefined;
+    var comp1 = try std.compress.flate.Compress.init(&inner_gz.writer, &cbuf1, .gzip, .level_4);
+    try comp1.writer.writeAll(inner_tar);
+    try comp1.finish();
+
+    const outer_tar = try archive_mod.buildTestTarAlloc(alloc, &.{
+        .{ .path = "inner.tar.gz", .data = inner_gz.written() },
+    });
+    defer alloc.free(outer_tar);
+
+    var outer_gz = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+    defer outer_gz.deinit();
+    var cbuf2: [std.compress.flate.max_window_len]u8 = undefined;
+    var comp2 = try std.compress.flate.Compress.init(&outer_gz.writer, &cbuf2, .gzip, .level_4);
+    try comp2.writer.writeAll(outer_tar);
+    try comp2.finish();
+
+    // outer_gz is tiny (~150 bytes); with max_compression_ratio = 20, 150 * 20 = 3000 < 16384 -> ArchiveLimit!
+    try std.testing.expectError(
+        error.ArchiveLimit,
+        ArchiveTree.initFromSlice(alloc, outer_gz.written(), .{
+            .max_archive_depth = 2,
+            .max_compression_ratio = 20,
+        }),
+    );
+}
+
+test "adversarial: truncated 512-byte tar header claiming 64 MiB fails before allocating 64 MiB" {
+    const alloc = std.testing.allocator;
+    var hdr = std.tar.Writer.Header.init(.regular);
+    @memcpy(hdr.name[0..8], "fake.bin");
+    try hdr.setSize(64 * 1024 * 1024);
+    try hdr.updateChecksum();
+    const raw_hdr: []const u8 = std.mem.asBytes(&hdr);
+
+    try std.testing.expectError(
+        error.CorruptArchive,
+        ArchiveTree.initFromSlice(alloc, raw_hdr, .{
+            .format = .tar,
+            .max_entry_bytes = 64 * 1024 * 1024,
+            .max_total_bytes = 64 * 1024 * 1024,
+        }),
+    );
+}
+
+test "regression: partial nested-archive failure rolls back ghost subtree, avoids double-counting, and expands .tlz4" {
+    const alloc = std.testing.allocator;
+
+    // 1. Partial nested archive failure: valid entry1 followed by corrupt second header in bundle.tar.
+    {
+        const good_tar = try archive_mod.buildTestTarAlloc(alloc, &.{
+            .{ .path = "entry1.txt", .data = "first_ok" },
+            .{ .path = "entry2.txt", .data = "second_will_corrupt" },
+        });
+        defer alloc.free(good_tar);
+        // Corrupt the second entry's header checksum (starts at offset 1024).
+        good_tar[1024] = 'Z';
+
+        const outer_zip = try archive_mod.buildTestZipAlloc(alloc, &.{
+            .{ .path = "bundle.tar", .data = good_tar },
+        });
+        defer alloc.free(outer_zip);
+
+        var tree = try ArchiveTree.initFromSlice(alloc, outer_zip, .{ .max_archive_depth = 1 });
+        defer tree.deinit();
+
+        // Ghost `bundle.tar!` and `bundle.tar!/entry1.txt` must NOT exist; fallback raw `bundle.tar` must exist!
+        try std.testing.expectEqual(@as(?*const source_mod.Node, null), source_mod.Memory.lookup(tree.rootNode(), "bundle.tar!"));
+        try std.testing.expectEqual(@as(?*const source_mod.Node, null), source_mod.Memory.lookup(tree.rootNode(), "bundle.tar!/entry1.txt"));
+        const raw_node = source_mod.Memory.lookup(tree.rootNode(), "bundle.tar");
+        try std.testing.expect(raw_node != null);
+        try std.testing.expectEqualSlices(u8, good_tar, raw_node.?.bytes);
+    }
+
+    // 2. .tlz4 nested extension recognized & container bytes deducted (no double-counting against max_total_bytes).
+    {
+        const inner_tar = try archive_mod.buildTestTarAlloc(alloc, &.{
+            .{ .path = "inside.txt", .data = "TLZ4_NESTED_OK\n" },
+        });
+        defer alloc.free(inner_tar);
+        const inner_tlz4 = try decompress_mod.lz4.compressLz4StoredAlloc(alloc, inner_tar);
+        defer alloc.free(inner_tlz4);
+        const outer_zip = try archive_mod.buildTestZipAlloc(alloc, &.{
+            .{ .path = "sub.tlz4", .data = inner_tlz4 },
+        });
+        defer alloc.free(outer_zip);
+
+        // max_total_bytes fits inner_tlz4 (container) OR inner_tar (uncompressed) without double-counting both!
+        const tight_cap = @max(inner_tlz4.len, inner_tar.len) + 64;
+        var tree = try ArchiveTree.initFromSlice(alloc, outer_zip, .{
+            .max_archive_depth = 1,
+            .max_total_bytes = tight_cap,
+        });
+        defer tree.deinit();
+
+        const node = source_mod.Memory.lookup(tree.rootNode(), "sub.tlz4!/inside.txt");
+        try std.testing.expect(node != null);
+        try std.testing.expectEqualStrings("TLZ4_NESTED_OK\n", node.?.bytes);
+    }
+}
+
+test "regression: ArchiveTree sorts flat directory children for O(log N) lookupNode" {
+    const alloc = std.testing.allocator;
+    const count: usize = 48;
+    var names: [count][16]u8 = undefined;
+    var entries: [count]archive_mod.TestArchiveEntry = undefined;
+    for (0..count) |i| {
+        // Insert in reverse order to verify freezeTree sorting & TempNode child_index (>16 children).
+        const idx = count - 1 - i;
+        const name = std.fmt.bufPrint(&names[i], "file_{d:0>3}.txt", .{idx}) catch unreachable;
+        entries[i] = .{ .path = name, .data = name };
+    }
+    const tar = try archive_mod.buildTestTarAlloc(alloc, &entries);
+    defer alloc.free(tar);
+
+    var tree = try ArchiveTree.initFromSlice(alloc, tar, .{});
+    defer tree.deinit();
+
+    const children = tree.rootNode().children;
+    try std.testing.expectEqual(count, children.len);
+    for (1..children.len) |i| {
+        try std.testing.expect(std.mem.order(u8, children[i - 1].name, children[i].name) == .lt);
+    }
+    for (entries) |e| {
+        const found = source_mod.Memory.lookup(tree.rootNode(), e.path);
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings(e.data, found.?.bytes);
+    }
+}
+

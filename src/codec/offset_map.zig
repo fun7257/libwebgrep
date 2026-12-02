@@ -45,7 +45,17 @@ pub const OffsetMap = struct {
         if (len > 0) {
             const last = &self.anchors.items[len - 1];
             if (last.out_offset == out_offset) {
-                last.raw_offset = raw_offset;
+                if (last.raw_offset == raw_offset) return;
+                // Only overwrite `last.raw_offset` if no prior non-empty span depends on `last` as its right endpoint.
+                if (len == 1 or self.anchors.items[len - 2].out_offset == out_offset) {
+                    last.raw_offset = raw_offset;
+                    return;
+                }
+                // Otherwise append a step-discontinuity anchor so the preceding span's right endpoint stays intact.
+                try self.anchors.append(allocator, .{
+                    .out_offset = out_offset,
+                    .raw_offset = raw_offset,
+                });
                 return;
             }
             if (out_offset < last.out_offset) return;
@@ -114,7 +124,8 @@ pub const OffsetMap = struct {
                 const raw_span = next.raw_offset - cur.raw_offset;
                 const rel = out_offset - cur.out_offset;
                 if (raw_span == out_span) return cur.raw_offset + rel;
-                return cur.raw_offset + (rel * raw_span) / out_span;
+                const delta: u64 = @intCast((@as(u128, rel) * @as(u128, raw_span)) / @as(u128, out_span));
+                return cur.raw_offset + delta;
             }
         }
         return cur.raw_offset;
@@ -177,4 +188,33 @@ test "offset_map: recordRun matches step-by-step record across mixed slopes" {
         const off: u64 = @intCast(k);
         try std.testing.expectEqual(by_step.map(off), by_run.map(off));
     }
+}
+
+test "offset_map: u128 interpolation avoids >4.3 GiB overflow and preserves prior span on same-out_offset step" {
+    const gpa = std.testing.allocator;
+    var om: OffsetMap = .{};
+    defer om.deinit(gpa);
+
+    // 1. >4.3 GiB UTF-16LE run where `rel * raw_span` exceeds maxInt(u64) (5 GiB out -> 10 GiB raw).
+    const five_gib: u64 = 5 * 1024 * 1024 * 1024;
+    const ten_gib: u64 = 10 * 1024 * 1024 * 1024;
+    try om.record(gpa, 0, 2);
+    try om.record(gpa, five_gib, 2 + ten_gib);
+    try std.testing.expectEqual(2 + five_gib * 2 - 2, om.map(five_gib - 1));
+    try std.testing.expectEqual(2 + (five_gib / 2) * 2, om.map(five_gib / 2));
+
+    // 2. Recording a 0-output raw jump at the right endpoint must NOT corrupt the preceding span.
+    var om2: OffsetMap = .{};
+    defer om2.deinit(gpa);
+    try om2.record(gpa, 0, 0);
+    try om2.record(gpa, 100, 100);
+    try om2.record(gpa, 100, 140); // e.g., trailing skippable frame or footer
+    try om2.record(gpa, 200, 240);
+
+    try std.testing.expectEqual(@as(u64, 0), om2.map(0));
+    try std.testing.expectEqual(@as(u64, 50), om2.map(50));
+    try std.testing.expectEqual(@as(u64, 99), om2.map(99));
+    try std.testing.expectEqual(@as(u64, 140), om2.map(100));
+    try std.testing.expectEqual(@as(u64, 190), om2.map(150));
+    try std.testing.expectEqual(@as(u64, 240), om2.map(200));
 }

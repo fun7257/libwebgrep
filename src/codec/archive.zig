@@ -53,7 +53,41 @@ const TempNode = struct {
     bytes: []const u8 = &.{},
     mtime: ?i64 = null,
     children: std.ArrayList(*TempNode) = .empty,
+    /// Lazy name -> child-index map allocated on `scratch_alloc` once a directory exceeds 15 children.
+    child_index: std.StringHashMapUnmanaged(usize) = .empty,
+
+    fn findChild(self: *const TempNode, name: []const u8) ?*TempNode {
+        if (self.child_index.count() > 0) {
+            if (self.child_index.get(name)) |idx| return self.children.items[idx];
+            return null;
+        }
+        for (self.children.items) |child| {
+            if (std.mem.eql(u8, child.name, name)) return child;
+        }
+        return null;
+    }
+
+    fn appendChild(self: *TempNode, arena_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, child: *TempNode) error{OutOfMemory}!void {
+        const new_idx = self.children.items.len;
+        try self.children.append(arena_alloc, child);
+        if (self.child_index.count() > 0) {
+            try self.child_index.put(scratch_alloc, child.name, new_idx);
+        } else if (self.children.items.len >= 16) {
+            try self.child_index.ensureTotalCapacity(scratch_alloc, 32);
+            for (self.children.items, 0..) |c, i| {
+                self.child_index.putAssumeCapacity(c.name, i);
+            }
+        }
+    }
 };
+
+fn freeTempIndices(scratch_alloc: std.mem.Allocator, node: *TempNode) void {
+    for (node.children.items) |child| {
+        if (child.kind == .directory) freeTempIndices(scratch_alloc, child);
+    }
+    node.child_index.deinit(scratch_alloc);
+    node.child_index = .empty;
+}
 
 pub const ArchiveTree = struct {
     arena: std.heap.ArenaAllocator,
@@ -74,9 +108,12 @@ pub const ArchiveTree = struct {
             .name = "",
             .kind = .directory,
         };
+        defer freeTempIndices(allocator, root_temp);
 
         if (archive_bytes.len > 0) {
-            var state = UnpackState{};
+            var state = UnpackState{
+                .root_archive_bytes = @max(@as(u64, 1), @as(u64, archive_bytes.len)),
+            };
             try unpackArchiveSlice(arena_alloc, allocator, archive_bytes, root_temp, options, &state);
         } else if (options.format == .zip) {
             return error.CorruptArchive;
@@ -161,7 +198,15 @@ pub fn detectFormat(bytes: []const u8, requested: ArchiveFormat) ArchiveError!Ar
 const UnpackState = struct {
     entry_count: usize = 0,
     total_uncompressed: u64 = 0,
+    root_archive_bytes: u64 = 1,
     depth: usize = 0,
+
+    fn checkRootRatio(self: *const UnpackState, projected_total: u64, options: ArchiveOptions) ArchiveError!void {
+        if (projected_total >= decompress_mod.ratio_check_min_bytes) {
+            const max_allowed = std.math.mul(u64, self.root_archive_bytes, options.max_compression_ratio) catch std.math.maxInt(u64);
+            if (projected_total > max_allowed) return error.ArchiveLimit;
+        }
+    }
 };
 
 fn unpackArchiveSlice(
@@ -189,12 +234,19 @@ fn unpackArchiveSlice(
                 else => unreachable,
             };
 
+            // Enforce root-archive compression ratio across nested archive layers so ratio^depth cannot bypass limits.
+            const root_ratio_cap = std.math.mul(u64, state.root_archive_bytes, options.max_compression_ratio) catch std.math.maxInt(u64);
+            const eff_max_total = @min(
+                options.max_total_bytes,
+                @max(root_ratio_cap, decompress_mod.ratio_check_min_bytes - 1),
+            );
+
             const decompressed = decompress_mod.decompressSlice(
                 scratch_alloc,
                 archive_bytes,
                 comp_mode,
                 state.total_uncompressed,
-                options.max_total_bytes,
+                eff_max_total,
                 options.max_compression_ratio,
                 &dec_bytes,
                 &offset_map,
@@ -214,11 +266,37 @@ fn unpackArchiveSlice(
 }
 
 fn hasNestedArchiveExt(path: []const u8) bool {
-    const exts = [_][]const u8{ ".zip", ".tar", ".tar.gz", ".tgz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tbz2", ".tar.lz4" };
+    const exts = [_][]const u8{
+        ".zip",     ".tar",     ".tar.gz", ".tgz",
+        ".tar.zst", ".tzst",    ".tar.xz", ".txz",
+        ".tar.bz2", ".tbz2",    ".tar.lz4", ".tlz4",
+    };
     for (exts) |ext| {
         if (path.len >= ext.len and std.ascii.eqlIgnoreCase(path[path.len - ext.len ..], ext)) return true;
     }
     return false;
+}
+
+fn attachTempChild(
+    arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
+    parent: *TempNode,
+    child: *TempNode,
+) ArchiveError!void {
+    if (parent.findChild(child.name)) |existing| {
+        if (existing.kind != child.kind) return error.CorruptArchive;
+        if (child.kind == .file) {
+            existing.bytes = child.bytes;
+            existing.mtime = child.mtime;
+        } else if (child.kind == .directory) {
+            if (child.mtime) |m| existing.mtime = m;
+            for (child.children.items) |grandchild| {
+                try attachTempChild(arena_alloc, scratch_alloc, existing, grandchild);
+            }
+        }
+        return;
+    }
+    try parent.appendChild(arena_alloc, scratch_alloc, child);
 }
 
 fn maybeInsertOrExpandNested(
@@ -234,23 +312,43 @@ fn maybeInsertOrExpandNested(
 ) ArchiveError!void {
     if (state.depth < options.max_archive_depth and payload.len > 0 and hasNestedArchiveExt(clean)) {
         if (detectFormat(payload, .auto)) |_| {
-            const nested_dir_name = try std.fmt.allocPrint(arena_alloc, "{s}!", .{clean});
-            const nested_root = try ensureDirPath(arena_alloc, root, nested_dir_name, mtime_val);
-            state.depth += 1;
-            defer state.depth -= 1;
-            unpackArchiveSlice(arena_alloc, scratch_alloc, payload, nested_root, options, state) catch |err| switch (err) {
+            // Unpack into a detached TempNode with a snapshotted state so partial CorruptArchive
+            // rollback leaves zero ghost `bundle.tar!` nodes or leaked counts, and outer container
+            // bytes are deducted upon successful expansion to avoid double-counting.
+            var detached = TempNode{
+                .name = "",
+                .kind = .directory,
+            };
+            defer freeTempIndices(scratch_alloc, &detached);
+
+            var nested_state = state.*;
+            nested_state.total_uncompressed -|= @as(u64, payload.len);
+            nested_state.depth += 1;
+
+            if (unpackArchiveSlice(arena_alloc, scratch_alloc, payload, &detached, options, &nested_state)) |_| {
+                // Release temporary lookup maps inside detached before transferring nodes to root
+                // so partial OOM during attachTempChild can never double-free any map.
+                freeTempIndices(scratch_alloc, &detached);
+                const nested_dir_name = try std.fmt.allocPrint(arena_alloc, "{s}!", .{clean});
+                const nested_root = try ensureDirPath(arena_alloc, scratch_alloc, root, nested_dir_name, mtime_val);
+                for (detached.children.items) |child| {
+                    try attachTempChild(arena_alloc, scratch_alloc, nested_root, child);
+                }
+                state.entry_count = nested_state.entry_count;
+                state.total_uncompressed = nested_state.total_uncompressed;
+                return;
+            } else |err| switch (err) {
                 error.CorruptArchive, error.UnsupportedFormat => {
                     const owned = if (payload_in_arena or payload.len == 0) payload else try arena_alloc.dupe(u8, payload);
-                    try insertFile(arena_alloc, root, clean, owned, mtime_val);
+                    try insertFile(arena_alloc, scratch_alloc, root, clean, owned, mtime_val);
                     return;
                 },
                 else => return err,
-            };
-            return;
+            }
         } else |_| {}
     }
     const owned = if (payload_in_arena or payload.len == 0) payload else try arena_alloc.dupe(u8, payload);
-    try insertFile(arena_alloc, root, clean, owned, mtime_val);
+    try insertFile(arena_alloc, scratch_alloc, root, clean, owned, mtime_val);
 }
 
 fn looksLikeTar(bytes: []const u8) bool {
@@ -312,6 +410,7 @@ pub fn sanitizeArchivePath(raw_path: []const u8) ArchiveError!?[]const u8 {
 
 fn ensureDirPath(
     arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     root: *TempNode,
     dir_path: []const u8,
     leaf_mtime: ?i64,
@@ -321,14 +420,7 @@ fn ensureDirPath(
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) return error.PathTraversal;
-        var found: ?*TempNode = null;
-        for (curr.children.items) |child| {
-            if (std.mem.eql(u8, child.name, seg)) {
-                found = child;
-                break;
-            }
-        }
-        if (found) |existing| {
+        if (curr.findChild(seg)) |existing| {
             if (existing.kind != .directory) return error.CorruptArchive;
             curr = existing;
         } else {
@@ -337,7 +429,7 @@ fn ensureDirPath(
                 .name = try arena_alloc.dupe(u8, seg),
                 .kind = .directory,
             };
-            try curr.children.append(arena_alloc, new_dir);
+            try curr.appendChild(arena_alloc, scratch_alloc, new_dir);
             curr = new_dir;
         }
     }
@@ -347,26 +439,25 @@ fn ensureDirPath(
 
 fn insertFile(
     arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     root: *TempNode,
     clean_path: []const u8,
     payload: []const u8,
     mtime: ?i64,
 ) ArchiveError!void {
     const parent, const base = if (std.mem.findScalarLast(u8, clean_path, '/')) |slash| blk: {
-        const dir = try ensureDirPath(arena_alloc, root, clean_path[0..slash], null);
+        const dir = try ensureDirPath(arena_alloc, scratch_alloc, root, clean_path[0..slash], null);
         break :blk .{ dir, clean_path[slash + 1 ..] };
     } else .{ root, clean_path };
 
     if (base.len == 0 or std.mem.eql(u8, base, ".")) return;
     if (std.mem.eql(u8, base, "..")) return error.PathTraversal;
 
-    for (parent.children.items) |child| {
-        if (std.mem.eql(u8, child.name, base)) {
-            if (child.kind != .file) return error.CorruptArchive;
-            child.bytes = payload;
-            child.mtime = mtime;
-            return;
-        }
+    if (parent.findChild(base)) |child| {
+        if (child.kind != .file) return error.CorruptArchive;
+        child.bytes = payload;
+        child.mtime = mtime;
+        return;
     }
 
     const new_file = try arena_alloc.create(TempNode);
@@ -376,7 +467,7 @@ fn insertFile(
         .bytes = payload,
         .mtime = mtime,
     };
-    try parent.children.append(arena_alloc, new_file);
+    try parent.appendChild(arena_alloc, scratch_alloc, new_file);
 }
 
 fn freezeTree(
@@ -388,6 +479,13 @@ fn freezeTree(
         const children = try arena_alloc.alloc(*const source_mod.Node, temp.children.items.len);
         for (temp.children.items, 0..) |child, i| {
             children[i] = try freezeTree(arena_alloc, child);
+        }
+        if (children.len > 1) {
+            std.mem.sort(*const source_mod.Node, children, {}, struct {
+                fn lessThan(_: void, a: *const source_mod.Node, b: *const source_mod.Node) bool {
+                    return std.mem.order(u8, a.name, b.name) == .lt;
+                }
+            }.lessThan);
         }
         node.* = .{
             .name = temp.name,
@@ -491,6 +589,93 @@ fn parseZipExtendedTimestampMtime(extra: []const u8) ?i64 {
     return null;
 }
 
+const BoundedDiagAllocator = struct {
+    parent: std.mem.Allocator,
+    used: usize = 0,
+    limit: usize = 512 * 1024,
+    limit_hit: bool = false,
+
+    fn allocator(self: *BoundedDiagAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *BoundedDiagAllocator = @ptrCast(@alignCast(ctx));
+        if (len > self.limit -| self.used) {
+            self.limit_hit = true;
+            return null;
+        }
+        const ptr = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.used += len;
+        return ptr;
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *BoundedDiagAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and (new_len - memory.len) > self.limit -| self.used) {
+            self.limit_hit = true;
+            return false;
+        }
+        if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len >= memory.len) {
+            self.used += new_len - memory.len;
+        } else {
+            self.used -= memory.len - new_len;
+        }
+        return true;
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *BoundedDiagAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and (new_len - memory.len) > self.limit -| self.used) {
+            self.limit_hit = true;
+            return null;
+        }
+        const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (new_len >= memory.len) {
+            self.used += new_len - memory.len;
+        } else {
+            self.used -= memory.len - new_len;
+        }
+        return ptr;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *BoundedDiagAllocator = @ptrCast(@alignCast(ctx));
+        self.used -|= memory.len;
+        self.parent.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn clearTarDiagErrors(diag: *std.tar.Diagnostics) void {
+    for (diag.errors.items) |item| {
+        switch (item) {
+            .unable_to_create_sym_link => |info| {
+                diag.allocator.free(info.file_name);
+                diag.allocator.free(info.link_name);
+            },
+            .unable_to_create_file => |info| {
+                diag.allocator.free(info.file_name);
+            },
+            .unsupported_file_type => |info| {
+                diag.allocator.free(info.file_name);
+            },
+            .components_outside_stripped_prefix => |info| {
+                diag.allocator.free(info.file_name);
+            },
+        }
+    }
+    diag.errors.clearRetainingCapacity();
+}
+
 fn unpackTar(
     arena_alloc: std.mem.Allocator,
     scratch_alloc: std.mem.Allocator,
@@ -509,7 +694,8 @@ fn unpackTar(
     defer scratch_alloc.free(file_name_buf);
     const link_name_buf = try scratch_alloc.alloc(u8, 4096);
     defer scratch_alloc.free(link_name_buf);
-    var diag = std.tar.Diagnostics{ .allocator = scratch_alloc };
+    var diag_alloc = BoundedDiagAllocator{ .parent = scratch_alloc };
+    var diag = std.tar.Diagnostics{ .allocator = diag_alloc.allocator() };
     defer diag.deinit();
 
     var it = std.tar.Iterator.init(&reader, .{
@@ -519,8 +705,10 @@ fn unpackTar(
     });
 
     while (true) {
+        clearTarDiagErrors(&diag);
         const maybe_file = it.next() catch |err| switch (err) {
             error.PaxNullInValue, error.PaxNullInKeyword => return error.PathTraversal,
+            error.OutOfMemory => return if (diag_alloc.limit_hit) error.ArchiveLimit else error.OutOfMemory,
             else => return error.CorruptArchive,
         };
         const file = maybe_file orelse break;
@@ -556,12 +744,17 @@ fn unpackTar(
         if (state.entry_count > options.max_entries) return error.ArchiveLimit;
 
         if (file.size > options.max_entry_bytes) return error.ArchiveLimit;
+        // Verify remaining tar slice bytes before pre-allocating entry buffers (truncated-header DoS defense).
+        if (file.kind == .file and file.size > @as(u64, reader.end - reader.seek)) {
+            return error.CorruptArchive;
+        }
         state.total_uncompressed = std.math.add(u64, state.total_uncompressed, file.size) catch return error.ArchiveLimit;
         if (state.total_uncompressed > options.max_total_bytes) return error.ArchiveLimit;
+        try state.checkRootRatio(state.total_uncompressed, options);
 
         switch (file.kind) {
             .directory => {
-                _ = try ensureDirPath(arena_alloc, root, clean, mtime_val);
+                _ = try ensureDirPath(arena_alloc, scratch_alloc, root, clean, mtime_val);
             },
             .file => {
                 const may_expand_nested = state.depth < options.max_archive_depth and file.size > 0 and hasNestedArchiveExt(clean);
@@ -688,6 +881,12 @@ fn unpackZip(
     var zstd_win_buf: ?[]u8 = null;
     defer if (zstd_win_buf) |b| scratch_alloc.free(b);
 
+    // Track claimed LFH `[lfh_off, data_end)` spans to forbid overlapping `zbsm`-class ZIP bombs.
+    const LfhRange = struct { start: usize, end: usize };
+    var claimed_ranges = std.ArrayList(LfhRange).empty;
+    defer claimed_ranges.deinit(scratch_alloc);
+    var max_claimed_end: usize = 0;
+
     var idx: u64 = 0;
     while (idx < total_entries) : (idx += 1) {
         const hdr_end = std.math.add(usize, cd_pos, 46) catch return error.CorruptArchive;
@@ -750,13 +949,14 @@ fn unpackZip(
         if (state.entry_count > options.max_entries) return error.ArchiveLimit;
 
         if (is_dir) {
-            _ = try ensureDirPath(arena_alloc, root, clean, mtime_val);
+            _ = try ensureDirPath(arena_alloc, scratch_alloc, root, clean, mtime_val);
             continue;
         }
 
         if (uncomp_size > options.max_entry_bytes) return error.ArchiveLimit;
         const projected_total = std.math.add(u64, state.total_uncompressed, uncomp_size) catch return error.ArchiveLimit;
         if (projected_total > options.max_total_bytes) return error.ArchiveLimit;
+        try state.checkRootRatio(projected_total, options);
 
         if (uncomp_size >= decompress_mod.ratio_check_min_bytes) {
             const raw_base: u64 = @max(1, comp_size);
@@ -777,6 +977,26 @@ fn unpackZip(
         const data_start = std.math.add(usize, lfh_end, @as(usize, lfh_name_len) + @as(usize, lfh_extra_len)) catch return error.CorruptArchive;
         const data_end = std.math.add(usize, data_start, comp_size_usize) catch return error.CorruptArchive;
         if (data_end > cd_offset_usize or data_end > zip_bytes.len) return error.CorruptArchive;
+
+        // Reject overlapping `[lfh_off, data_end)` ranges (defends against zbsm overlapping-LFH zip bombs).
+        if (lfh_off >= max_claimed_end) {
+            try claimed_ranges.append(scratch_alloc, .{ .start = lfh_off, .end = data_end });
+            max_claimed_end = data_end;
+        } else {
+            const insert_pos = std.sort.partitionPoint(LfhRange, claimed_ranges.items, lfh_off, struct {
+                fn pred(target: usize, r: LfhRange) bool {
+                    return r.start < target;
+                }
+            }.pred);
+            if (insert_pos > 0 and claimed_ranges.items[insert_pos - 1].end > lfh_off) {
+                return error.CorruptArchive;
+            }
+            if (insert_pos < claimed_ranges.items.len and data_end > claimed_ranges.items[insert_pos].start) {
+                return error.CorruptArchive;
+            }
+            try claimed_ranges.insert(scratch_alloc, insert_pos, .{ .start = lfh_off, .end = data_end });
+            if (data_end > max_claimed_end) max_claimed_end = data_end;
+        }
 
         const comp_slice = zip_bytes[data_start..data_end];
 
@@ -807,6 +1027,7 @@ fn unpackZip(
 
                     state.total_uncompressed = std.math.add(u64, state.total_uncompressed, n) catch return error.ArchiveLimit;
                     if (state.total_uncompressed > options.max_total_bytes) return error.ArchiveLimit;
+                    try state.checkRootRatio(state.total_uncompressed, options);
 
                     if (entry_dec >= decompress_mod.ratio_check_min_bytes) {
                         const max_allowed = std.math.mul(u64, raw_base, options.max_compression_ratio) catch std.math.maxInt(u64);
@@ -840,6 +1061,7 @@ fn unpackZip(
 
                     state.total_uncompressed = std.math.add(u64, state.total_uncompressed, n) catch return error.ArchiveLimit;
                     if (state.total_uncompressed > options.max_total_bytes) return error.ArchiveLimit;
+                    try state.checkRootRatio(state.total_uncompressed, options);
 
                     if (entry_dec >= decompress_mod.ratio_check_min_bytes) {
                         const max_allowed = std.math.mul(u64, raw_base, options.max_compression_ratio) catch std.math.maxInt(u64);
@@ -854,12 +1076,20 @@ fn unpackZip(
             },
             93 => blk: {
                 var in_reader = std.Io.Reader.fixed(comp_slice);
-                const win_buf = if (zstd_win_buf) |b| b else blk_win: {
-                    const b = try scratch_alloc.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+                const win_len = decompress_mod.inspectZstdWindowLen(comp_slice, options.max_entry_bytes);
+                const need_win = std.math.add(usize, @as(usize, win_len), std.compress.zstd.block_size_max) catch return error.OutOfMemory;
+                const win_buf = if (zstd_win_buf != null and zstd_win_buf.?.len >= need_win)
+                    zstd_win_buf.?[0..need_win]
+                else blk_win: {
+                    if (zstd_win_buf) |old| {
+                        scratch_alloc.free(old);
+                        zstd_win_buf = null;
+                    }
+                    const b = try scratch_alloc.alloc(u8, need_win);
                     zstd_win_buf = b;
                     break :blk_win b;
                 };
-                var decompressor = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{});
+                var decompressor = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{ .window_len = win_len });
 
                 var chunk: [16384]u8 = undefined;
                 var entry_dec: u64 = 0;
@@ -874,6 +1104,7 @@ fn unpackZip(
 
                     state.total_uncompressed = std.math.add(u64, state.total_uncompressed, n) catch return error.ArchiveLimit;
                     if (state.total_uncompressed > options.max_total_bytes) return error.ArchiveLimit;
+                    try state.checkRootRatio(state.total_uncompressed, options);
 
                     if (entry_dec >= decompress_mod.ratio_check_min_bytes) {
                         const max_allowed = std.math.mul(u64, raw_base, options.max_compression_ratio) catch std.math.maxInt(u64);

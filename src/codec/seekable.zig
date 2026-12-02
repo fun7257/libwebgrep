@@ -139,7 +139,8 @@ pub const ZstdSeekTable = struct {
         const has_checksum = (descriptor & 0x80) != 0;
         const entry_size: u64 = if (has_checksum) 12 else 8;
         const entries_bytes = std.math.mul(u64, num_frames, entry_size) catch return error.CorruptSeekTable;
-        if (entries_bytes > max_seek_table_bytes) return error.CorruptSeekTable;
+        const decoded_entries_bytes = std.math.mul(u64, num_frames, @sizeOf(FrameEntry)) catch return error.CorruptSeekTable;
+        if (entries_bytes > max_seek_table_bytes or decoded_entries_bytes > max_seek_table_bytes) return error.CorruptSeekTable;
 
         const expected_frame_size = std.math.add(u64, entries_bytes, 9) catch return error.CorruptSeekTable;
         if (expected_frame_size > std.math.maxInt(u32)) return error.CorruptSeekTable;
@@ -204,8 +205,8 @@ pub const ZstdSeekTable = struct {
         var list = std.ArrayList(FrameEntry).empty;
         errdefer list.deinit(allocator);
 
-        const win_buf = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
-        defer allocator.free(win_buf);
+        var win_buf: []u8 = &.{};
+        defer if (win_buf.len != 0) allocator.free(win_buf);
 
         var pos: usize = 0;
         var comp_off: u64 = 0;
@@ -248,9 +249,19 @@ pub const ZstdSeekTable = struct {
             const c_u32 = std.math.cast(u32, frame_len) orelse return error.FrameTooLarge;
             const frame_slice = zst_bytes[pos .. pos + frame_len];
 
+            const win_len = decompress.inspectZstdWindowLen(frame_slice, null);
+            const need_win = std.math.add(usize, @as(usize, win_len), std.compress.zstd.block_size_max) catch return error.OutOfMemory;
+            if (win_buf.len < need_win) {
+                if (win_buf.len != 0) {
+                    allocator.free(win_buf);
+                    win_buf = &.{};
+                }
+                win_buf = try allocator.alloc(u8, need_win);
+            }
+
             // Decompress single frame to verify integrity and obtain uncompressed size + XXH64 checksum
             var in_reader = std.Io.Reader.fixed(frame_slice);
-            var dec = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{});
+            var dec = std.compress.zstd.Decompress.init(&in_reader, win_buf[0..need_win], .{ .window_len = win_len });
             var xxh = XxHash64.init(0);
             var chunk: [16384]u8 = undefined;
             var frame_uncomp: u64 = 0;
@@ -347,8 +358,8 @@ pub const ZstdSeekTable = struct {
         const first = self.locateOffset(uncomp_offset) orelse return 0;
         const ratio_cap = max_ratio orelse decompress.default_max_compression_ratio;
 
-        const win_buf = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
-        defer allocator.free(win_buf);
+        var win_buf: []u8 = &.{};
+        defer if (win_buf.len != 0) allocator.free(win_buf);
 
         var filled: usize = 0;
         var cur_idx: usize = first.frame_index;
@@ -375,8 +386,21 @@ pub const ZstdSeekTable = struct {
             const got_comp = try source.readAtFull(entry.comp_offset, comp_buf);
             if (got_comp != entry.compressed_size) return error.CorruptStream;
 
+            const raw_base_win: u64 = @max(1, @as(u64, entry.compressed_size));
+            const ratio_win_cap = std.math.mul(u64, raw_base_win, ratio_cap) catch std.math.maxInt(u64);
+            const frame_win_cap = @max(@as(u64, entry.uncompressed_size), ratio_win_cap);
+            const win_len = decompress.inspectZstdWindowLen(comp_buf, frame_win_cap);
+            const need_win = std.math.add(usize, @as(usize, win_len), std.compress.zstd.block_size_max) catch return error.OutOfMemory;
+            if (win_buf.len < need_win) {
+                if (win_buf.len != 0) {
+                    allocator.free(win_buf);
+                    win_buf = &.{};
+                }
+                win_buf = try allocator.alloc(u8, need_win);
+            }
+
             var in_reader = std.Io.Reader.fixed(comp_buf);
-            var dec = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{});
+            var dec = std.compress.zstd.Decompress.init(&in_reader, win_buf[0..need_win], .{ .window_len = win_len });
 
             const rel_start: usize = @intCast(cur_uncomp - entry.uncomp_offset);
             const avail_in_frame: usize = @as(usize, entry.uncompressed_size) - rel_start;
@@ -633,7 +657,7 @@ const HuffTable = struct {
     /// - `(entry & 0x8000) == 0`: leaf `(sym << 4) | code_len` (`code_len` in 1..15)
     /// - `(entry & 0x8000) != 0`: subtable index `entry & 0x7FFF` into `sub` (`* 64`)
     fast: [512]u16 = @splat(0),
-    sub: [128 * 64]u16 = undefined,
+    sub: [144 * 64]u16 = undefined,
     sub_count: usize = 0,
 
     fn build(self: *HuffTable, lengths: []const u8) Error!void {
@@ -682,7 +706,7 @@ const HuffTable = struct {
                 const prefix = rev & 0x1FF;
                 var entry = self.fast[prefix];
                 if (entry == 0) {
-                    if (self.sub_count >= 128) return error.CorruptStream;
+                    if (self.sub_count >= 144) return error.CorruptStream;
                     const s_idx = self.sub_count;
                     self.sub_count += 1;
                     @memset(self.sub[s_idx * 64 ..][0..64], 0);
@@ -772,7 +796,7 @@ const BitReader = struct {
         if (self.buf_pos >= self.buf_len) {
             if (self.eof_reached) return null;
             const n: usize = switch (self.src) {
-                .reader => |r| r.readSliceShort(&self.buf) catch return error.CorruptStream,
+                .reader => |r| r.readSliceShort(&self.buf) catch return error.ReadFailed,
                 .random_access => |*s| blk: {
                     const got = try s.ra.readAt(s.next_offset, &self.buf);
                     s.next_offset += got;
@@ -1136,28 +1160,47 @@ pub const GzipIndex = struct {
         var sink = CountSink{};
         var saw_any_member = false;
         var last_cp_uncomp: u64 = 0;
+        const max_checkpoints: usize = @intCast(max_seek_table_bytes / @sizeOf(Checkpoint));
 
-        while ((try br.peekAlignedByte()) != null) {
+        while (true) {
+            if (saw_any_member) {
+                // RFC 1952: skip optional inter-member / trailing 0x00 padding bytes.
+                while (try br.peekAlignedByte()) |b| {
+                    if (b != 0) break;
+                    _ = try br.readAlignedByte();
+                }
+            }
+            if ((try br.peekAlignedByte()) == null) break;
+
             saw_any_member = true;
             const member_pos = br.currentBitPos();
             std.debug.assert(member_pos.bit_offset == 0);
 
-            const cp_ptr = try list.addOne(allocator);
-            cp_ptr.* = .{
-                .comp_offset = member_pos.comp_offset,
-                .bit_offset = 0,
-                .uncomp_offset = sink.total_uncomp,
-                .is_member_start = true,
-                .window = @splat(0),
-            };
-            last_cp_uncomp = sink.total_uncomp;
+            // Avoid 32 KiB checkpoint amplification on 0-byte or tiny concatenated members:
+            // always record the first member, record subsequent non-empty member starts while
+            // under 16 checkpoints or spaced by >= eff_interval, and strictly cap total memory.
+            const should_record_member_cp = list.items.len < max_checkpoints and
+                (list.items.len == 0 or
+                (sink.total_uncomp > last_cp_uncomp and
+                (list.items.len < 16 or sink.total_uncomp - last_cp_uncomp >= eff_interval)));
+            if (should_record_member_cp) {
+                const cp_ptr = try list.addOne(allocator);
+                cp_ptr.* = .{
+                    .comp_offset = member_pos.comp_offset,
+                    .bit_offset = 0,
+                    .uncomp_offset = sink.total_uncomp,
+                    .is_member_start = true,
+                    .window = @splat(0),
+                };
+                last_cp_uncomp = sink.total_uncomp;
+            }
 
             machine.resetForMember();
             try DeflateMachine.parseGzipHeader(&br);
 
             var block_idx: usize = 0;
             while (true) : (block_idx += 1) {
-                if (block_idx > 0 and sink.total_uncomp - last_cp_uncomp >= eff_interval) {
+                if (block_idx > 0 and list.items.len < max_checkpoints and sink.total_uncomp - last_cp_uncomp >= eff_interval) {
                     const bpos = br.currentBitPos();
                     const blk_cp = try list.addOne(allocator);
                     blk_cp.comp_offset = bpos.comp_offset;
@@ -1303,8 +1346,26 @@ pub const GzipIndex = struct {
         uncomp_offset: u64,
         dest: []u8,
     ) anyerror!usize {
+        return self.readAtWithRatio(allocator, source, uncomp_offset, dest, null);
+    }
+
+    /// Reads uncompressed bytes starting at `uncomp_offset` into `dest`, enforcing `max_ratio`
+    /// decompression-bomb protection (defaults to `decompress.default_max_compression_ratio`).
+    pub fn readAtWithRatio(
+        self: *const GzipIndex,
+        allocator: std.mem.Allocator,
+        source: probe.RandomAccess,
+        uncomp_offset: u64,
+        dest: []u8,
+        max_ratio: ?u64,
+    ) anyerror!usize {
         if (dest.len == 0 or uncomp_offset >= self.total_uncompressed_size) return 0;
         const cp = self.locateOffset(uncomp_offset) orelse return 0;
+        const ratio_cap = max_ratio orelse decompress.default_max_compression_ratio;
+
+        if (source.size) |sz| {
+            if (cp.comp_offset >= sz) return error.CorruptStream;
+        }
 
         const avail_total = self.total_uncompressed_size - uncomp_offset;
         const want_total: usize = @intCast(@min(@as(u64, dest.len), avail_total));
@@ -1320,8 +1381,22 @@ pub const GzipIndex = struct {
             skip_rem: u64,
             out: []u8,
             written: usize = 0,
+            decoded_total: u64 = 0,
+            ratio_cap: u64,
+            start_comp_offset: u64,
+            br: *const BitReader,
+            limit_hit: bool = false,
 
             inline fn onByte(s: *@This(), b: u8) void {
+                s.decoded_total += 1;
+                if ((s.decoded_total & 4095) == 0 and s.decoded_total >= decompress.ratio_check_min_bytes) {
+                    const raw_used = @max(@as(u64, 1), s.br.next_byte_offset -| s.start_comp_offset);
+                    const max_allowed = std.math.mul(u64, raw_used, s.ratio_cap) catch std.math.maxInt(u64);
+                    if (s.decoded_total > max_allowed) {
+                        s.limit_hit = true;
+                        return;
+                    }
+                }
                 if (s.skip_rem > 0) {
                     s.skip_rem -= 1;
                     return;
@@ -1333,13 +1408,16 @@ pub const GzipIndex = struct {
             }
 
             inline fn done(s: *const @This()) bool {
-                return s.written >= s.out.len;
+                return s.limit_hit or s.written >= s.out.len;
             }
         };
 
         var sink = CopySink{
             .skip_rem = uncomp_offset - cp.uncomp_offset,
             .out = dest[0..want_total],
+            .ratio_cap = ratio_cap,
+            .start_comp_offset = cp.comp_offset,
+            .br = &br,
         };
 
         var in_member = !cp.is_member_start;
@@ -1350,6 +1428,10 @@ pub const GzipIndex = struct {
 
         while (!sink.done()) {
             if (!in_member) {
+                while (try br.peekAlignedByte()) |b| {
+                    if (b != 0) break;
+                    _ = try br.readAlignedByte();
+                }
                 if ((try br.peekAlignedByte()) == null) break;
                 machine.resetForMember();
                 try DeflateMachine.parseGzipHeader(&br);
@@ -1357,11 +1439,19 @@ pub const GzipIndex = struct {
             }
 
             const bfinal = try machine.decodeBlock(&br, &sink);
+            if (sink.limit_hit) return error.DecompressLimit;
             if (sink.done()) break;
             if (bfinal) {
                 try machine.consumeGzipTrailer(&br);
                 in_member = false;
             }
+        }
+
+        if (sink.limit_hit) return error.DecompressLimit;
+        if (sink.decoded_total >= decompress.ratio_check_min_bytes) {
+            const raw_used = @max(@as(u64, 1), br.next_byte_offset -| cp.comp_offset);
+            const max_allowed = std.math.mul(u64, raw_used, ratio_cap) catch std.math.maxInt(u64);
+            if (sink.decoded_total > max_allowed) return error.DecompressLimit;
         }
 
         if (sink.written != want_total) return error.CorruptStream;
@@ -1374,6 +1464,7 @@ pub const IndexedGzipReader = struct {
     allocator: std.mem.Allocator,
     source: probe.RandomAccess,
     index: *const GzipIndex,
+    max_ratio: ?u64 = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1392,7 +1483,7 @@ pub const IndexedGzipReader = struct {
     }
 
     pub fn readAt(self: *const IndexedGzipReader, uncomp_offset: u64, dest: []u8) anyerror!usize {
-        return self.index.readAt(self.allocator, self.source, uncomp_offset, dest);
+        return self.index.readAtWithRatio(self.allocator, self.source, uncomp_offset, dest, self.max_ratio);
     }
 
     pub fn randomAccess(self: *const IndexedGzipReader) probe.RandomAccess {
@@ -2009,5 +2100,82 @@ test "GzipIndex: Stored + Fixed Huffman + Dynamic Huffman multi-member Gzip, che
         try std.testing.expectEqual(expected.end_offset, actual.end_offset);
         try std.testing.expectEqual(expected.raw_end_offset, actual.raw_end_offset);
         try std.testing.expectEqualStrings(expected.bytes, actual.bytes);
+    }
+}
+
+test "regression: HuffTable 140-subtable tree, parseFooter FrameEntry cap, GzipIndex empty-member cap, NUL padding, and readAt bomb ratio" {
+    const alloc = std.testing.allocator;
+
+    // 1. Kraft-complete 285-symbol tree needing 140 subtables (>128): {1,3,4,5,7} + 280x len 10.
+    {
+        var lens: [286]u8 = @splat(0);
+        lens[0] = 1;
+        lens[1] = 3;
+        lens[2] = 4;
+        lens[3] = 5;
+        lens[4] = 7;
+        for (5..285) |i| lens[i] = 10;
+        var ht: HuffTable = .{};
+        try ht.build(&lens);
+        try std.testing.expectEqual(@as(usize, 140), ht.sub_count);
+    }
+
+    // 2. ZstdSeekTable.parseFooter must cap decoded `num_frames * @sizeOf(FrameEntry) <= max_seek_table_bytes`.
+    {
+        var footer: [9]u8 = undefined;
+        // 2,000,000 frames: 8-byte serialized entries = 16 MiB (<= 64 MiB), but 2M * @sizeOf(FrameEntry) >= 96 MiB (> 64 MiB)!
+        std.mem.writeInt(u32, footer[0..4], 2_000_000, .little);
+        footer[4] = 0x00; // no checksum
+        std.mem.writeInt(u32, footer[5..9], zstd_seek_footer_magic, .little);
+        try std.testing.expectError(error.CorruptSeekTable, ZstdSeekTable.parseFooter(&footer));
+    }
+
+    // 3. 200 concatenated 0-byte empty gzip members + inter-member NUL padding must not allocate 200 * 32 KiB checkpoints.
+    {
+        const empty_gz = try decompress.compressGzipStoredAlloc(alloc, "");
+        defer alloc.free(empty_gz);
+        const tail_gz = try decompress.compressGzipStoredAlloc(alloc, "final_payload_after_empties\n");
+        defer alloc.free(tail_gz);
+
+        var many = std.ArrayList(u8).empty;
+        defer many.deinit(alloc);
+        for (0..200) |_| {
+            try many.appendSlice(alloc, empty_gz);
+            try many.append(alloc, 0x00); // inter-member NUL padding
+        }
+        try many.appendSlice(alloc, tail_gz);
+
+        var idx = try GzipIndex.buildFromSlice(alloc, many.items, 4096);
+        defer idx.deinit(alloc);
+        try std.testing.expect(idx.checkpoints.len <= 2);
+        try std.testing.expectEqual(@as(u64, "final_payload_after_empties\n".len), idx.total_uncompressed_size);
+
+        const slice_const: []const u8 = many.items;
+        const ra = probe.RandomAccess.fromSlice(&slice_const);
+        var out: [64]u8 = undefined;
+        const got = try idx.readAt(alloc, ra, 0, &out);
+        try std.testing.expectEqualStrings("final_payload_after_empties\n", out[0..got]);
+    }
+
+    // 4. GzipIndex.readAtWithRatio / IndexedGzipReader enforces bomb ratio protection.
+    {
+        // Compress 1032 'A' bytes dynamically so gzip CRC32/ISIZE trailer is 100% valid (~30x+ ratio).
+        const bomb_plain: [1032]u8 = @splat('A');
+        var bomb_out = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+        defer bomb_out.deinit();
+        var comp_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        var comp = try std.compress.flate.Compress.init(&bomb_out.writer, &comp_buf, .gzip, .level_4);
+        try comp.writer.writeAll(&bomb_plain);
+        try comp.finish();
+        const bomb_gz = bomb_out.written();
+
+        var idx = try GzipIndex.buildFromSlice(alloc, bomb_gz, 4096);
+        defer idx.deinit(alloc);
+        const slice_const: []const u8 = bomb_gz;
+        const ra = probe.RandomAccess.fromSlice(&slice_const);
+        var r = IndexedGzipReader.init(alloc, ra, &idx);
+        r.max_ratio = 3;
+        var out: [1032]u8 = undefined;
+        try std.testing.expectError(error.DecompressLimit, r.readAt(0, &out));
     }
 }

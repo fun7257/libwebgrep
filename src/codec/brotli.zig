@@ -10,6 +10,8 @@ const dict_mod = @import("../tables/brotli_dict.zig");
 pub const Error = error{
     CorruptStream,
     OutOfMemory,
+    ReadFailed,
+    DecompressLimit,
 };
 
 // ============================================================================
@@ -24,8 +26,10 @@ const BitReader = struct {
     buf: u64 = 0,
     bits: u7 = 0,
     eof_hit: bool = false,
+    read_failed: bool = false,
 
     fn refillBuf(self: *BitReader) Error!void {
+        if (self.read_failed) return error.ReadFailed;
         if (self.eof_hit) return;
         const rem = self.in_end - self.in_pos;
         if (rem > 0 and self.in_pos > 0) {
@@ -33,7 +37,10 @@ const BitReader = struct {
         }
         self.in_pos = 0;
         self.in_end = rem;
-        const n = self.upstream.readSliceShort(self.in_buf[self.in_end..]) catch return error.CorruptStream;
+        const n = self.upstream.readSliceShort(self.in_buf[self.in_end..]) catch {
+            self.read_failed = true;
+            return error.ReadFailed;
+        };
         if (n == 0) {
             self.eof_hit = true;
             return;
@@ -41,13 +48,24 @@ const BitReader = struct {
         self.in_end += n;
     }
 
+    inline fn maskBuf(self: *BitReader) void {
+        self.buf = if (self.bits == 0)
+            0
+        else if (self.bits >= 64)
+            self.buf
+        else
+            self.buf & ((@as(u64, 1) << @intCast(self.bits)) - 1);
+    }
+
     inline fn pullBitsFast(self: *BitReader) void {
-        if (self.in_end - self.in_pos >= 8 and self.bits <= 56) {
+        if (self.in_end - self.in_pos >= 8 and self.bits < 56) {
             const word = std.mem.readInt(u64, self.in_buf[self.in_pos..][0..8], .little);
             self.buf |= word << @intCast(self.bits);
             const adv: usize = @as(usize, 63 - self.bits) >> 3;
             self.in_pos += adv;
             self.bits += @intCast(adv << 3);
+            // self.bits is guaranteed in 56..63; clear any unaccounted high bits above self.bits.
+            self.buf &= (@as(u64, 1) << @intCast(self.bits)) - 1;
             return;
         }
         while (self.bits <= 56 and self.in_pos < self.in_end) {
@@ -61,6 +79,7 @@ const BitReader = struct {
         if (self.bits >= want) return;
         self.pullBitsFast();
         while (self.bits < want) {
+            if (self.read_failed) return error.ReadFailed;
             if (self.in_pos >= self.in_end) {
                 try self.refillBuf();
                 if (self.in_pos >= self.in_end) return error.CorruptStream;
@@ -72,9 +91,10 @@ const BitReader = struct {
     fn fillSoft(self: *BitReader, want: u7) void {
         if (self.bits >= want) return;
         self.pullBitsFast();
-        while (self.bits < want and !self.eof_hit) {
+        while (self.bits < want and !self.eof_hit and !self.read_failed) {
             if (self.in_pos >= self.in_end) {
-                self.refillBuf() catch {
+                self.refillBuf() catch |err| {
+                    if (err == error.ReadFailed) self.read_failed = true;
                     self.eof_hit = true;
                     return;
                 };
@@ -104,12 +124,16 @@ const BitReader = struct {
             const pad = try self.readBits(drop);
             if (pad != 0) return error.CorruptStream;
         }
+        self.maskBuf();
     }
 
     fn readAlignedByte(self: *BitReader) Error!u8 {
         if (self.bits >= 8) {
-            return @intCast(try self.readBits(8));
+            const b: u8 = @intCast(try self.readBits(8));
+            if (self.bits == 0) self.buf = 0 else self.maskBuf();
+            return b;
         }
+        self.buf = 0;
         if (self.in_pos >= self.in_end) {
             try self.refillBuf();
             if (self.in_pos >= self.in_end) return error.CorruptStream;
@@ -127,6 +151,7 @@ const BitReader = struct {
             self.bits -= 8;
             off += 1;
         }
+        self.maskBuf();
         while (off < dest.len) {
             if (self.in_pos >= self.in_end) {
                 try self.refillBuf();
@@ -276,7 +301,7 @@ const code_length_order = [18]u8{ 1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 
 //   1111 -> sym 5 (len 4)
 fn decodeCodeLengthCodeLength(br: *BitReader) Error!u8 {
     br.fillSoft(4);
-    if (br.bits < 2) return error.CorruptStream;
+    if (br.bits < 2) return if (br.read_failed) error.ReadFailed else error.CorruptStream;
     const low2: u2 = @truncate(br.buf);
     switch (low2) {
         0 => {
@@ -292,13 +317,13 @@ fn decodeCodeLengthCodeLength(br: *BitReader) Error!u8 {
             return 3;
         },
         3 => {
-            if (br.bits < 3) return error.CorruptStream;
+            if (br.bits < 3) return if (br.read_failed) error.ReadFailed else error.CorruptStream;
             const low3: u3 = @truncate(br.buf);
             if (low3 == 3) {
                 _ = try br.readBits(3);
                 return 2;
             }
-            if (br.bits < 4) return error.CorruptStream;
+            if (br.bits < 4) return if (br.read_failed) error.ReadFailed else error.CorruptStream;
             const low4: u4 = @truncate(br.buf);
             _ = try br.readBits(4);
             return if (low4 == 7) 1 else 5;
@@ -719,7 +744,11 @@ pub const BrotliDecompressor = struct {
     // Decoded output buffer (retains sliding window history up to max_window)
     out: std.ArrayList(u8) = .empty,
     read_pos: usize = 0,
-    total_produced: usize = 0,
+    total_produced: u64 = 0,
+    /// Optional cap on total decompressed output bytes to prevent large internal meta-block allocations before caller bomb checks.
+    max_output_bytes: ?u64 = null,
+    /// Remaining bytes in an active uncompressed meta-block streamed in bounded 64 KiB chunks.
+    uncomp_rem: usize = 0,
     dist_ring: [4]u32 = .{ 4, 11, 15, 16 },
     dist_ring_idx: usize = 0,
 
@@ -740,8 +769,25 @@ pub const BrotliDecompressor = struct {
         const n = try self.br.readBits(3);
         if (n != 0) return 17 + n;
         const m = try self.br.readBits(3);
+        if (m == 1) return error.CorruptStream; // RFC 7932 Section 9.1 reserves (n=0, m=1)
         if (m != 0) return 8 + m;
         return 17;
+    }
+
+    fn fillUncompressedChunk(self: *BrotliDecompressor) Error!void {
+        const chunk_len = @min(self.uncomp_rem, @as(usize, 64 * 1024));
+        if (self.max_output_bytes) |cap| {
+            if (@as(u64, chunk_len) > cap -| self.total_produced) return error.DecompressLimit;
+        }
+        self.out.ensureUnusedCapacity(self.allocator, chunk_len) catch return error.OutOfMemory;
+        const start_len = self.out.items.len;
+        self.out.items.len = start_len + chunk_len;
+        self.br.readAlignedExact(self.out.items[start_len..]) catch |err| {
+            self.out.items.len = start_len;
+            return err;
+        };
+        self.uncomp_rem -= chunk_len;
+        self.total_produced += chunk_len;
     }
 
     fn decodeNextMetaBlock(self: *BrotliDecompressor) Error!bool {
@@ -791,19 +837,19 @@ pub const BrotliDecompressor = struct {
             }
 
             if (is_uncompressed == 1) {
+                if (self.max_output_bytes) |cap| {
+                    if (@as(u64, mlen) > cap -| self.total_produced) return error.DecompressLimit;
+                }
                 try self.br.alignByteZeroCheck();
-                self.out.ensureUnusedCapacity(self.allocator, mlen) catch return error.OutOfMemory;
-                const start_len = self.out.items.len;
-                self.out.items.len = start_len + mlen;
-                self.br.readAlignedExact(self.out.items[start_len..]) catch |err| {
-                    self.out.items.len = start_len;
-                    return err;
-                };
-                self.total_produced += mlen;
+                self.uncomp_rem = mlen;
+                try self.fillUncompressedChunk();
                 return true;
             }
 
             // Compressed meta-block
+            if (self.max_output_bytes) |cap| {
+                if (@as(u64, mlen) > cap -| self.total_produced) return error.DecompressLimit;
+            }
             try self.decodeCompressedMetaBlock(mlen);
             if (is_last == 1) {
                 try self.br.alignByteZeroCheck();
@@ -867,7 +913,7 @@ pub const BrotliDecompressor = struct {
         }
 
         const start_produced = self.total_produced;
-        const target_produced = start_produced + mlen;
+        const target_produced = start_produced + @as(u64, mlen);
 
         while (self.total_produced < target_produced) {
             try iac_blk.maybeSwitch(&self.br);
@@ -883,21 +929,30 @@ pub const BrotliDecompressor = struct {
             const insert_len: usize = insert_base[insert_code] + try self.br.readBits(insert_extra[insert_code]);
             const copy_len: usize = copy_base[copy_code] + try self.br.readBits(copy_extra[copy_code]);
 
-            // Emit literals
-            if (insert_len > 0) {
-                self.out.ensureUnusedCapacity(self.allocator, insert_len) catch return error.OutOfMemory;
-                for (0..insert_len) |_| {
-                    try lit_blk.maybeSwitch(&self.br);
-                    lit_blk.rem_len -= 1;
+            // Bound literal emission strictly by remaining meta-block length before any allocation or zero-bit loop.
+            const rem_before_lit: u64 = target_produced - self.total_produced;
+            if (@as(u64, insert_len) > rem_before_lit) return error.CorruptStream;
 
-                    const cur_len = self.out.items.len;
-                    const p1: u8 = if (cur_len >= 1) self.out.items[cur_len - 1] else 0;
-                    const p2: u8 = if (cur_len >= 2) self.out.items[cur_len - 2] else 0;
-                    const ctx_id = literalContext(ctx_modes[lit_blk.cur_type], p1, p2);
-                    const tree_id = lit_cmap.map[lit_blk.cur_type * 64 + ctx_id];
-                    const lit_sym = try lit_trees[tree_id].decode(&self.br);
-                    self.out.appendAssumeCapacity(@intCast(lit_sym));
-                    self.total_produced += 1;
+            // Emit literals in bounded capacity steps so truncated streams never pre-allocate 16 MiB.
+            if (insert_len > 0) {
+                var lit_done: usize = 0;
+                while (lit_done < insert_len) {
+                    const batch = @min(insert_len - lit_done, @as(usize, 64 * 1024));
+                    self.out.ensureUnusedCapacity(self.allocator, batch) catch return error.OutOfMemory;
+                    for (0..batch) |_| {
+                        try lit_blk.maybeSwitch(&self.br);
+                        lit_blk.rem_len -= 1;
+
+                        const cur_len = self.out.items.len;
+                        const p1: u8 = if (cur_len >= 1) self.out.items[cur_len - 1] else 0;
+                        const p2: u8 = if (cur_len >= 2) self.out.items[cur_len - 2] else 0;
+                        const ctx_id = literalContext(ctx_modes[lit_blk.cur_type], p1, p2);
+                        const tree_id = lit_cmap.map[lit_blk.cur_type * 64 + ctx_id];
+                        const lit_sym = try lit_trees[tree_id].decode(&self.br);
+                        self.out.appendAssumeCapacity(@intCast(lit_sym));
+                        self.total_produced += 1;
+                    }
+                    lit_done += batch;
                 }
             }
 
@@ -949,16 +1004,18 @@ pub const BrotliDecompressor = struct {
                     dist = ((offset + extra) << @intCast(npostfix)) + lcode + ndirect + 1;
                 }
 
-                const max_dist = @min(self.total_produced, self.max_window);
-                if (dist <= max_dist and dcode != 0) {
+                const max_dist: u64 = @min(self.total_produced, @as(u64, self.max_window));
+                if (@as(u64, dist) <= max_dist and dcode != 0) {
                     self.dist_ring[self.dist_ring_idx & 3] = dist;
                     self.dist_ring_idx += 1;
                 }
             }
 
-            const max_dist = @min(self.total_produced, self.max_window);
-            if (dist <= max_dist) {
+            const rem_for_copy: u64 = target_produced - self.total_produced;
+            const max_dist: u64 = @min(self.total_produced, @as(u64, self.max_window));
+            if (@as(u64, dist) <= max_dist) {
                 if (dist == 0 or dist > self.out.items.len) return error.CorruptStream;
+                if (@as(u64, copy_len) > rem_for_copy) return error.CorruptStream;
                 self.out.ensureUnusedCapacity(self.allocator, copy_len) catch return error.OutOfMemory;
                 const op = self.out.items.len;
                 self.out.items.len = op + copy_len;
@@ -983,15 +1040,17 @@ pub const BrotliDecompressor = struct {
                 if (copy_len < 4 or copy_len > 24) return error.CorruptStream;
                 const nbits = dict_mod.size_bits_by_length[copy_len];
                 if (nbits == 0) return error.CorruptStream;
-                const word_id_raw: usize = @intCast(dist - max_dist - 1);
+                const word_id_raw: u64 = @as(u64, dist) - max_dist - 1;
+                const word_id: usize = std.math.cast(usize, word_id_raw) orelse return error.CorruptStream;
                 const word_mask: usize = (@as(usize, 1) << @intCast(nbits)) - 1;
-                const word_idx = word_id_raw & word_mask;
-                const transform_id = word_id_raw >> @intCast(nbits);
+                const word_idx = word_id & word_mask;
+                const transform_id = word_id >> @intCast(nbits);
                 const dict_off = dict_mod.offsets_by_length[copy_len] + word_idx * copy_len;
                 const word = dict_mod.data[dict_off .. dict_off + copy_len];
 
                 var tr_buf: [64]u8 = undefined;
                 const tr_len = try applyDictTransform(word, transform_id, &tr_buf);
+                if (@as(u64, tr_len) > rem_for_copy) return error.CorruptStream;
                 self.out.appendSlice(self.allocator, tr_buf[0..tr_len]) catch return error.OutOfMemory;
                 self.total_produced += tr_len;
             }
@@ -1012,6 +1071,11 @@ pub const BrotliDecompressor = struct {
     pub fn read(self: *BrotliDecompressor, dest: []u8) Error!usize {
         if (dest.len == 0) return 0;
         while (self.read_pos >= self.out.items.len) {
+            if (self.uncomp_rem > 0) {
+                self.compactHistory();
+                try self.fillUncompressedChunk();
+                continue;
+            }
             if (self.eof) return 0;
             self.compactHistory();
             if (!(try self.decodeNextMetaBlock())) return 0;
@@ -1067,5 +1131,186 @@ test "brotli: decodes reference brotli CLI q1, q6, and q11 streams with static d
             total += n;
         }
         try std.testing.expectEqualStrings(expected, out[0..total]);
+    }
+}
+
+test "brotli: stale bitbuffer across uncompressed/metadata meta-blocks, WBITS=9, bomb bounds, and ReadFailed" {
+    const alloc = std.testing.allocator;
+
+    // Tiny LSB bit writer for crafting exact RFC 7932 bitstreams
+    const Bw = struct {
+        list: *std.ArrayList(u8),
+        a: std.mem.Allocator,
+        buf: u64 = 0,
+        bits: u7 = 0,
+
+        fn put(self: *@This(), val: u64, n: u6) !void {
+            if (n == 0) return;
+            const mask: u64 = (@as(u64, 1) << n) - 1;
+            self.buf |= (val & mask) << @intCast(self.bits);
+            self.bits += n;
+            while (self.bits >= 8) {
+                try self.list.append(self.a, @truncate(self.buf));
+                self.buf >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn alignZero(self: *@This()) !void {
+            if (self.bits > 0) {
+                try self.list.append(self.a, @truncate(self.buf));
+                self.buf = 0;
+                self.bits = 0;
+            }
+        }
+        fn writeRaw(self: *@This(), bytes: []const u8) !void {
+            try self.alignZero();
+            try self.list.appendSlice(self.a, bytes);
+        }
+    };
+
+    // 1. Reject reserved WBITS=9 (first bit=1, n=000 (3 bits), m=001 (3 bits) -> low 7 bits = 0b001_000_1 = 0x11).
+    {
+        const wbits9 = [_]u8{ 0x11, 0x03 };
+        var r = std.Io.Reader.fixed(&wbits9);
+        var dec = BrotliDecompressor.init(alloc, &r);
+        defer dec.deinit();
+        var dst: [16]u8 = undefined;
+        try std.testing.expectError(error.CorruptStream, dec.read(&dst));
+    }
+
+    // 2. Multi-meta-block stream: uncompressed meta-block followed by metadata meta-block followed by
+    //    uncompressed meta-block followed by final empty meta-block (with >16 bytes so pullBitsFast runs).
+    {
+        var br_bytes = std.ArrayList(u8).empty;
+        defer br_bytes.deinit(alloc);
+        var bw = Bw{ .list = &br_bytes, .a = alloc };
+
+        try bw.put(0, 1); // WBITS = 16
+        // Meta-block 1: uncompressed, mlen = 12 ("HELLO_BROTLI")
+        try bw.put(0, 1); // is_last = 0
+        try bw.put(0, 2); // mnibbles = 4 (16 bits)
+        try bw.put(12 - 1, 16); // mlen - 1
+        try bw.put(1, 1); // is_uncompressed = 1
+        try bw.writeRaw("HELLO_BROTLI");
+
+        // Meta-block 2: metadata block with 5 non-zero bytes (0xFF)
+        try bw.put(0, 1); // is_last = 0
+        try bw.put(3, 2); // mnibbles_code = 3 (metadata)
+        try bw.put(0, 1); // reserved = 0
+        try bw.put(1, 2); // mskipbytes = 1 (8 bits)
+        try bw.put(5 - 1, 8); // mskiplen = 5
+        try bw.writeRaw(&.{ 0xFF, 0xFE, 0xFD, 0xFC, 0xFB });
+
+        // Meta-block 3: uncompressed, mlen = 10 ("_WORLD_123")
+        try bw.put(0, 1); // is_last = 0
+        try bw.put(0, 2); // mnibbles = 4
+        try bw.put(10 - 1, 16);
+        try bw.put(1, 1); // is_uncompressed = 1
+        try bw.writeRaw("_WORLD_123");
+
+        // Meta-block 4: is_last = 1, is_last_empty = 1
+        try bw.put(1, 1);
+        try bw.put(1, 1);
+        try bw.alignZero();
+
+        var r = std.Io.Reader.fixed(br_bytes.items);
+        var dec = BrotliDecompressor.init(alloc, &r);
+        defer dec.deinit();
+        var out: [64]u8 = undefined;
+        var got: usize = 0;
+        while (true) {
+            const n = try dec.read(out[got..]);
+            if (n == 0) break;
+            got += n;
+        }
+        try std.testing.expectEqualStrings("HELLO_BROTLI_WORLD_123", out[0..got]);
+    }
+
+    // 3. Truncated uncompressed meta-block claiming mlen = 16 MiB must fail promptly with CorruptStream
+    //    without pre-allocating 16 MiB.
+    {
+        var trunc = std.ArrayList(u8).empty;
+        defer trunc.deinit(alloc);
+        var bw = Bw{ .list = &trunc, .a = alloc };
+        try bw.put(0, 1); // WBITS = 16
+        try bw.put(0, 1); // is_last = 0
+        try bw.put(2, 2); // mnibbles = 6 (24 bits)
+        try bw.put(0xFF_FFFF, 24); // mlen = 16 MiB
+        try bw.put(1, 1); // is_uncompressed = 1
+        try bw.writeRaw("ABC"); // truncated at 3 bytes
+
+        var r = std.Io.Reader.fixed(trunc.items);
+        var dec = BrotliDecompressor.init(alloc, &r);
+        defer dec.deinit();
+        var dst: [64]u8 = undefined;
+        try std.testing.expectError(error.CorruptStream, dec.read(&dst));
+    }
+
+    // 4. Intra-meta-block zero-bit insert_len > mlen rejected immediately without 16.8M loop.
+    {
+        var bomb = std.ArrayList(u8).empty;
+        defer bomb.deinit(alloc);
+        var bw = Bw{ .list = &bomb, .a = alloc };
+        try bw.put(0, 1); // WBITS = 16
+        try bw.put(1, 1); // is_last = 1
+        try bw.put(0, 1); // is_last_empty = 0
+        try bw.put(0, 2); // mnibbles = 4
+        try bw.put(0, 16); // mlen = 1
+        // lit/iac/dist num_types = 1 (each 0 bit)
+        try bw.put(0, 1);
+        try bw.put(0, 1);
+        try bw.put(0, 1);
+        try bw.put(0, 2); // npostfix = 0
+        try bw.put(0, 4); // ndirect = 0
+        try bw.put(0, 2); // ctx_mode[0] = 0
+        try bw.put(0, 1); // lit_cmap num_trees = 1
+        try bw.put(0, 1); // dist_cmap num_trees = 1
+        // lit_tree: simple 1-symbol ('A' = 65, 8 bits)
+        try bw.put(1, 2); // hskip = 1 (simple)
+        try bw.put(0, 2); // nsym = 1
+        try bw.put('A', 8);
+        // iac_tree: simple 1-symbol (iac_sym = 703 -> range_idx=10 -> insert_code=23 -> base=22594, 24 extra bits)
+        try bw.put(1, 2); // hskip = 1
+        try bw.put(0, 2); // nsym = 1
+        try bw.put(703, 10);
+        // dist_tree: simple 1-symbol (sym = 0, 6 bits for dist_alpha = 64)
+        try bw.put(1, 2);
+        try bw.put(0, 2);
+        try bw.put(0, 6);
+        // 24 extra bits for insert_len = 0xFFFFFF (~16.8M) + 24 extra bits for copy_len = 0
+        try bw.put(0xFFFFFF, 24);
+        try bw.put(0, 24);
+        try bw.alignZero();
+
+        var r = std.Io.Reader.fixed(bomb.items);
+        var dec = BrotliDecompressor.init(alloc, &r);
+        defer dec.deinit();
+        var dst: [64]u8 = undefined;
+        try std.testing.expectError(error.CorruptStream, dec.read(&dst));
+    }
+
+    // 5. Upstream ReadFailed is preserved instead of collapsed to CorruptStream.
+    {
+        const FailingReader = struct {
+            reader: std.Io.Reader,
+            buf: [16]u8 = undefined,
+
+            fn streamFn(_: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+                return error.ReadFailed;
+            }
+        };
+        var fr = FailingReader{
+            .reader = .{
+                .vtable = &.{ .stream = FailingReader.streamFn },
+                .buffer = &.{},
+                .seek = 0,
+                .end = 0,
+            },
+        };
+        fr.reader.buffer = &fr.buf;
+        var dec = BrotliDecompressor.init(alloc, &fr.reader);
+        defer dec.deinit();
+        var dst: [16]u8 = undefined;
+        try std.testing.expectError(error.ReadFailed, dec.read(&dst));
     }
 }

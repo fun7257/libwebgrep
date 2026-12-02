@@ -59,12 +59,82 @@ pub const default_max_compression_ratio: u64 = 100;
 pub const max_compression_ratio_hard_cap: u64 = 1000;
 /// Minimum decompressed bytes before enforcing the compression ratio check, avoiding false positives on tiny inputs due to header overhead.
 pub const ratio_check_min_bytes: u64 = 64;
+/// RFC 8878 maximum standard Zstd window size (128 MiB) supported for `--ultra` / `--long` streams.
+pub const max_zstd_window_len: u64 = 128 * 1024 * 1024;
 
 pub const Error = error{
     OutOfMemory,
     DecompressLimit,
     CorruptStream,
 };
+
+/// Inspects Zstd frame header(s) in `bytes` to determine the required `window_len`
+/// for `std.compress.zstd.Decompress`.
+/// - Keeps `<= 8 MiB` fast sizing for normal frames (and small exact sizing for single-segment frames).
+/// - Allows up to `@min(max_zstd_window_len, effective_cap)` when frames declare `> 8 MiB` windows (`--ultra`/`--long`).
+/// - Refuses to oversize allocations when a malformed header declares a window exceeding the allowed cap.
+pub fn inspectZstdWindowLen(bytes: []const u8, max_window_cap: ?u64) u32 {
+    const default_win: u64 = std.compress.zstd.default_window_len;
+    const hard_cap: u64 = if (max_window_cap) |cap|
+        @max(default_win, @min(max_zstd_window_len, cap))
+    else
+        max_zstd_window_len;
+
+    const ZstdFrame = std.compress.zstd.Decompress.Frame;
+    var reader = std.Io.Reader.fixed(bytes);
+    var max_win: u64 = 0;
+    var saw_frame = false;
+
+    while (reader.seek < reader.end) {
+        const magic = reader.takeInt(u32, .little) catch break;
+        if (magic >= 0x184D2A50 and magic <= 0x184D2A5F) {
+            const skip_len = reader.takeInt(u32, .little) catch break;
+            reader.discardAll(skip_len) catch break;
+            continue;
+        }
+        if (magic != @backingInt(ZstdFrame.Zstandard.magic)) break;
+
+        const header = ZstdFrame.Zstandard.Header.decode(&reader) catch break;
+        const win_sz = header.windowSize() orelse break;
+        if (win_sz > hard_cap) {
+            // Frame exceeds our allowed window cap; Decompress will reject with WindowOversize
+            // without us allocating up to hard_cap unnecessarily.
+            if (!saw_frame) return 1024;
+            break;
+        }
+        saw_frame = true;
+        if (win_sz > max_win) max_win = win_sz;
+
+        var ok = true;
+        while (true) {
+            const bh = reader.takeStruct(ZstdFrame.Zstandard.Block.Header, .little) catch {
+                ok = false;
+                break;
+            };
+            const payload_bytes: usize = switch (bh.type) {
+                .raw, .compressed => bh.size,
+                .rle => 1,
+                .reserved => {
+                    ok = false;
+                    break;
+                },
+            };
+            reader.discardAll(payload_bytes) catch {
+                ok = false;
+                break;
+            };
+            if (bh.last) break;
+        }
+        if (!ok) break;
+        if (header.descriptor.content_checksum_flag) {
+            reader.discardAll(4) catch break;
+        }
+    }
+
+    if (!saw_frame) return @intCast(default_win);
+    const clamped = std.math.clamp(max_win, @as(u64, 1024), hard_cap);
+    return @intCast(clamped);
+}
 
 /// Sniff compression magic bytes at the beginning of a stream.
 pub fn sniff(bytes: []const u8, eof: bool) Detected {
@@ -158,9 +228,12 @@ pub fn decompressSlice(
             try offset_map.record(allocator, final_out, final_raw);
         },
         .zstd => {
-            const win_buf = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+            const zstd_cap: ?u64 = if (max_decompressed_bytes) |cap| cap -| total_decompressed else null;
+            const win_len = inspectZstdWindowLen(compressed, zstd_cap);
+            const win_buf_len = std.math.add(usize, @as(usize, win_len), std.compress.zstd.block_size_max) catch return error.OutOfMemory;
+            const win_buf = try allocator.alloc(u8, win_buf_len);
             defer allocator.free(win_buf);
-            var dec = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{});
+            var dec = std.compress.zstd.Decompress.init(&in_reader, win_buf, .{ .window_len = win_len });
             try pumpDecompress(
                 allocator,
                 &dec.reader,
@@ -263,6 +336,14 @@ pub fn decompressSlice(
         .brotli => {
             var dec = brotli.BrotliDecompressor.init(allocator, &in_reader);
             defer dec.deinit();
+            const raw_base: u64 = @max(@as(u64, 1), @as(u64, compressed.len));
+            const ratio_byte_cap = std.math.mul(u64, raw_base, ratio_cap) catch std.math.maxInt(u64);
+            const eff_ratio_cap = @max(ratio_byte_cap, ratio_check_min_bytes - 1);
+            const rem_total_cap: u64 = if (max_decompressed_bytes) |cap|
+                cap -| total_decompressed
+            else
+                std.math.maxInt(u64);
+            dec.max_output_bytes = @min(rem_total_cap, eff_ratio_cap);
             try pumpCustomDecompress(
                 brotli.BrotliDecompressor,
                 allocator,
@@ -353,7 +434,7 @@ pub const FastGzipStream = struct {
 
     const LitLenTable = struct {
         primary: [1 << lit_root_bits]u32 = undefined,
-        sub: [1024]u32 = undefined,
+        sub: [1536]u32 = undefined,
     };
 
     const DistTable = struct {
@@ -725,10 +806,20 @@ pub const FastGzipStream = struct {
         return val;
     }
 
+    inline fn maskBitbuf(self: *FastGzipStream) void {
+        self.bitbuf = if (self.bitcnt == 0)
+            0
+        else if (self.bitcnt >= 64)
+            self.bitbuf
+        else
+            self.bitbuf & ((@as(u64, 1) << @intCast(self.bitcnt)) - 1);
+    }
+
     inline fn alignToByte(self: *FastGzipStream) void {
         const drop: u6 = @intCast(self.bitcnt & 7);
         self.bitbuf >>= drop;
         self.bitcnt -= drop;
+        self.maskBitbuf();
     }
 
     fn readAlignedByte(self: *FastGzipStream, readFn: *const fn (*anyopaque, []u8) anyerror!usize, read_ctx: *anyopaque, raw_read_out: *u64) ReadStreamError!?u8 {
@@ -736,8 +827,10 @@ pub const FastGzipStream = struct {
             const b: u8 = @truncate(self.bitbuf);
             self.bitbuf >>= 8;
             self.bitcnt -= 8;
+            if (self.bitcnt == 0) self.bitbuf = 0 else self.maskBitbuf();
             return b;
         }
+        self.bitbuf = 0;
         if (self.in_pos >= self.in_end) {
             if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return null;
         }
@@ -754,6 +847,7 @@ pub const FastGzipStream = struct {
             self.bitcnt -= 8;
             off += 1;
         }
+        self.maskBitbuf();
         while (off < dest.len) {
             if (self.in_pos >= self.in_end) {
                 if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return false;
@@ -813,9 +907,11 @@ pub const FastGzipStream = struct {
                     if (want_hcrc) hcrc = crc32_hw.crc32(hcrc, &.{b});
                     self.bitbuf >>= 8;
                     self.bitcnt -= 8;
+                    if (self.bitcnt == 0) self.bitbuf = 0;
                     xlen -= 1;
                     continue;
                 }
+                self.bitbuf = 0;
                 if (self.in_pos >= self.in_end) {
                     if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
                 }
@@ -856,7 +952,7 @@ pub const FastGzipStream = struct {
         const hlit: usize = @as(usize, try self.takeBitsSafe(5, readFn, read_ctx, raw_read_out)) + 257;
         const hdist: usize = @as(usize, try self.takeBitsSafe(5, readFn, read_ctx, raw_read_out)) + 1;
         const hclen: usize = @as(usize, try self.takeBitsSafe(4, readFn, read_ctx, raw_read_out)) + 4;
-        if (hlit > 286 or hdist > 30) return error.CorruptStream;
+        if (hlit > 286 or hdist > 32) return error.CorruptStream;
 
         var cl_lens: [19]u4 = @splat(0);
         for (0..hclen) |k| {
@@ -866,7 +962,7 @@ pub const FastGzipStream = struct {
         try buildCodeLenTable(&cl_tbl, &cl_lens);
 
         const total_lens = hlit + hdist;
-        var all_lens: [286 + 30]u4 = @splat(0);
+        var all_lens: [286 + 32]u4 = @splat(0);
         var idx: usize = 0;
         while (idx < total_lens) {
             if (self.bitcnt < 7) try self.fillBitsSafe(7, readFn, read_ctx, raw_read_out);
@@ -1041,6 +1137,7 @@ pub const FastGzipStream = struct {
         self.out_pos = out_pos;
         self.bitbuf = bitbuf;
         self.bitcnt = bitcnt;
+        self.maskBitbuf();
         self.history_avail = @min(hist_avail, history_len);
         return hit_eob;
     }
@@ -1191,6 +1288,7 @@ pub const FastGzipStream = struct {
                             const b: u8 = @truncate(self.bitbuf);
                             self.bitbuf >>= 8;
                             self.bitcnt -= 8;
+                            if (self.bitcnt == 0) self.bitbuf = 0 else self.maskBitbuf();
                             self.out_buf[self.out_pos] = b;
                             self.out_pos += 1;
                             self.history_avail = @min(self.history_avail + 1, history_len);
@@ -1200,6 +1298,7 @@ pub const FastGzipStream = struct {
                             }
                             continue;
                         }
+                        self.bitbuf = 0;
                         if (self.in_pos >= self.in_end) {
                             if (!try self.ensureBytes(1, readFn, read_ctx, raw_read_out)) return error.CorruptStream;
                         }
@@ -1265,16 +1364,13 @@ pub const FastGzipStream = struct {
                             }
                         }
                         if (first_non_nul) |b0| {
-                            if (b0 == 0x1F) {
-                                const b1 = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse {
-                                    self.stage = .done;
-                                    break;
-                                };
-                                if (b1 == 0x8B) {
-                                    try self.parseGzipHeader(true, readFn, read_ctx, raw_read_out);
-                                    continue;
-                                }
-                            }
+                            if (b0 != 0x1F) return error.CorruptStream;
+                            const b1 = (try self.readAlignedByte(readFn, read_ctx, raw_read_out)) orelse {
+                                return error.CorruptStream;
+                            };
+                            if (b1 != 0x8B) return error.CorruptStream;
+                            try self.parseGzipHeader(true, readFn, read_ctx, raw_read_out);
+                            continue;
                         }
                         self.stage = .done;
                         break;
@@ -1313,6 +1409,7 @@ pub const MultiMemberGzipReader = struct {
     window: *[std.compress.flate.max_window_len]u8,
     dec: std.compress.flate.Decompress,
     done: bool = false,
+    err: ?Error = null,
     reader: std.Io.Reader,
 
     pub fn init(input: *std.Io.Reader, window: *[std.compress.flate.max_window_len]u8, buf: []u8) MultiMemberGzipReader {
@@ -1321,6 +1418,7 @@ pub const MultiMemberGzipReader = struct {
             .window = window,
             .dec = std.compress.flate.Decompress.init(input, .gzip, window),
             .done = false,
+            .err = null,
             .reader = .{
                 .vtable = &.{ .stream = streamImpl },
                 .buffer = buf,
@@ -1338,18 +1436,34 @@ pub const MultiMemberGzipReader = struct {
                 return n;
             } else |err| switch (err) {
                 error.EndOfStream => {
-                    while (self.input.seek < self.input.end and self.input.buffer[self.input.seek] == 0) {
-                        self.input.seek += 1;
+                    // Refill across buffered reader boundaries while skipping optional inter-member NUL padding.
+                    while (true) {
+                        const b = self.input.peekByte() catch |pe| switch (pe) {
+                            error.EndOfStream => {
+                                self.done = true;
+                                return error.EndOfStream;
+                            },
+                            error.ReadFailed => return error.ReadFailed,
+                        };
+                        if (b == 0) {
+                            self.input.toss(1);
+                            continue;
+                        }
+                        break;
                     }
-                    if (self.input.seek + 2 <= self.input.end and
-                        self.input.buffer[self.input.seek] == 0x1F and
-                        self.input.buffer[self.input.seek + 1] == 0x8B)
-                    {
+                    const magic = self.input.peek(2) catch |pe| switch (pe) {
+                        error.EndOfStream => {
+                            self.err = error.CorruptStream;
+                            return error.ReadFailed;
+                        },
+                        error.ReadFailed => return error.ReadFailed,
+                    };
+                    if (magic[0] == 0x1F and magic[1] == 0x8B) {
                         self.dec = std.compress.flate.Decompress.init(self.input, .gzip, self.window);
                         continue;
                     }
-                    self.done = true;
-                    return error.EndOfStream;
+                    self.err = error.CorruptStream;
+                    return error.ReadFailed;
                 },
                 else => return err,
             }
@@ -1396,6 +1510,7 @@ fn pumpDecompressAcc(
     offset_map: *OffsetMap,
 ) Error!void {
     var chunk: [16384]u8 = undefined;
+    var block_raw_start: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
     while (true) {
         const raw_before: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
         const n = dec_reader.readSliceShort(&chunk) catch {
@@ -1405,7 +1520,15 @@ fn pumpDecompressAcc(
         if (n == 0) break;
 
         const out_before: u64 = @intCast(out_list.items.len);
-        try offset_map.record(allocator, out_before, raw_before);
+        const raw_after: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
+        if (raw_after > raw_before) {
+            if (out_before > 0 and raw_before > block_raw_start) {
+                // Close the preceding compressed block at its starting raw offset before advancing to the next block.
+                try offset_map.record(allocator, out_before, block_raw_start);
+            }
+            block_raw_start = raw_before;
+        }
+        try offset_map.record(allocator, out_before, block_raw_start);
 
         local_decompressed.* = std.math.add(u64, local_decompressed.*, n) catch return error.DecompressLimit;
         total_decompressed.* = std.math.add(u64, total_decompressed.*, n) catch return error.DecompressLimit;
@@ -1429,6 +1552,9 @@ fn pumpDecompressAcc(
     }
     const final_out: u64 = @intCast(out_list.items.len);
     const final_raw: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
+    if (final_out > 0 and final_raw > block_raw_start) {
+        try offset_map.record(allocator, final_out, block_raw_start);
+    }
     try offset_map.record(allocator, final_out, final_raw);
 }
 
@@ -1446,19 +1572,26 @@ fn pumpCustomDecompress(
 ) Error!void {
     var chunk: [16384]u8 = undefined;
     var local_decompressed: u64 = 0;
+    var block_raw_start: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
     while (true) {
         const raw_before: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
-        const n = dec.read(&chunk) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                @branchHint(.cold);
-                return error.CorruptStream;
-            },
+        const n = dec.read(&chunk) catch |err| {
+            @branchHint(.cold);
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (@as(anyerror, err) == error.DecompressLimit) return error.DecompressLimit;
+            return error.CorruptStream;
         };
         if (n == 0) break;
 
         const out_before: u64 = @intCast(out_list.items.len);
-        try offset_map.record(allocator, out_before, raw_before);
+        const raw_after: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
+        if (raw_after > raw_before) {
+            if (out_before > 0 and raw_before > block_raw_start) {
+                try offset_map.record(allocator, out_before, block_raw_start);
+            }
+            block_raw_start = raw_before;
+        }
+        try offset_map.record(allocator, out_before, block_raw_start);
 
         local_decompressed = std.math.add(u64, local_decompressed, n) catch return error.DecompressLimit;
         total_decompressed.* = std.math.add(u64, total_decompressed.*, n) catch return error.DecompressLimit;
@@ -1482,6 +1615,9 @@ fn pumpCustomDecompress(
     }
     const final_out: u64 = @intCast(out_list.items.len);
     const final_raw: u64 = @intCast(@min(raw_reader.seek, total_raw_len));
+    if (final_out > 0 and final_raw > block_raw_start) {
+        try offset_map.record(allocator, final_out, block_raw_start);
+    }
     try offset_map.record(allocator, final_out, final_raw);
 }
 
@@ -1860,6 +1996,237 @@ test "decompressSlice: xz OutOfMemory is preserved instead of CorruptStream" {
     };
 
     try std.testing.checkAllAllocationFailures(base_alloc, Runner.run, .{xz_buf.items});
+}
+
+test "regression: FastGzipStream stale bitbuffer, hdist=32, 1440-entry subtable, and corrupt trailing bytes" {
+    const alloc = std.testing.allocator;
+
+    // 1. Multi-member Huffman-compressed gzip (>24B so decodeHuffmanFast runs) + inter-member NUL padding
+    //    must not corrupt the second member via stale high bits in bitbuf.
+    {
+        const s1 = "first_member_huffman_payload_0123456789_repeated_alpha_beta_gamma_delta\n";
+        const s2 = "second_member_huffman_payload_abcdefghi_repeated_omega_sigma_theta_zeta\n";
+        const m1 = s1 ++ s1 ++ s1 ++ s1 ++ s1 ++ s1 ++ s1 ++ s1;
+        const m2 = s2 ++ s2 ++ s2 ++ s2 ++ s2 ++ s2 ++ s2 ++ s2;
+
+        var c1 = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+        defer c1.deinit();
+        var b1: [std.compress.flate.max_window_len]u8 = undefined;
+        var comp1 = try std.compress.flate.Compress.init(&c1.writer, &b1, .gzip, .level_4);
+        try comp1.writer.writeAll(m1);
+        try comp1.finish();
+
+        var c2 = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+        defer c2.deinit();
+        var b2: [std.compress.flate.max_window_len]u8 = undefined;
+        var comp2 = try std.compress.flate.Compress.init(&c2.writer, &b2, .gzip, .level_4);
+        try comp2.writer.writeAll(m2);
+        try comp2.finish();
+
+        var concat = std.ArrayList(u8).empty;
+        defer concat.deinit(alloc);
+        try concat.appendSlice(alloc, c1.written());
+        try concat.appendSlice(alloc, &.{ 0x00, 0x00, 0x00 }); // optional inter-member NUL padding
+        try concat.appendSlice(alloc, c2.written());
+
+        var dec_bytes: u64 = 0;
+        var om = OffsetMap{};
+        defer om.deinit(alloc);
+        const got = (try decompressSlice(alloc, concat.items, .gzip, 0, null, 1000, &dec_bytes, &om)).?;
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(m1 ++ m2, got);
+
+        // Trailing truncated 0x1F or corrupt non-NUL trailing bytes must return error.CorruptStream.
+        try concat.append(alloc, 0x1F);
+        try std.testing.expectError(
+            error.CorruptStream,
+            decompressSlice(alloc, concat.items, .gzip, 0, null, 1000, &dec_bytes, &om),
+        );
+        try concat.append(alloc, 0x00);
+        try std.testing.expectError(
+            error.CorruptStream,
+            decompressSlice(alloc, concat.items, .gzip, 0, null, 1000, &dec_bytes, &om),
+        );
+    }
+
+    // 2. Kraft-complete 286-symbol Dynamic Huffman LitLen table needing 1440 subtable entries (> 1024)
+    //    and 32-symbol distance table (hdist == 32).
+    {
+        var lit_lens: [286]u4 = @splat(0);
+        // 7 root symbols: lengths {1, 2, 3, 4, 6, 9, 10} -> Kraft = 979/1024
+        lit_lens[0] = 1;
+        lit_lens[1] = 2;
+        lit_lens[2] = 3;
+        lit_lens[3] = 4;
+        lit_lens[4] = 6;
+        lit_lens[5] = 9;
+        lit_lens[6] = 10;
+        // 45 groups of 6 symbols with lengths {11, 12, 13, 14, 15, 15} -> 45 * 32 = 1440 sub entries, Kraft = 45/1024
+        var s: usize = 7;
+        for (0..45) |_| {
+            lit_lens[s + 0] = 11;
+            lit_lens[s + 1] = 12;
+            lit_lens[s + 2] = 13;
+            lit_lens[s + 3] = 14;
+            lit_lens[s + 4] = 15;
+            lit_lens[s + 5] = 15;
+            s += 6;
+        }
+        var lit_tbl: FastGzipStream.LitLenTable = .{};
+        try FastGzipStream.buildLitLenTable(&lit_tbl, &lit_lens);
+
+        var dist_lens: [32]u4 = @splat(5);
+        var dist_tbl: FastGzipStream.DistTable = .{};
+        try FastGzipStream.buildDistTable(&dist_tbl, &dist_lens);
+    }
+}
+
+test "regression: MultiMemberGzipReader handles chunked refill boundaries and rejects corrupt trailing bytes" {
+    const alloc = std.testing.allocator;
+    const p1 = "chunked_member_one\n";
+    const p2 = "chunked_member_two\n";
+    const gz1 = try compressGzipStoredAlloc(alloc, p1);
+    defer alloc.free(gz1);
+    const gz2 = try compressGzipStoredAlloc(alloc, p2);
+    defer alloc.free(gz2);
+
+    var concat = std.ArrayList(u8).empty;
+    defer concat.deinit(alloc);
+    try concat.appendSlice(alloc, gz1);
+    try concat.appendSlice(alloc, &.{ 0x00, 0x00 });
+    try concat.appendSlice(alloc, gz2);
+
+    const ChunkedReader = struct {
+        reader: std.Io.Reader,
+        data: []const u8,
+        pos: usize = 0,
+        step: usize,
+        buf: [16]u8 = undefined,
+
+        fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.pos >= self.data.len) return error.EndOfStream;
+            const take = limit.minInt(@min(self.step, self.data.len - self.pos));
+            if (take == 0) return 0;
+            const n = try w.write(self.data[self.pos .. self.pos + take]);
+            self.pos += n;
+            return n;
+        }
+    };
+
+    // Feed 7 bytes at a time so Member 1 ends across a refill boundary with 0 or 1 bytes buffered.
+    var cr = ChunkedReader{
+        .reader = .{
+            .vtable = &.{ .stream = ChunkedReader.streamFn },
+            .buffer = &.{},
+            .seek = 0,
+            .end = 0,
+        },
+        .data = concat.items,
+        .step = 7,
+    };
+    cr.reader.buffer = &cr.buf;
+
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var rbuf: [64]u8 = undefined;
+    var mm = MultiMemberGzipReader.init(&cr.reader, &window, &rbuf);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    var tmp: [32]u8 = undefined;
+    while (true) {
+        const n = try mm.reader.readSliceShort(&tmp);
+        if (n == 0) break;
+        try out.appendSlice(alloc, tmp[0..n]);
+    }
+    try std.testing.expectEqualStrings(p1 ++ p2, out.items);
+
+    // Trailing corrupt byte must fail with error.ReadFailed and mm.err == error.CorruptStream.
+    try concat.append(alloc, 0xDE);
+    var bad_in = std.Io.Reader.fixed(concat.items);
+    var bad_mm = MultiMemberGzipReader.init(&bad_in, &window, &rbuf);
+    var saw_err = false;
+    while (true) {
+        const n = bad_mm.reader.readSliceShort(&tmp) catch |err| {
+            try std.testing.expectEqual(error.ReadFailed, err);
+            try std.testing.expectEqual(@as(?Error, error.CorruptStream), bad_mm.err);
+            saw_err = true;
+            break;
+        };
+        if (n == 0) break;
+    }
+    try std.testing.expect(saw_err);
+}
+
+test "regression: Zstd >8 MiB window support and multi-chunk block OffsetMap anchoring" {
+    const alloc = std.testing.allocator;
+
+    // 1. Valid Zstd frame with 16 MiB Window_Descriptor (exponent=14, mantissa=0 -> 0x70) succeeds within budget.
+    {
+        const payload = "ZSTD_16MIB_WINDOW_OK\n";
+        var zst = std.ArrayList(u8).empty;
+        defer zst.deinit(alloc);
+        try zst.appendSlice(alloc, &.{ 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x70 });
+        const bh: u24 = (@as(u24, payload.len) << 3) | 1;
+        var bh_b: [3]u8 = undefined;
+        std.mem.writeInt(u24, &bh_b, bh, .little);
+        try zst.appendSlice(alloc, &bh_b);
+        try zst.appendSlice(alloc, payload);
+
+        try std.testing.expectEqual(@as(u32, 16 * 1024 * 1024), inspectZstdWindowLen(zst.items, 32 * 1024 * 1024));
+        var dec_bytes: u64 = 0;
+        var om = OffsetMap{};
+        defer om.deinit(alloc);
+        const out = (try decompressSlice(alloc, zst.items, .zstd, 0, 32 * 1024 * 1024, 100, &dec_bytes, &om)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(payload, out);
+    }
+
+    // 2. Oversized Zstd header (>128 MiB window) returns small probe size and rejects with CorruptStream without 128 MiB alloc.
+    {
+        const huge_hdr = [_]u8{ 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xF8, 0x01, 0x00, 0x00 };
+        try std.testing.expect(inspectZstdWindowLen(&huge_hdr, null) <= 1024);
+        var dec_bytes: u64 = 0;
+        var om = OffsetMap{};
+        defer om.deinit(alloc);
+        try std.testing.expectError(
+            error.CorruptStream,
+            decompressSlice(alloc, &huge_hdr, .zstd, 0, null, 100, &dec_bytes, &om),
+        );
+    }
+
+    // 3. Multi-chunk Zstd block OffsetMap must anchor all chunks of Block 0 to raw_offset 0 (no Block 1 drift).
+    {
+        const blk0_len: usize = 3 * 16384; // 48 KiB -> read in three 16 KiB chunks
+        const blk1_len: usize = 16384;
+        var zst = std.ArrayList(u8).empty;
+        defer zst.deinit(alloc);
+        // Window_Descriptor 0x30 -> exponent=6, window_log=16 -> 64 KiB window (>= 48 KiB block)
+        try zst.appendSlice(alloc, &.{ 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x30 });
+        // Block 0: Raw, last=0, size=49152
+        var bh0: [3]u8 = undefined;
+        std.mem.writeInt(u24, &bh0, (@as(u24, blk0_len) << 3) | 0, .little);
+        try zst.appendSlice(alloc, &bh0);
+        try zst.appendNTimes(alloc, 'A', blk0_len);
+        const blk1_raw_start: u64 = @intCast(zst.items.len);
+        // Block 1: Raw, last=1, size=16384
+        var bh1: [3]u8 = undefined;
+        std.mem.writeInt(u24, &bh1, (@as(u24, blk1_len) << 3) | 1, .little);
+        try zst.appendSlice(alloc, &bh1);
+        try zst.appendNTimes(alloc, 'B', blk1_len);
+
+        var dec_bytes: u64 = 0;
+        var om = OffsetMap{};
+        defer om.deinit(alloc);
+        const out = (try decompressSlice(alloc, zst.items, .zstd, 0, null, 100, &dec_bytes, &om)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqual(blk0_len + blk1_len, out.len);
+        try std.testing.expectEqual(@as(u64, 0), om.map(0));
+        try std.testing.expectEqual(@as(u64, 0), om.map(16384));
+        try std.testing.expectEqual(@as(u64, 0), om.map(32768));
+        try std.testing.expectEqual(@as(u64, 0), om.map(blk0_len - 1));
+        try std.testing.expectEqual(blk1_raw_start, om.map(blk0_len));
+    }
 }
 
 test {

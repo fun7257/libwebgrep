@@ -272,7 +272,7 @@ fn detectEncodingInternal(sample: []const u8, truncated_end: bool) Encoding {
         var bad: i64 = 0;
         var script_bonus: i64 = 0;
         while (i < head.len) {
-            const st = decodeMode(cand.mode, head[i..], true) orelse break;
+            const st = decodeMode(cand.mode, head[i..], !truncated_end) orelse break;
             if (st.cp == unicode.replacement_character) {
                 bad += 1;
             } else if (st.n >= 2) {
@@ -368,25 +368,27 @@ pub fn utf16Span(bytes: []const u8, start: usize, end: usize) Utf16Span {
     while (i < bytes.len and !(got_start and got_end)) {
         const step = decodeUtf8(bytes[i..], true) orelse break;
         const next = i + step.n;
+        const step_units = unitsOf(step.cp);
         if (!got_start and from <= i) {
             u16_start = units;
             got_start = true;
         } else if (!got_start and from < next) {
-            u16_start = units + convertedUnits(.utf8, bytes[i..from]);
+            u16_start = units + @min(convertedUnits(.utf8, bytes[i..from]), step_units);
             got_start = true;
         }
         if (!got_end and to <= i) {
             u16_end = units;
             got_end = true;
         } else if (!got_end and to < next) {
-            u16_end = units + convertedUnits(.utf8, bytes[i..to]);
+            u16_end = units + @min(convertedUnits(.utf8, bytes[i..to]), step_units);
             got_end = true;
         }
-        units += unitsOf(step.cp);
+        units += step_units;
         i = next;
     }
     if (!got_start) u16_start = units + if (from > i) convertedUnits(.utf8, bytes[i..from]) else 0;
     if (!got_end) u16_end = units + if (to > i) convertedUnits(.utf8, bytes[i..to]) else 0;
+    if (u16_end < u16_start) u16_end = u16_start;
     return .{ .start = u16_start, .end = u16_end };
 }
 
@@ -608,6 +610,15 @@ pub const Decoder = struct {
         return self.in_i < self.in_len or self.out_i < self.out_len;
     }
 
+    fn sniffForFallback(bytes: []const u8, eof: bool, fallback_mode: Mode) Sniff {
+        // When caller explicitly chose UTF-16LE, treat `FF FE 00 00` as a 2-byte UTF-16LE BOM
+        // followed by U+0000 rather than hijacking the stream to UTF-32LE.
+        if (fallback_mode == .utf16le and bytes.len >= 2 and bytes[0] == 0xff and bytes[1] == 0xfe) {
+            return .utf16le;
+        }
+        return sniff(bytes, eof);
+    }
+
     fn pullUndecided(
         self: *Decoder,
         allocator: std.mem.Allocator,
@@ -618,9 +629,10 @@ pub const Decoder = struct {
         bytes_read: *u64,
     ) PullError(readFn)!Pull {
         if (self.fallback_mode == .detect) {
-            var tmp: [1024]u8 = undefined;
+            const detect_probe_cap: usize = @max(@as(usize, 1), @min(@as(usize, 8192), self.max_in));
+            var tmp: [8192]u8 = undefined;
             const pending_len = self.in_len - self.in_i;
-            const remain = if (pending_len < tmp.len) tmp.len - pending_len else 0;
+            const remain = if (pending_len < detect_probe_cap) detect_probe_cap - pending_len else 0;
             if (remain > 0 and !self.saw_eof) {
                 const want = @min(remain, @max(raw_cap, 1));
                 const n = try readFn(read_ctx, tmp[0..want]);
@@ -632,7 +644,7 @@ pub const Decoder = struct {
                 }
             }
             const cur_len = self.in_len - self.in_i;
-            if (!self.saw_eof and cur_len < tmp.len) {
+            if (!self.saw_eof and cur_len < detect_probe_cap) {
                 return .{ .n = 0, .eof = false };
             }
             return self.decide(allocator, dest, self.saw_eof);
@@ -648,14 +660,18 @@ pub const Decoder = struct {
             return self.decide(allocator, dest, self.saw_eof);
         }
 
-        const n = try readFn(read_ctx, dest);
+        const first_cap = if (self.fallback_mode != .raw)
+            @min(dest.len, @max(raw_cap, @as(usize, 4)))
+        else
+            dest.len;
+        const n = try readFn(read_ctx, dest[0..first_cap]);
         bytes_read.* += n;
         if (n == 0) {
             self.mode = .raw;
             self.saw_eof = true;
             return .{ .n = 0, .eof = true };
         }
-        const kind = sniff(dest[0..n], false);
+        const kind = sniffForFallback(dest[0..n], false, self.fallback_mode);
         switch (kind) {
             .need_more => {
                 try self.appendIn(allocator, dest[0..n]);
@@ -689,7 +705,7 @@ pub const Decoder = struct {
 
     fn decide(self: *Decoder, allocator: std.mem.Allocator, dest: []u8, eof: bool) !Pull {
         const pending = self.raw_buf[self.in_i..self.in_len];
-        const kind = sniff(pending, eof);
+        const kind = sniffForFallback(pending, eof, self.fallback_mode);
         switch (kind) {
             .need_more => return .{ .n = 0, .eof = false },
             .raw => {
@@ -1279,6 +1295,8 @@ inline fn copyAsciiPrefix(dst: []u8, src: []const u8) usize {
 
 /// Packed little-endian UTF-8 for Euro sign `U+20AC` (`0x80` in GBK/GB18030): `\xE2\x82\xAC` (len 3).
 const gbk_euro_packed: u32 = (@as(u32, 3) << 24) | (@as(u32, 0xAC) << 16) | (@as(u32, 0x82) << 8) | 0xE2;
+/// Packed little-endian UTF-8 for replacement character `U+FFFD`: `\xEF\xBF\xBD` (len 3).
+const gbk_fffd_packed: u32 = (@as(u32, 3) << 24) | (@as(u32, 0xBD) << 16) | (@as(u32, 0xBF) << 8) | 0xEF;
 
 inline fn lookupGbkOrGb18030(comptime is_gb18030: bool, lead: u8, b1: u8, b2: u8) u32 {
     if (comptime is_gb18030) {
@@ -1288,7 +1306,10 @@ inline fn lookupGbkOrGb18030(comptime is_gb18030: bool, lead: u8, b1: u8, b2: u8
             if (extra != 0) return extra;
         }
     }
-    return gbk_table.utf8_direct[(@as(usize, lead) << 8) | b2];
+    const enc = gbk_table.utf8_direct[(@as(usize, lead) << 8) | b2];
+    // Per WHATWG GBK/GB18030 error recovery, an unmapped lead+ASCII pair consumes only 1 byte.
+    if (b2 < 0x80 and enc == gbk_fffd_packed) return 0;
+    return enc;
 }
 
 const FastDecodeCount = struct { in_n: usize, out_n: usize };
@@ -1808,8 +1829,10 @@ fn convertedLenMode(comptime mode: coded_mode, input: []const u8) usize {
                     if (lead >= 0x7E or i + 2 > input.len) break;
                     const b2 = input[i + 1];
                     if (b2 < 0x40 or b2 == 0x7F or b2 == 0xFF) break;
-                    // Fast 126-byte L1 check: all 115+ pure-Hanzi rows produce 3 UTF-8 bytes without touching utf8_direct.
-                    if (gbk_table.row_all_3bytes[lead]) {
+                    // Fast 126-byte L1 check: for non-ASCII trail bytes (b2 >= 0x80), all 115+ pure-Hanzi rows
+                    // always consume 2 bytes and emit 3 UTF-8 bytes without touching utf8_direct.
+                    // (ASCII trail bytes b2 < 0x80 must consult lookupGbkOrGb18030 for 1-byte U+FFFD recovery.)
+                    if (b2 >= 0x80 and gbk_table.row_all_3bytes[lead]) {
                         n += 3;
                         i += 2;
                         continue;
@@ -2218,7 +2241,11 @@ fn decodeGbk(bytes: []const u8, eof: bool) ?Step {
     }
     const trail_idx: usize = if (b2 > 0x7F) b2 - 0x41 else b2 - 0x40;
     const linear: usize = (@as(usize, b1 - 0x81) * 190) + trail_idx;
-    return .{ .n = 2, .cp = gbk_table.table[linear] };
+    const cp: u21 = gbk_table.table[linear];
+    if (cp == unicode.replacement_character and b2 < 0x80) {
+        return .{ .n = 1, .cp = unicode.replacement_character };
+    }
+    return .{ .n = 2, .cp = cp };
 }
 
 fn decodeUtf8(bytes: []const u8, eof: bool) ?Step {
@@ -2673,12 +2700,19 @@ test "gbk_table.utf8_direct exhaustive parity with decodeGbk + encodeCp" {
             } else {
                 const pair = [_]u8{ b1, b2 };
                 const step = decodeGbk(&pair, true).?;
-                try testing.expectEqual(@as(usize, 2), step.n);
-                const exp_len = encodeCp(step.cp, &expected);
-                const act_len: usize = enc >> 24;
-                try testing.expectEqual(exp_len, act_len);
-                std.mem.writeInt(u32, &actual, enc, .little);
-                try testing.expectEqualSlices(u8, expected[0..exp_len], actual[0..act_len]);
+                const fast_enc = lookupGbkOrGb18030(false, b1 - 0x81, b1, b2);
+                if (step.cp == unicode.replacement_character and b2 < 0x80) {
+                    try testing.expectEqual(@as(usize, 1), step.n);
+                    try testing.expectEqual(@as(u32, 0), fast_enc);
+                } else {
+                    try testing.expectEqual(@as(usize, 2), step.n);
+                    try testing.expectEqual(enc, fast_enc);
+                    const exp_len = encodeCp(step.cp, &expected);
+                    const act_len: usize = enc >> 24;
+                    try testing.expectEqual(exp_len, act_len);
+                    std.mem.writeInt(u32, &actual, enc, .little);
+                    try testing.expectEqualSlices(u8, expected[0..exp_len], actual[0..act_len]);
+                }
             }
         }
     }
@@ -2918,4 +2952,113 @@ test "accelerated transcoders: GB18030, UTF-16BE, Latin-1, Win-1251/1252, Shift_
     const euckr_payload = "0123456789abcdef0123456789 " ++
         "\xBE\xC8\xB3\xE7\xC7\xCF\xBC\xBC\xBF\xE4\xFF\xBE";
     try checkParity(alloc, .euc_kr, .euc_kr, .euc_kr, euckr_payload);
+}
+
+test "regression: detect CJK boundary truncation, 8 KiB stream window, utf16Span monotonicity, utf16le BOM+NUL, GBK ASCII recovery, and raw_cap" {
+    const alloc = testing.allocator;
+
+    // 1. >8 KiB GBK sample whose byte 8191 splits a 2-byte Hanzi ('中' = 0xD6 0xD0) must detect .gb18030.
+    {
+        var gbk_split = try alloc.alloc(u8, 8201);
+        defer alloc.free(gbk_split);
+        gbk_split[0] = 'a'; // shift alignment so index 8191 is a lead byte (0xD6)
+        var pos: usize = 1;
+        while (pos + 2 <= gbk_split.len) : (pos += 2) {
+            gbk_split[pos] = 0xD6;
+            gbk_split[pos + 1] = 0xD0;
+        }
+        try testing.expectEqual(Encoding.gb18030, detectEncoding(gbk_split));
+    }
+
+    // 2. Streaming Decoder.init(.detect) with 2 KiB ASCII prefix before GBK Hanzi uses unified 8 KiB probe window.
+    {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(alloc);
+        try raw.appendNTimes(alloc, 'A', 2048);
+        try raw.appendSlice(alloc, "\xD6\xD0\xCE\xC4"); // "中文" in GBK/GB18030
+
+        var src = Chunk{ .rest = raw.items, .cap = 512 };
+        var dec = Decoder.init(.detect);
+        defer dec.deinit(alloc);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(alloc);
+        var tmp: [256]u8 = undefined;
+        var read_bytes: u64 = 0;
+        while (true) {
+            const p = try dec.pull(alloc, Chunk.read, &src, 512, &tmp, &read_bytes);
+            if (p.n > 0) try out.appendSlice(alloc, tmp[0..p.n]);
+            if (p.eof) break;
+        }
+        try testing.expect(std.mem.endsWith(u8, out.items, "中文"));
+    }
+
+    // 3. utf16Span produces monotonic start <= end within UTF-16 length on mid-codepoint offsets.
+    {
+        const s1 = utf16Span("中", 2, 3);
+        try testing.expect(s1.start <= s1.end);
+        try testing.expect(s1.end <= 1);
+        const s2 = utf16Span("😀", 3, 4);
+        try testing.expect(s2.start <= s2.end);
+        try testing.expect(s2.end <= 2);
+        const s3 = utf16Span("😀", 1, 3);
+        try testing.expect(s3.start <= s3.end);
+        try testing.expect(s3.end <= 2);
+    }
+
+    // 4. Explicit Decoder.init(.utf16le) on BOM FF FE + U+0000 (00 00) must NOT be hijacked to .utf32le.
+    {
+        const u16_nul = [_]u8{ 0xFF, 0xFE, 0x00, 0x00, 'a', 0x00, 'b', 0x00 };
+        var src = Chunk{ .rest = &u16_nul, .cap = 8 };
+        var dec = Decoder.init(.utf16le);
+        defer dec.deinit(alloc);
+        var out: [32]u8 = undefined;
+        var filled: usize = 0;
+        var read_bytes: u64 = 0;
+        while (true) {
+            const p = try dec.pull(alloc, Chunk.read, &src, 8, out[filled..], &read_bytes);
+            filled += p.n;
+            if (p.eof) break;
+        }
+        try testing.expectEqualStrings("\x00ab", out[0..filled]);
+    }
+
+    // 5. decodeGbk / convertAlloc / Decoder preserve ASCII byte following unmapped GBK lead (0xFE 'P').
+    {
+        const gbk_bad = "\xFEPASS";
+        const converted = try convertAlloc(alloc, .gbk, gbk_bad);
+        defer alloc.free(converted);
+        try testing.expectEqualStrings("\u{FFFD}PASS", converted);
+
+        var src = Chunk{ .rest = gbk_bad, .cap = 16 };
+        var dec = Decoder.init(.gbk);
+        defer dec.deinit(alloc);
+        var out: [32]u8 = undefined;
+        var filled: usize = 0;
+        var read_bytes: u64 = 0;
+        while (true) {
+            const p = try dec.pull(alloc, Chunk.read, &src, 16, out[filled..], &read_bytes);
+            filled += p.n;
+            if (p.eof) break;
+        }
+        try testing.expectEqualStrings("\u{FFFD}PASS", out[0..filled]);
+    }
+
+    // 6. pullUndecided caps initial read by raw_cap when fallback_mode != .raw (no spurious DecodeLimit).
+    {
+        const data = "0123456789abcdefghijklmnopqrstuvwxyz";
+        var src = Chunk{ .rest = data, .cap = 64 };
+        var dec = Decoder.init(.gbk);
+        defer dec.deinit(alloc);
+        dec.max_in = 16;
+        var dest: [64]u8 = undefined;
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(alloc);
+        var read_bytes: u64 = 0;
+        while (true) {
+            const p = try dec.pull(alloc, Chunk.read, &src, 8, &dest, &read_bytes);
+            if (p.n > 0) try out.appendSlice(alloc, dest[0..p.n]);
+            if (p.eof) break;
+        }
+        try testing.expectEqualStrings(data, out.items);
+    }
 }

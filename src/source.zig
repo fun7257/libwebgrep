@@ -96,10 +96,39 @@ const OpenError = error{ NotFound, InvalidHandle, SystemResources };
 const ReadError = error{ InvalidHandle, NotFile };
 const ListError = error{ InvalidHandle, NotDir };
 
+fn findChild(children: []const *const Node, name: []const u8) ?*const Node {
+    if (children.len == 0) return null;
+    if (children.len <= 8) {
+        for (children) |child| {
+            if (std.mem.eql(u8, child.name, name)) return child;
+        }
+        return null;
+    }
+    // O(log N) binary search for sorted directory slices (e.g., ArchiveTree.freezeTree).
+    var lo: usize = 0;
+    var hi: usize = children.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, children[mid].name, name)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return children[mid],
+        }
+    }
+    // Fallback for unsorted custom source.Node trees constructed directly by callers.
+    for (children) |child| {
+        if (std.mem.eql(u8, child.name, name)) return child;
+    }
+    return null;
+}
+
 pub fn lookupNode(node: *const Node, path: []const u8) ?*const Node {
     if (std.mem.findScalar(u8, path, '\\') != null) return null;
     if (std.mem.findScalar(u8, path, 0) != null) return null;
-    if (path.len == 0 or std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, ".")) return node;
+    if (path.len == 0) return node;
+    if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, ".")) {
+        return if (node.kind == .directory) node else null;
+    }
     var rest = if (path[0] == '/') path[1..] else path;
     var current = node;
     while (rest.len > 0) {
@@ -108,17 +137,14 @@ pub fn lookupNode(node: *const Node, path: []const u8) ?*const Node {
         if (std.mem.eql(u8, name, "..")) return null;
         if (name.len > 0 and !std.mem.eql(u8, name, ".")) {
             if (current.kind != .directory) return null;
-            var found: ?*const Node = null;
-            for (current.children) |child| {
-                if (std.mem.eql(u8, child.name, name)) {
-                    found = child;
-                    break;
-                }
-            }
-            current = found orelse return null;
+            current = findChild(current.children, name) orelse return null;
+        } else {
+            // Trailing/duplicate slash or "." requires the current node to be a directory.
+            if (current.kind != .directory) return null;
         }
         if (slash == rest.len) break;
         rest = rest[slash + 1 ..];
+        if (rest.len == 0 and current.kind != .directory) return null;
     }
     return current;
 }
@@ -298,5 +324,49 @@ test "source.Node mtime defaults to null and preserves explicit timestamp" {
     const got_stamped = Memory.lookup(&root, "stamped.txt").?;
     try std.testing.expectEqual(@as(?i64, null), got_default.mtime);
     try std.testing.expectEqual(@as(?i64, 1_718_461_330), got_stamped.mtime);
+}
+
+test "source.lookupNode rejects trailing slash or /. on files and handles >8 sorted & unsorted dirs" {
+    const f = Node{ .name = "a.txt", .kind = .file, .bytes = "hello" };
+    const sub = Node{ .name = "sub", .kind = .directory, .children = &.{&f} };
+    const root = Node{ .name = "", .kind = .directory, .children = &.{ &f, &sub } };
+
+    // Trailing slash / dot on .file must return null, while directories allow them.
+    try std.testing.expect(lookupNode(&root, "a.txt") != null);
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&root, "a.txt/"));
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&root, "a.txt/."));
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&root, "a.txt//"));
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&f, "/"));
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&f, "."));
+    try std.testing.expect(lookupNode(&root, "sub/") != null);
+    try std.testing.expect(lookupNode(&root, "sub/.") != null);
+
+    // >8 children sorted (binary search) and unsorted (fallback) both resolve accurately.
+    const n0 = Node{ .name = "f00", .kind = .file, .bytes = "0" };
+    const n1 = Node{ .name = "f01", .kind = .file, .bytes = "1" };
+    const n2 = Node{ .name = "f02", .kind = .file, .bytes = "2" };
+    const n3 = Node{ .name = "f03", .kind = .file, .bytes = "3" };
+    const n4 = Node{ .name = "f04", .kind = .file, .bytes = "4" };
+    const n5 = Node{ .name = "f05", .kind = .file, .bytes = "5" };
+    const n6 = Node{ .name = "f06", .kind = .file, .bytes = "6" };
+    const n7 = Node{ .name = "f07", .kind = .file, .bytes = "7" };
+    const n8 = Node{ .name = "f08", .kind = .file, .bytes = "8" };
+    const n9 = Node{ .name = "f09", .kind = .file, .bytes = "9" };
+    const sorted_dir = Node{
+        .name = "",
+        .kind = .directory,
+        .children = &.{ &n0, &n1, &n2, &n3, &n4, &n5, &n6, &n7, &n8, &n9 },
+    };
+    const unsorted_dir = Node{
+        .name = "",
+        .kind = .directory,
+        .children = &.{ &n9, &n2, &n7, &n0, &n5, &n1, &n8, &n4, &n6, &n3 },
+    };
+    try std.testing.expectEqualStrings("0", lookupNode(&sorted_dir, "f00").?.bytes);
+    try std.testing.expectEqualStrings("9", lookupNode(&sorted_dir, "f09").?.bytes);
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&sorted_dir, "missing"));
+    try std.testing.expectEqualStrings("0", lookupNode(&unsorted_dir, "f00").?.bytes);
+    try std.testing.expectEqualStrings("9", lookupNode(&unsorted_dir, "f09").?.bytes);
+    try std.testing.expectEqual(@as(?*const Node, null), lookupNode(&unsorted_dir, "missing"));
 }
 

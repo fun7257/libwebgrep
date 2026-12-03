@@ -23,26 +23,41 @@ jobs:
   verify:
     name: Tier 1 (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86_64
+          - name: Linux x86_64 (AVX2)
             os: ubuntu-latest
             arch: x86_64
             teddy_simd: avx2
+            zig_jobs: '-j2'
+            mode: full
+          - name: Linux x86_64 (Runtime & SSSE3)
+            os: ubuntu-latest
+            arch: x86_64
+            teddy_simd: runtime
+            zig_jobs: '-j2'
+            mode: x86_extra
           - name: Linux arm64
             os: ubuntu-24.04-arm
             arch: aarch64
             teddy_simd: neon
+            zig_jobs: '-j2'
+            mode: full
           - name: macOS arm64
             os: macos-latest
             arch: aarch64
             teddy_simd: neon
+            zig_jobs: ''
+            mode: full
           - name: Windows x86_64
             os: windows-latest
             arch: x86_64
             teddy_simd: runtime
+            zig_jobs: ''
+            mode: full
 
     steps:
       - name: Checkout repository
@@ -52,36 +67,55 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          use-cache: true
-
-      - name: Compile check (mmap-windows configuration)
-        run: zig build check -Dmmap-windows=true -Dteddy=${{ matrix.teddy_simd }}
+          use-cache: false
 
       - name: Compile check (x86_64 SSSE3)
-        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
-        run: zig build check -Dteddy=ssse3
+        if: matrix.mode == 'x86_extra'
+        run: |
+          zig build ${{ matrix.zig_jobs }} check -Dteddy=ssse3
+          rm -rf .zig-cache
+
+      - name: Run unit, C ABI, and documentation tests (SIMD=runtime)
+        if: matrix.mode == 'x86_extra'
+        run: zig build ${{ matrix.zig_jobs }} test -Dteddy=runtime
+
+      - name: Compile check (mmap-windows configuration)
+        if: matrix.mode == 'full'
+        run: zig build ${{ matrix.zig_jobs }} check -Dmmap-windows=true -Dteddy=${{ matrix.teddy_simd }}
+
+      - name: Prune cache before next build config (Linux)
+        if: matrix.mode == 'full' && runner.os == 'Linux'
+        run: rm -rf .zig-cache
 
       - name: Compile check (Tier 2 macOS x86_64 cross-target)
         if: runner.os == 'macOS'
         run: zig build check -Dtarget=x86_64-macos -Dteddy=avx2
 
       - name: Run unit, C ABI, and documentation tests (SIMD=${{ matrix.teddy_simd }})
-        run: zig build test -Dteddy=${{ matrix.teddy_simd }}
+        if: matrix.mode == 'full'
+        run: zig build ${{ matrix.zig_jobs }} test -Dteddy=${{ matrix.teddy_simd }}
 
-      - name: Run unit, C ABI, and documentation tests (SIMD=runtime)
-        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
-        run: zig build test -Dteddy=runtime
+      - name: Prune cache before scalar test config (Linux)
+        if: matrix.mode == 'full' && runner.os == 'Linux'
+        run: rm -rf .zig-cache
 
       - name: Run unit, C ABI, and documentation tests (SIMD=off)
-        run: zig build test -Dteddy=off
+        if: matrix.mode == 'full'
+        run: zig build ${{ matrix.zig_jobs }} test -Dteddy=off
+
+      - name: Prune cache before ReleaseFast CLI build (Linux)
+        if: matrix.mode == 'full' && runner.os == 'Linux'
+        run: rm -rf .zig-cache
 
       - name: Verify ReleaseFast CLI compilation
-        run: zig build bench-cli -Doptimize=ReleaseFast -Dteddy=${{ matrix.teddy_simd }}
+        if: matrix.mode == 'full'
+        run: zig build ${{ matrix.zig_jobs }} bench-cli -Doptimize=ReleaseFast -Dteddy=${{ matrix.teddy_simd }}
 
   # Tier 1 ReleaseFast: Run full test & C ABI suite under LLVM ReleaseFast optimization
   verify-releasefast:
     name: Tier 1 (Linux x86_64 ReleaseFast)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,15 +124,26 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          use-cache: true
+          use-cache: false
 
       - name: Run unit, C ABI, and documentation tests (ReleaseFast AVX2)
-        run: zig build test -Doptimize=ReleaseFast -Dteddy=avx2
+        run: zig build -j2 test -Doptimize=ReleaseFast -Dteddy=avx2
 
-  # Tier 2: Cross-compilation canaries (static musl, Big-Endian s390x, 32-bit WASI, RISC-V 64)
+  # Tier 2: Cross-compilation canaries split into parallel bounded-memory jobs
   cross-tier2:
-    name: Tier 2 (Cross-Compile Canaries)
+    name: Tier 2 (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Cross-Compile musl (x86_64, aarch64)
+            group: musl
+          - name: Cross-Compile Scalar & WASI (s390x, riscv64, wasm32)
+            group: scalar_wasi
+          - name: Cross-Compile Windows (mingw-gnu)
+            group: windows_gnu
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -107,21 +152,26 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          use-cache: true
+          use-cache: false
 
       - name: Static musl targets (x86_64 runtime/off, aarch64)
+        if: matrix.group == 'musl'
         run: |
-          zig build check -Dtarget=x86_64-linux-musl -Dteddy=runtime
-          zig build check -Dtarget=x86_64-linux-musl -Dteddy=off
-          zig build check -Dtarget=aarch64-linux-musl
+          zig build -j2 check -Dtarget=x86_64-linux-musl -Dteddy=runtime
+          rm -rf .zig-cache
+          zig build -j2 check -Dtarget=x86_64-linux-musl -Dteddy=off
+          rm -rf .zig-cache
+          zig build -j2 check -Dtarget=aarch64-linux-musl
 
-      - name: Big-Endian & RISC-V scalar targets (s390x, riscv64)
+      - name: Big-Endian, RISC-V, and 32-bit WASI targets
+        if: matrix.group == 'scalar_wasi'
         run: |
-          zig build check -Dtarget=s390x-linux-musl
-          zig build check -Dtarget=riscv64-linux-musl
-
-      - name: 32-bit WASI library build (wasm32-wasi)
-        run: zig build -Dtarget=wasm32-wasi
+          zig build -j2 check -Dtarget=s390x-linux-musl
+          rm -rf .zig-cache
+          zig build -j2 check -Dtarget=riscv64-linux-musl
+          rm -rf .zig-cache
+          zig build -j2 -Dtarget=wasm32-wasi
 
       - name: Windows x86_64 cross-compile check (mingw-gnu)
-        run: zig build check -Dtarget=x86_64-windows-gnu
+        if: matrix.group == 'windows_gnu'
+        run: zig build -j2 check -Dtarget=x86_64-windows-gnu

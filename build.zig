@@ -217,12 +217,21 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all unit and documentation tests");
     test_step.dependOn(&run_lib_tests.step);
-    test_step.dependOn(&run_c_api_tests.step);
+    // `src/root.zig` already imports `src/c_api.zig` (and `src/c_api_ext.zig`),
+    // so `libwebgrep-test` runs all Zig C-API unit tests while `c-api-test-exe`
+    // tests the PIC static library via `include/webgrep.h`. Only add the extra
+    // `c_api_mod` test binary here when `-Dlink-libc` or `-Dsanitize-c` changes codegen.
+    if (c_api_link_libc) {
+        test_step.dependOn(&run_c_api_tests.step);
+    }
     test_step.dependOn(&run_example_tests.step);
     test_step.dependOn(&run_example_zh_tests.step);
     if (fuzz_filter == null) {
         test_step.dependOn(&run_c_api_test_exe.step);
     }
+
+    const test_c_api_step = b.step("test-c-api", "Run Zig unit tests rooted at c_api.zig (PIC module)");
+    test_c_api_step.dependOn(&run_c_api_tests.step);
 
     const fuzz_tests = b.addTest(.{
         .name = "libwebgrep-fuzz",
@@ -238,7 +247,9 @@ pub fn build(b: *std.Build) void {
     // e.g. zig build check -Dtarget=x86_64-linux-musl -Dteddy=avx2
     const check_step = b.step("check", "Compile library and tests without running");
     check_step.dependOn(&lib_tests.step);
-    check_step.dependOn(&c_api_tests.step);
+    if (c_api_link_libc) {
+        check_step.dependOn(&c_api_tests.step);
+    }
     check_step.dependOn(&webgrep_static.step);
     if (webgrep_shared) |shared| check_step.dependOn(&shared.step);
     check_step.dependOn(&example_tests.step);
@@ -253,6 +264,7 @@ pub fn build(b: *std.Build) void {
         };
         const fail = b.addFail(message);
         test_step.dependOn(&fail.step);
+        test_c_api_step.dependOn(&fail.step);
         check_step.dependOn(&fail.step);
         b.getInstallStep().dependOn(&fail.step);
     }

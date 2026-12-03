@@ -23,7 +23,7 @@ jobs:
   verify:
     name: Tier 1 (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -32,19 +32,19 @@ jobs:
             os: ubuntu-latest
             arch: x86_64
             teddy_simd: avx2
-            zig_jobs: '-j2'
+            zig_jobs: '-j1'
             mode: full
           - name: Linux x86_64 (Runtime & SSSE3)
             os: ubuntu-latest
             arch: x86_64
             teddy_simd: runtime
-            zig_jobs: '-j2'
+            zig_jobs: '-j1'
             mode: x86_extra
           - name: Linux arm64
             os: ubuntu-24.04-arm
             arch: aarch64
             teddy_simd: neon
-            zig_jobs: '-j2'
+            zig_jobs: '-j1'
             mode: full
           - name: macOS arm64
             os: macos-latest
@@ -115,7 +115,7 @@ jobs:
   verify-releasefast:
     name: Tier 1 (Linux x86_64 ReleaseFast)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -127,13 +127,13 @@ jobs:
           use-cache: false
 
       - name: Run unit, C ABI, and documentation tests (ReleaseFast AVX2)
-        run: zig build -j2 test -Doptimize=ReleaseFast -Dteddy=avx2
+        run: zig build -j1 test -Doptimize=ReleaseFast -Dteddy=avx2
 
   # Tier 2: Cross-compilation canaries split into parallel bounded-memory jobs
   cross-tier2:
     name: Tier 2 (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -157,21 +157,21 @@ jobs:
       - name: Static musl targets (x86_64 runtime/off, aarch64)
         if: matrix.group == 'musl'
         run: |
-          zig build -j2 check -Dtarget=x86_64-linux-musl -Dteddy=runtime
+          zig build -j1 check -Dtarget=x86_64-linux-musl -Dteddy=runtime
           rm -rf .zig-cache
-          zig build -j2 check -Dtarget=x86_64-linux-musl -Dteddy=off
+          zig build -j1 check -Dtarget=x86_64-linux-musl -Dteddy=off
           rm -rf .zig-cache
-          zig build -j2 check -Dtarget=aarch64-linux-musl
+          zig build -j1 check -Dtarget=aarch64-linux-musl
 
       - name: Big-Endian, RISC-V, and 32-bit WASI targets
         if: matrix.group == 'scalar_wasi'
         run: |
-          zig build -j2 check -Dtarget=s390x-linux-musl
+          zig build -j1 check -Dtarget=s390x-linux-musl
           rm -rf .zig-cache
-          zig build -j2 check -Dtarget=riscv64-linux-musl
+          zig build -j1 check -Dtarget=riscv64-linux-musl
           rm -rf .zig-cache
-          zig build -j2 -Dtarget=wasm32-wasi
+          zig build -j1 -Dtarget=wasm32-wasi
 
       - name: Windows x86_64 cross-compile check (mingw-gnu)
         if: matrix.group == 'windows_gnu'
-        run: zig build -j2 check -Dtarget=x86_64-windows-gnu
+        run: zig build -j1 check -Dtarget=x86_64-windows-gnu
